@@ -96,9 +96,13 @@ it('distinguishes missing tests, differing exits and command sets from skipped v
     durationMs: 5, truncated: false }]
   const reported = [{ command: 'pytest', exitCode: 0 }]
   expect(summarizeVerification(true, host, reported).gate0.status).toBe('passed')
-  for (const tests of [[], [{ command: 'pytest', exitCode: 1 }], [...reported, { command: 'go test', exitCode: 0 }]]) {
+  for (const tests of [[], [{ command: 'pytest', exitCode: 1 }]]) {
     expect(summarizeVerification(true, host, tests)).toMatchObject({ integrityMismatch: true, gate0: { status: 'failed' } })
   }
+  // Extra worker commands are unverified, not contradictory, and must not fail a passing host test.
+  expect(summarizeVerification(true, host, [...reported, { command: 'go test', exitCode: 0 }])).toMatchObject({
+    integrityMismatch: false, unverifiedCommands: ['go test'], gate0: { status: 'passed' },
+  })
   for (const enabled of [true, false]) {
     expect(summarizeVerification(enabled, [], reported)).toMatchObject({
       integrityMismatch: false, gate0: { status: 'skipped', reason: enabled ? 'no_commands' : 'disabled' },

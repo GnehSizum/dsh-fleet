@@ -107,11 +107,15 @@ export function summarizeVerification(enabled: boolean, hostVerifiedTests: HostT
     new Set(tests.map(({ command, exitCode }) => JSON.stringify([normalize(command), exitCode])))
   const actual = pairs(executed)
   const reported = pairs(worker)
-  const integrityMismatch = !skipped && (actual.size !== reported.size || [...actual].some(pair => !reported.has(pair)))
+  // Only a host-run command missing from the worker report is contradictory. Extra worker commands are
+  // unverified, not false, and must not turn a passing host test into a failed Gate 0.
+  const missing = [...actual].filter(pair => !reported.has(pair))
+  const unverifiedCommands = [...reported].filter(pair => !actual.has(pair)).map(pair => JSON.parse(pair)[0] as string)
+  const integrityMismatch = !skipped && missing.length > 0
   const failed = hostVerifiedTests.some(test => test.status === 'timeout' || test.status === 'error' ||
     (test.status === 'completed' && test.exitCode !== 0))
   return {
-    hostVerifiedTests, integrityMismatch,
+    hostVerifiedTests, integrityMismatch, unverifiedCommands, 
     gate0: {
       status: skipped ? 'skipped' : failed || integrityMismatch ? 'failed' : 'passed',
       reason: skipped ?? (failed ? 'verification_failed' : integrityMismatch ? 'integrity_mismatch' : null),

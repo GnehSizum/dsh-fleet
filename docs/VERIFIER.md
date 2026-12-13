@@ -86,7 +86,7 @@ verification:
 - 旧配置默认启用。省略 `allowedCommands` 时，允许 pnpm、npm、yarn、bun 的 `test`、`check`、`run test`、`run check`，以及 `pytest`、`go test`、`go test ./...`、`cargo test`、`make test`。配置列表会替换默认值。按整条命令匹配，额外参数需逐条列明。仅允许简单命令名和空格分隔的参数，拒绝引号、变量展开、重定向、管道、命令串联等语法。宿主直接传递参数，不经 shell。
 - 默认每条 5 分钟、输出 64 KiB。整批执行预算 10 分钟。`maxCommands` 可设为 1 到 5，按列表顺序计数。超限项标记 `limit`，不在白名单或语法不符的项标记 `rejected`，均不执行。每条执行后复核工单和工作树，测试改动补丁会使本次取证返回 409。
 - `tests` 仍为 worker 自报。`hostVerifiedTests` 逐条返回命令、状态、实际退出码、耗时（毫秒）、脱敏输出摘要、截断标记和按接收顺序对 stdout、stderr 原始字节计算的 SHA-256。未产生退出码时为 `null`。超时为 `timeout`，无法启动为 `error`。
-- `gate0` 汇总状态、原因、实际执行数和自报数。未提供命令或禁用时明确返回 `skipped` 和 `no_commands` 或 `disabled`，不据此判定测试通过。启用且提供命令时，宿主与 worker 的命令及退出码集合不同会置 `integrityMismatch: true`，包括 worker 未报测试、宿主实际运行的情况。只有全部执行成功且两边一致才返回 `passed`，其余返回 `failed`。
+- `gate0` 汇总状态、原因、实际执行数和自报数。未提供命令或禁用时明确返回 `skipped` 和 `no_commands` 或 `disabled`，不据此判定测试通过。启用且提供命令时，只有“宿主实际执行、但 worker 未报告或退出码不同”的命令会置 `integrityMismatch: true`，包括 worker 未报测试、宿主实际运行的情况。worker 额外自报、宿主未执行的命令列入 `unverifiedCommands`，视为未验证而非失败；宿主执行的全部测试通过时 Gate 0 仍可 `passed`。其余宿主测试失败/超时/错误返回 `failed`。
 - 宿主使用精简环境，不继承代理和认证环境变量，设置 CI、npm 离线等标志。**没有操作系统级网络或文件隔离。** 仓库脚本、依赖和测试本身可运行任意代码，可能联网或读写宿主可访问的文件。只在可信仓库和隔离的低权限环境中启用，无法信任待测代码时请设 `enabled: false`。
 
 ### 缓存与审计快照

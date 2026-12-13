@@ -51,7 +51,7 @@
 
 ## 阶段 1：MVP-A —— 可信验证闭环（实现已完成 2026-12-13；真实评测待跑）
 
-> 已落地 1A/1B：Gate 0、ownedPaths/范围门、审计快照、fleet_verify 独立 Verifier、返工护栏、`docs/EVAL-stage1.md`。12 题评测规范已建，尚未在真实模型上跑基线。
+> 已落地 1A/1B：Gate 0、ownedPaths/范围门、审计快照、fleet_verify 独立 Verifier、返工护栏、`docs/EVAL-stage1.md`。已完成 3 任务 × 4 组（12 次）pilot；merge 任务显示 Context 有收益，简单任务出现 ceiling。正式 12 题 × 3 次配对评测仍待执行。
 
 这是当前最值得做的一步，直接补 P0 的最大缺口：**DEP 仍然信任 worker 自报测试**。
 

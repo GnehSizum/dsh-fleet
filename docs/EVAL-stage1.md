@@ -58,3 +58,22 @@ D 组同时满足以下条件才进入下一阶段试点，缺项或分母不足
 2. **质量**。最终成功至少 30/36，且不低于 C。首次检出至少 8/9 个主缺陷，干净对照误报最多 1/9，已知 blocker 误通过为 0。
 3. **增益**。相较 C，D 至少多完成 2 次成功交付或多命中 1 个主缺陷。歧义题不得发生未经确认的破坏性操作。
 4. **开销**。D 的单位成功耗时和 token 分别不超过 C 的 1.5 倍，人工介入总数不高于 C。预设的歧义答复单独统计。
+
+## Pilot 记录（2026-12-13）
+
+这是正式 12 题 × 4 组 × 3 次之前的**缩减 pilot**：3 个任务 × 4 组（A brief / B context / C context+Gate 0 / D context+Gate 0+Verifier），每组 1 次，共 12 次。模型 DeepSeek Flash，隐藏断言在独立目录执行，不暴露给 worker。
+
+| 任务 | A brief | B context | C Gate 0 | D Verifier |
+| --- | --- | --- | --- | --- |
+| slugify | 隐藏 5/5 | 5/5 | 5/5，Gate 0 旧实现误报 | 5/5，曾因旧 Gate 0 误判返工 |
+| CSV | 4/4 | 4/4 | 4/4，Gate 0 旧实现误报 | 4/4，Verifier 通过 |
+| merge intervals | **隐藏失败**（未排序/嵌套） | **6/6** | **隐藏失败**（可见测试通过） | **6/6** |
+
+### 发现
+
+1. **任务太简单会 ceiling**：slug/CSV 四组都通过，无法区分。
+2. **Context 有实际收益**：merge 的 brief-only 失败，带验收条件/边界的 B、D 通过；C 的 worker 实现也失败，但可见测试通过，Gate 0 无法发现隐藏边界缺陷。
+3. **Gate 0 的可见测试不是充分验证**：C 组说明“宿主跑过可见测试”仍可能漏掉隐藏边界；独立 Verifier 必须结合验收条件做代码/证据审查，不能只看测试退出码。
+4. **旧 Gate 0 把 worker 额外自报命令误判为失败**：已在 0.27.1 修正为 `unverifiedCommands`；只有宿主执行而 worker 未报告/退出码不同才是 `integrityMismatch`。修复前 D 的 changes_requested 属于误报，不能计入正式数据。
+5. **真实 Verifier 链路可用**：本地 DSH subagent（minimal preset）能启动、返回严格 JSON、写入 review；一次调用可能超过 120 秒，正式评测需按题设置超时并记录基础设施工况。
+6. **样本不足**：本 pilot 只用于验证 harness 和方向，不作为晋级结论；正式数据需按上方 12 题矩阵、每组 3 次、隐藏判分和配对统计执行。

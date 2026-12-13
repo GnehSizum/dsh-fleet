@@ -2,6 +2,17 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.27.1] - 2026-12-13
+
+### Fixed
+
+- Gate 0 不再把 worker 额外自报、宿主未执行的命令判为失败；这些命令列入 `unverifiedCommands`。只有宿主实际执行但 worker 未报告或退出码不同才是 `integrityMismatch`。
+- Verifier 子代理在 `agent/created` 时物理禁用工具（`tools.restrict` + `pre-execute` deny），不再只依赖 minimal preset。
+
+### Docs
+
+- `docs/EVAL-stage1.md` 增加 3 任务 × 4 组 pilot 记录：简单任务出现 ceiling；merge 任务 brief-only 失败、Context 组通过；Gate 0 可见测试无法发现隐藏边界。
+
 ## [0.27.0] - 2026-12-13
 
 ### Added
