@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite'
 import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
 import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
 import { contextSchema, type ContextPack } from '../app/context.ts'
-import { reviewSchema, reworkText, type EvidenceBinding, type ReviewRequest, type ReviewSummary } from '../app/review.ts'
+import type { HostTest } from '../app/verification.ts'
+import { findingSignature, reviewSchema, reworkText, type EvidenceBinding, type ReviewRequest, type ReviewSummary } from '../app/review.ts'
 import { redact, redactDetail, redactedJson } from '../app/redact.ts'
 import type { FailureCategory } from '../executors/errors.ts'
 import type { DeliveryHealth } from '../health.ts'
@@ -119,7 +120,7 @@ export type AnswerResult =
 
 export type ContinuationResult =
   | { status: 200; result: { ticketId: string; requestId: string; generation: number }; queued?: Ticket }
-  | { status: 404 | 409; currentGeneration?: number; code?: string }
+  | { status: 404 | 409; currentGeneration?: number; code?: string; error?: string }
 
 function staleRun(ticket: Ticket, expected: ExpectedRun): boolean {
   return (expected.expectedGeneration !== undefined && expected.expectedGeneration !== ticket.generation) ||
@@ -135,6 +136,7 @@ interface TicketInput {
 
 type StoredReport = Report & { legacy?: true }
 export type RunIdentity = Pick<ExecutionRun, 'runId' | 'generation'>
+type EvidenceKey = RunIdentity & { ticketId: string; head: string }
 type ReportView = { reportId: string; report: StoredReport; runId: string | null; generation: number | null }
 
 export interface AuditEntry {
@@ -999,6 +1001,34 @@ export class TicketStore {
     return { status: 200, result: { ticketId, requestId, generation }, queued: this.requireTicket(ticketId) }
   }
 
+  evidenceSnapshot({ ticketId, generation, runId, reportId, head }: EvidenceKey & { reportId: string }) {
+    const snapshotVersion = 1
+    const key = [ticketId, generation, runId, reportId, head, snapshotVersion]
+    return this.write(() => {
+      const row = this.db.prepare(`SELECT audit FROM evidence_snapshots
+        WHERE ticket_id = ? AND generation = ? AND run_id = ? AND report_id = ? AND head = ? AND version = ?`).get(...key)
+      if (row) return { snapshotVersion, audit: JSON.parse(row.audit as string) as AuditEntry[] }
+      const audit = this.listAudit(ticketId, 20).map(({ actor, action, detail, createdAt }) => ({
+        actor: redact(actor).slice(0, 80), action: redact(action).slice(0, 80), detail: redact(detail).slice(0, 300), createdAt,
+      }))
+      this.db.prepare(`INSERT INTO evidence_snapshots (ticket_id, generation, run_id, report_id, head, version, audit)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(...key, JSON.stringify(audit))
+      return { snapshotVersion, audit }
+    })
+  }
+
+  verifiedTests({ ticketId, generation, runId, head }: EvidenceKey, commandsHash: string): HostTest[] | undefined {
+    const row = this.db.prepare(`SELECT tests FROM verification_results WHERE ticket_id = ? AND generation = ?
+      AND run_id = ? AND head = ? AND commands_hash = ?`).get(ticketId, generation, runId, head, commandsHash)
+    if (row) return JSON.parse(row.tests as string)
+  }
+
+  saveVerifiedTests(key: EvidenceKey, commandsHash: string, tests: HostTest[]) {
+    this.db.prepare(`INSERT OR IGNORE INTO verification_results (ticket_id, generation, run_id, head, commands_hash, tests)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(key.ticketId, key.generation, key.runId, key.head, commandsHash, JSON.stringify(tests))
+    return this.verifiedTests(key, commandsHash)!
+  }
+
   latestReview(ticketId: string) {
     const row = this.db.prepare(`SELECT generation, verdict, summary, findings, reviewer, created_at AS createdAt,
       run_id AS runId, CAST(report_id AS TEXT) AS reportId, base_commit AS baseCommit, head, evidence_digest AS evidenceDigest
@@ -1009,6 +1039,20 @@ export class TicketStore {
     if (!row) return null
     const findings: ReviewRequest['findings'] = JSON.parse(row.findings)
     return { ...row, findings, findingsCount: findings.length }
+  }
+
+  replayVerify(ticketId: string, requestId: string, verifyRequest: string) {
+    const row = this.db.prepare(`SELECT ticket_id, verify_request, rework, generation, verdict, summary, findings,
+      reviewer, evidence_digest AS evidenceDigest, run_id AS runId, CAST(report_id AS TEXT) AS reportId
+      FROM reviews WHERE request_id = ?`).get(requestId)
+    if (!row) return
+    if (row.ticket_id !== ticketId || row.verify_request !== verifyRequest) {
+      return { status: 409 as const, error: 'requestId 已被其他请求使用' }
+    }
+    const { generation, runId, reportId, evidenceDigest, reviewer, verdict, summary, findings, rework } = row
+    return { status: 200 as const, result: { ticketId, requestId, generation: Number(generation) + Number(rework) },
+      review: { generation, runId, reportId, evidenceDigest, reviewer, verdict, summary,
+        findings: JSON.parse(String(findings)), rework: !!rework } }
   }
 
   replayReview(request: ReviewRequest, reviewer: string): ContinuationResult | undefined {
@@ -1022,7 +1066,8 @@ export class TicketStore {
     return { status: 200, result: { ticketId, requestId, generation: expectedGeneration + Number(row.rework) } }
   }
 
-  recordReview(input: ReviewRequest, reviewer: string, binding: EvidenceBinding, snapshot: Ticket): ContinuationResult {
+  recordReview(input: ReviewRequest, reviewer: string, binding: EvidenceBinding & { patchDigest: string }, snapshot: Ticket,
+    maxReworks = 2, verifyRequest?: string): ContinuationResult {
     const request = reviewSchema.parse(input)
     return this.write(() => {
       const replay = this.replayReview(request, reviewer)
@@ -1039,15 +1084,28 @@ export class TicketStore {
           this.db.prepare('SELECT 1 FROM inputs WHERE request_id = ? UNION ALL SELECT 1 FROM cancellations WHERE request_id = ?')
             .get(requestId, requestId)) return { status: 409 }
 
+      if (rework) {
+        const previous = this.db.prepare(`SELECT findings, patch_digest FROM reviews
+          WHERE ticket_id = ? AND rework = 1 ORDER BY id DESC LIMIT 2`).all(ticketId)
+        if (previous.length >= Math.min(2, maxReworks)) {
+          return { status: 409, code: 'rework_limit', error: '已达返工上限，请人工处理' }
+        }
+        const last = previous[0]
+        if (last && (last.patch_digest === binding.patchDigest ||
+            findingSignature(JSON.parse(String(last.findings))) === findingSignature(findings))) {
+          return { status: 409, code: 'rework_no_progress', error: '补丁未变化或发现重复，请人工处理' }
+        }
+      }
       const result = rework
         ? this.continueTicket(ticketId, request, 'input', reworkText(request))
         : { status: 200 as const, result: { ticketId, requestId, generation: expectedGeneration } }
       if (result.status !== 200) return result
       this.db.prepare(`INSERT INTO reviews (ticket_id, generation, run_id, report_id, base_commit, head,
-        verdict, summary, findings, reviewer, created_at, evidence_digest, request_id, rework)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        verdict, summary, findings, reviewer, created_at, evidence_digest, request_id, rework, patch_digest, verify_request)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(ticketId, expectedGeneration, expectedRunId, expectedReportId, binding.baseCommit, binding.head,
-          verdict, summary, JSON.stringify(findings), redact(reviewer), Date.now(), binding.evidenceDigest, requestId, Number(!!rework))
+          verdict, summary, JSON.stringify(findings), redact(reviewer), Date.now(), binding.evidenceDigest, requestId, Number(!!rework),
+          binding.patchDigest, verifyRequest ?? null)
       return result
     })
   }

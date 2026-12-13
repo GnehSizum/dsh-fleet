@@ -244,7 +244,8 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           }
           json(res, 200, fleet.markBatchRead([...new Set(body.ticketIds)]))
         } else if (req.method === 'GET' && ticketId && ticketAction === 'evidence') {
-          const result = await fleet.evidence(ticketId)
+          // A read-only GET must never start repository scripts.
+          const result = await fleet.evidence(ticketId, undefined, undefined, undefined, false)
           json(res, result.status, result)
         } else if (req.method === 'GET' && ticketId && !ticketAction) {
           const detail = fleet.detail(ticketId)

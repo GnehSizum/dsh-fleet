@@ -757,7 +757,7 @@ it('filters exactly the stuck and latest non-withdrawn failures and only retries
 it('rolls back a rework if recording its review fails and rejects a superseded report', () => {
   const ticket = insert('review')
   const runId = store.beginRun(ticket, 'test-host')!
-  const binding = { baseCommit: 'a'.repeat(40), head: 'b'.repeat(40), evidenceDigest: 'c'.repeat(64) }
+  const binding = { baseCommit: 'a'.repeat(40), head: 'b'.repeat(40), patchDigest: 'd'.repeat(64), evidenceDigest: 'c'.repeat(64) }
   store.updateRun(runId, { baseCommit: binding.baseCommit })
   store.finishRun(runId, 'ready', { state: 'ready', summary: 'done' }, 'done')
   const ready = store.getTicket(ticket.id)!

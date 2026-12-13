@@ -963,5 +963,5 @@ it('guards read-only evidence and forwards binding conflicts', async () => {
   expect(fleet.evidence).not.toHaveBeenCalled()
   fleet.evidence.mockResolvedValueOnce({ status: 409, error: 'changed' })
   expect(await call(path)).toMatchObject({ status: 409, payload: { error: 'changed' } })
-  expect(fleet.evidence).toHaveBeenCalledWith('task')
+  expect(fleet.evidence).toHaveBeenCalledWith('task', undefined, undefined, undefined, false)
 })

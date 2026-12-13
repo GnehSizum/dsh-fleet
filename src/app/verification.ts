@@ -1,0 +1,121 @@
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { delimiter, isAbsolute } from 'node:path'
+import type { DeploymentConfig } from '../deployment.ts'
+import { signalProcessGroup } from '../executors/process.ts'
+import type { Report } from '../reports/schema.ts'
+import { redact } from './redact.ts'
+
+type Settings = DeploymentConfig['verification']
+
+export interface HostTest {
+  command: string
+  status: 'completed' | 'timeout' | 'error' | 'rejected' | 'limit'
+  exitCode: number | null
+  durationMs: number
+  output: string
+  outputHash: string | null
+  truncated: boolean
+}
+
+const totalTimeoutMs = 600_000
+
+// Match whole argv lists. An allowed executable alone must never authorize arbitrary flags.
+export function allowedCommand(command: string, allowed: string[]) {
+  return /^[a-zA-Z0-9][\w.-]*(?: +[\w./@:+-]+)*$/.test(command) &&
+    allowed.some(entry => entry.trim().replace(/ +/g, ' ') === command.replace(/ +/g, ' '))
+}
+
+function execute(cwd: string, command: string, timeoutMs: number, limit: number, signal: AbortSignal): Promise<HostTest> {
+  const [file, ...args] = command.split(/ +/)
+  const start = performance.now()
+  const child = spawn(file, args, {
+    cwd, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      PATH: process.env.PATH?.split(delimiter).filter(path =>
+        isAbsolute(path) && path !== cwd && !path.startsWith(cwd + '/')).join(delimiter) || '/usr/bin:/bin',
+      CI: '1', npm_config_offline: 'true', npm_config_userconfig: '/dev/null', YARN_ENABLE_NETWORK: '0',
+      COREPACK_ENABLE_NETWORK: '0', PIP_NO_INDEX: '1', GOPROXY: 'off', CARGO_NET_OFFLINE: 'true',
+      GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '',
+    },
+  })
+  const hash = createHash('sha256')
+  let bytes = 0
+  const chunks: Buffer[] = []
+  function collect(chunk: Buffer) {
+    hash.update(chunk)
+    if (bytes < limit) chunks.push(chunk.subarray(0, limit - bytes))
+    bytes += chunk.length
+  }
+  child.stdout.on('data', collect)
+  child.stderr.on('data', collect)
+  return new Promise(resolve => {
+    let status: HostTest['status'] = 'completed'
+    function stop() {
+      signalProcessGroup(child, 'SIGKILL')
+      child.stdout.destroy()
+      child.stderr.destroy()
+    }
+    const timer = setTimeout(() => {
+      status = 'timeout'
+      stop()
+    }, timeoutMs)
+    signal.addEventListener('abort', stop, { once: true })
+    child.once('error', () => { status = 'error' })
+    child.once('close', code => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', stop)
+      signalProcessGroup(child, 'SIGKILL')
+      const safe = Buffer.from(redact(Buffer.concat(chunks).toString()))
+      resolve({
+        command, status, exitCode: status === 'error' ? null : code,
+        durationMs: Math.round(performance.now() - start),
+        output: safe.subarray(0, limit).toString().replace(/\uFFFD$/, ''),
+        outputHash: hash.digest('hex'), truncated: bytes > limit || safe.length > limit,
+      })
+    })
+  })
+}
+
+export async function runVerification(cwd: string, commands: string[], config: Settings, signal: AbortSignal,
+  checkTree: () => Promise<void>) {
+  const results: HostTest[] = []
+  if (!config.enabled) return results
+  const deadline = performance.now() + totalTimeoutMs
+  for (const command of commands) {
+    signal.throwIfAborted()
+    const remaining = Math.floor(deadline - performance.now())
+    const limited = results.length >= Math.min(5, config.maxCommands) || remaining <= 0
+    if (limited || !allowedCommand(command, config.allowedCommands)) {
+      results.push({ command: redact(command), status: limited ? 'limit' : 'rejected', exitCode: null,
+        durationMs: 0, output: '', outputHash: null, truncated: false })
+      continue
+    }
+    results.push(await execute(cwd, command, Math.min(config.timeoutMs, remaining), config.maxOutputBytes, signal))
+    signal.throwIfAborted()
+    // Tests are repository code and may have changed the patch or the worktree binding.
+    await checkTree()
+  }
+  return results
+}
+
+export function summarizeVerification(enabled: boolean, hostVerifiedTests: HostTest[], worker: Report['tests'] = []) {
+  const executed = hostVerifiedTests.filter(test => test.status === 'completed' || test.status === 'timeout' || test.status === 'error')
+  const skipped = !enabled ? 'disabled' : !executed.length ? 'no_commands' : null
+  const normalize = (command: string) => command.trim().replace(/ +/g, ' ')
+  const pairs = (tests: { command: string; exitCode: number | null }[]) =>
+    new Set(tests.map(({ command, exitCode }) => JSON.stringify([normalize(command), exitCode])))
+  const actual = pairs(executed)
+  const reported = pairs(worker)
+  const integrityMismatch = !skipped && (actual.size !== reported.size || [...actual].some(pair => !reported.has(pair)))
+  const failed = hostVerifiedTests.some(test => test.status === 'timeout' || test.status === 'error' ||
+    (test.status === 'completed' && test.exitCode !== 0))
+  return {
+    hostVerifiedTests, integrityMismatch,
+    gate0: {
+      status: skipped ? 'skipped' : failed || integrityMismatch ? 'failed' : 'passed',
+      reason: skipped ?? (failed ? 'verification_failed' : integrityMismatch ? 'integrity_mismatch' : null),
+      executed: executed.length, workerReported: worker.length,
+    },
+  }
+}

@@ -10,6 +10,7 @@ import type { TicketStore } from '../store/db.ts'
 import type { SessionController, WorkspaceRegistry } from './ds-host.ts'
 import { reviewInput, type JudgeRequest, type ToolReviewer, type ToolVerdict } from './judge.ts'
 import { service } from './service.ts'
+import { verifierPrefix } from './verifier.ts'
 
 export const reviewerSessionId = 'fleet-reviewer' as Agent['id']
 
@@ -49,7 +50,8 @@ export class Reviewer implements ToolReviewer {
   }
 
   restrict(agent: Agent): void {
-    if (agent.id !== reviewerSessionId || agent.session?.header?.cwd !== this.cwd || this.restricted.has(agent)) return
+    if (this.restricted.has(agent)) return
+    if (!agent.id.startsWith(verifierPrefix) && (agent.id !== reviewerSessionId || agent.session?.header?.cwd !== this.cwd)) return
     agent.ctx.tools.restrict({ allow: [] })
     // The tool mask still permits tools registered directly on this agent.
     agent.ctx.on('tools/pre-execute', async () => ({ kind: 'deny', reason: 'Reviewer tools are disabled' }), { prepend: true })

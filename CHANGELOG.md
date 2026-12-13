@@ -2,6 +2,22 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.27.0] - 2026-12-13
+
+### Added
+
+- Stage 1 Gate 0：DEP 宿主在完成工单中执行 Context Pack 的 allowlist 测试命令，记录真实退出码、耗时、输出哈希和 `hostVerifiedTests`；与 worker 自报测试对比，不一致标记 `integrityMismatch`。
+- Context Pack 新增 `ownedPaths` / `nonGoals`；写后范围门检查实际 diff，越界时 `fleet_review(passed)` 返回 `scope_violation`。
+- 审计快照：evidence digest 使用冻结的审计版本；审计追加不再单独使已有证据失效，实质变化仍返回 409。
+- `fleet_verify`：root 工具，使用 DSH 本地 subagent（默认 `minimal` preset、clean context、无工具/无写入）进行独立验收；严格 JSON、超时释放、失败绝不写 passed。
+- 返工护栏：同一工单最多两次自动/手动 rework；相同 findings 签名或未变化的补丁拒绝再次返工；审查记录 schema v10。
+- `docs/EVAL-stage1.md`：12 题评测矩阵、对比组、指标与晋级门槛。
+
+### Changed
+
+- 数据库 schema v10；旧库自动迁移。
+- Gate 0 只把真正执行过的测试视为证据；非 allowlist 的 `git diff` 等建议命令被标记 rejected，不再导致虚假的 Gate 0 失败。
+
 ## [0.26.0] - 2026-12-13
 
 ### Added

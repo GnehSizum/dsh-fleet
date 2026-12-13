@@ -165,6 +165,8 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds` 各为 2。面板修改的上限在 SQLite 中持久化。 |
 | `schedule.repoConcurrency` | 默认 `0`，保持原队列顺序；正数启用按仓库轮转和每仓库并发上限，仓库内保持 FIFO。 |
 | `timeoutMs` / `baseRef` | Codex 和 DeepSeek 单轮超时默认 `1800000` ms。新工作树基准默认 `HEAD`。 |
+| `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。 |
+| `review` | `enabled` 默认 `true`；`agentPreset` 默认 `minimal`（必须含只读/无写工具）；超时 `180000` ms；`maxReworks` 默认 `2`。 |
 | `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`（仅告警）。 |
 | `fallback` | 默认启用 `codex` → `agy` 单次交接。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
@@ -220,7 +222,7 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 
 ## 工具与报告参考
 
-八个工具仅向有会话 header、无 `parentSession` 和子会话 `origin` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
+九个工具仅向有会话 header、无 `parentSession` 和子会话 `origin` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
@@ -230,10 +232,11 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 | `fleet_collect` | `{ticketId}` | 最新完整 Report 和 `mode`。规划报告包含 `plan`，实现报告可含测试、用量和产物。 |
 | `fleet_evidence` | `{ticketId}` | 绑定当前代次/运行/报告的只读证据：真实 patch（上限 64 KiB）、文件、报告、测试、Context Pack、审计摘要和 `evidenceDigest`。补丁和报告均视为不可信数据。 |
 | `fleet_review` | `{ticketId, verdict, summary, findings, expectedGeneration, expectedRunId, expectedReportId, expectedEvidenceDigest?, requestId, rework?}` | 记录独立审查；`failed`/过期证据/代次不符返回 409。仅 `changes_requested + rework: true` 会把 findings 追加到原工单并生成新代次。 |
+| `fleet_verify` | `{ticketId, rework?, requestId?, timeoutMs?}` | 先取证（可能运行 Gate 0），再用 `review.agentPreset` 启动干净的只读 Verifier，记录审查；超时、无服务、无效 JSON 均返回错误，绝不写 passed。 |
 | `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
 | `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
 
-`ready` 表示实现者提交结果，不等于验收通过；审查状态独立记录。根会话或独立 Verifier 先调用 `fleet_evidence`，再调用 `fleet_review`；需要返工时使用带 `expectedEvidenceDigest` 和幂等 `requestId` 的 `changes_requested`，最多由调用方控制返工轮次。P0 不自动启动 Verifier，流程见 [docs/VERIFIER.md](docs/VERIFIER.md)。
+`ready` 表示实现者提交结果，不等于验收通过；审查状态独立记录。推荐流程是 `fleet_verify`：取证（含 Gate 0）→ 独立只读 Verifier → 自动记录 `fleet_review`；也可手动 `fleet_evidence` + `fleet_review`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
 
 执行器最终消息只输出一个 JSON 对象。`summary` 最多 400 字符。新 `blocked` 报告须给出 `question: {text, options?}`，其余填 `null`，旧缺问题报告标记 `legacy: true`。`next` 给出后续建议，无建议填 `null`。
 

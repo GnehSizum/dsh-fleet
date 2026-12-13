@@ -49,7 +49,17 @@ function newFilePatch(path: string, mode: number, data: Buffer) {
     (text.endsWith('\n') ? '' : '\\ No newline at end of file\n')
 }
 
-export async function readPatch(dir: string, baseCommit: string, signal?: AbortSignal) {
+export function checkScope(files: string[], ownedPaths: string[] = []) {
+  const prefixes = ownedPaths.map(path => path.replace(/\/$/, ''))
+  const unowned = prefixes.length ? files.filter(file =>
+    !prefixes.some(prefix => file === prefix || file.startsWith(prefix + '/'))).map(redact) : []
+  return {
+    status: !prefixes.length ? 'skipped' : unowned.length ? 'failed' : 'passed',
+    unowned, violations: unowned.map(path => ({ path, code: 'unowned_path' })),
+  }
+}
+
+export async function readPatch(dir: string, baseCommit: string, signal?: AbortSignal, ownedPaths?: string[]) {
   const run = (...args: string[]) => readGit(dir, args, signal)
   // --no-textconv does not disable clean/process filters on unstaged files.
   if (await run('config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$')) {
@@ -114,6 +124,6 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   if ((await run('rev-parse', '--verify', 'HEAD')).trim() !== head) throw new Error('取证期间 HEAD 变化')
   const safe = Buffer.from(redact(patch))
   const truncated = safe.length > maxPatch || /^Binary files .*differ$/m.test(patch)
-  return { head, files: [...files].map(redact), fingerprint: hash.digest('hex'), truncated,
+  return { head, files: [...files].map(redact), scope: checkScope([...files], ownedPaths), fingerprint: hash.digest('hex'), truncated,
     patch: safe.subarray(0, maxPatch).toString().replace(/\uFFFD$/, '') }
 }

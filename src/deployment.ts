@@ -12,6 +12,12 @@ export const fallbackModels: Record<AgentKind, readonly string[]> = {
   codex: ['gpt-6.2-sol', 'gpt-6.2-astra'], agy: ['gemini-4-neon-high'], ds: ['deepseek-flash'],
 }
 
+const allowedCommands = [
+  'pnpm test', 'pnpm check', 'npm test', 'npm check', 'yarn test', 'yarn check', 'bun test', 'bun check',
+  'pnpm run test', 'pnpm run check', 'npm run test', 'npm run check', 'yarn run test', 'yarn run check',
+  'bun run test', 'bun run check', 'pytest', 'go test', 'go test ./...', 'cargo test', 'make test',
+]
+
 const codex = Schema.object({
   model: Schema.string().min(1),
   effort: Schema.union(reasoningEfforts).default('medium'),
@@ -44,6 +50,19 @@ export const Config = Schema.object({
   }).default({}),
   timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(1_800_000),
   baseRef: Schema.string().min(1).default('HEAD'),
+  review: Schema.object({
+    enabled: Schema.boolean().default(true),
+    agentPreset: Schema.string().pattern(/^\S+$/).default('minimal'),
+    timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(180_000),
+    maxReworks: Schema.natural().max(2).default(2),
+  }).default({}),
+  verification: Schema.object({
+    enabled: Schema.boolean().default(true),
+    allowedCommands: Schema.array(Schema.string().min(1)).default(allowedCommands),
+    timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(300_000),
+    maxOutputBytes: Schema.natural().min(1).default(65_536),
+    maxCommands: Schema.natural().min(1).max(5).default(5),
+  }).default({}),
   budget: Schema.object({
     maxTicketTokens: Schema.natural().default(0),
     lowQuotaPercent: Schema.natural().max(100).default(10),

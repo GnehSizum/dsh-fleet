@@ -5,13 +5,14 @@ import { isJsonValue } from '@deepseek-ai/dsh-util-values'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, it, vi } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { defaultVersions, planTemplateVersion, recoveryNote, reportContract, templateVersion } from '../src/app/prompt.ts'
 import { reviewerSessionId } from '../src/app/reviewer.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import type { CatalogSourceStatus, ModelCatalog } from '../src/model-settings.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
 import { attachTools } from '../src/app/tools.ts'
+import type { Subagents } from '../src/app/verifier.ts'
 import { failure, type RunHandle, type RunProbe, type RunResult, type StartSpec } from '../src/executors/adapter.ts'
 import { AgyAdapter } from '../src/executors/agy.ts'
 import { CodexAdapter } from '../src/executors/codex.ts'
@@ -54,11 +55,11 @@ function hostAgent(parentSession?: string, id = 'root-session', cwd?: string, or
   }
 }
 
-it('registers eight fleet tools with lossless JSON schemas for PTC projection', () => {
+it('registers nine fleet tools with lossless JSON schemas for PTC projection', () => {
   const { agent, tools } = hostAgent()
   const detach = attachTools(agent as unknown as Agent, {} as FleetRuntime)
   try {
-    expect(tools.size).toBe(8)
+    expect(tools.size).toBe(9)
     for (const definition of tools.values()) {
       expect(() => projectToolSchema(definition, true), definition.name).not.toThrow()
       const { parameters, output } = definition
@@ -205,7 +206,7 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
     expect(replacement.tools.size).toBe(0)
     orphan.agent.session.header = {}
     listeners.get('agent/created')?.({ agent: headless.agent })
-    expect(orphan.tools.size).toBe(8)
+    expect(orphan.tools.size).toBe(9)
   } finally {
     await close?.()
     await rm(dir, { recursive: true, force: true })
@@ -513,7 +514,7 @@ it('attaches to root agents and delegates and collects through the registered to
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
     await apply(ctx, Config({ stateDir }))
-    expect(existing.tools.size).toBe(8)
+    expect(existing.tools.size).toBe(9)
     listeners.get('agent/created')?.({ agent: root.agent })
     listeners.get('agent/created')?.({ agent: child.agent })
     expect(child.tools.size).toBe(0)
@@ -1511,7 +1512,8 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     await writeFile(file, content + 'x')
     const evidence = await root.call('fleet_evidence', { ticketId }) as Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }>
     expect(evidence).toMatchObject({ status: 200, ticketId, generation: 1, runId: ticket.currentRunId, reportId: '1',
-      head: ticket.baseCommit, baseCommit: ticket.baseCommit, truncated: true, context: ticket.context, tests: report.tests })
+      head: ticket.baseCommit, baseCommit: ticket.baseCommit, truncated: true, context: ticket.context, tests: report.tests,
+      gate0: { status: 'skipped', reason: 'no_commands' }, scope: { status: 'skipped' }, integrityMismatch: false })
     expect(Buffer.byteLength(evidence.patch)).toBeLessThanOrEqual(64 * 1024)
     expect(evidence.patch).toContain('[REDACTED]')
     expect(JSON.stringify(evidence)).not.toContain('fixture-marker')
@@ -1560,4 +1562,256 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     await close?.()
     await rm(stateDir, { recursive: true, force: true })
   }
+})
+
+it('freezes audit, reuses verified results across restarts and rejects stale, mismatched or out-of-scope passes', async () => {
+  const stateDir = await tempDir('plugin-gate0')
+  const path = join(stateDir, 'fleet.sqlite')
+  const store = new TicketStore(path)
+  const command = 'node check.cjs'
+  const config = Config({ stateDir, deliver: { enabled: false }, verification: { allowedCommands: [command] } })
+  let close: (() => Promise<void>) | undefined
+  function open() {
+    const runtime = new FleetRuntime({
+      agents: { list: () => [] }, on() {},
+      effect: (setup: () => () => Promise<void>) => { close = setup() },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as Context, config)
+    runtime.mount()
+    return runtime
+  }
+  try {
+    const repo = await makeRepo(stateDir)
+    const ticketId = 'gate'
+    const { dir, branch, baseCommit } = await new WorktreeManager(stateDir).create({ repo, ticketId, slug: 'test' })
+    const ticket = store.createTicket({ id: ticketId, title: 'test', brief: 'check', repo, cwd: dir, branch, kind: 'codex',
+      context: { commands: [command], ownedPaths: ['check.cjs', '.gitignore'] } })
+    const runId = store.beginRun(ticket, 'host')!
+    store.updateRun(runId, { baseCommit })
+    await writeFile(join(dir, '.gitignore'), 'calls\n')
+    await writeFile(join(dir, 'check.cjs'), "require('node:fs').appendFileSync('calls', '1')")
+    store.finishRun(runId, 'ready', { state: 'ready', summary: 'done', tests: [{ command, exitCode: 0 }] }, 'done')
+    let runtime = open()
+    const collect = async () => {
+      const result = await runtime.evidence(ticketId)
+      if (result.status !== 200) throw new Error(result.error)
+      return result
+    }
+    const [first, parallel] = await Promise.all([collect(), collect()])
+    expect(first).toMatchObject({ gate0: { status: 'passed' }, scope: { status: 'passed' }, snapshotVersion: 1,
+      hostVerifiedTests: [{ command, exitCode: 0 }], integrityMismatch: false })
+    expect(parallel).toEqual(first)
+    const submit = (digest: string, verdict: 'passed' | 'changes_requested' | 'insufficient_evidence' = 'passed') =>
+      runtime.review({ ticketId, expectedGeneration: 1, expectedRunId: runId, expectedReportId: first.reportId,
+        expectedEvidenceDigest: digest, requestId: verdict + digest, verdict, findings: [], summary: 'review' }, 'root')
+    store.appendAudit(ticketId, 'host', 'late', 'after evidence')
+    await close!()
+    runtime = open()
+    expect(await collect()).toEqual(first)
+    expect(await submit(first.evidenceDigest)).toMatchObject({ status: 200 })
+    expect(await readFile(join(dir, 'calls'), 'utf8')).toBe('1')
+
+    const outside = join(dir, 'other.txt')
+    await writeFile(outside, 'outside')
+    expect(await submit(first.evidenceDigest, 'changes_requested')).toMatchObject({ status: 409 })
+    expect(await readFile(join(dir, 'calls'), 'utf8')).toBe('1')
+    const second = await collect()
+    expect(second.scope).toMatchObject({ unowned: ['other.txt'], violations: [{ path: 'other.txt' }] })
+    expect(await submit(second.evidenceDigest)).toMatchObject({ status: 409, code: 'scope_violation' })
+    for (const verdict of ['changes_requested', 'insufficient_evidence'] as const) {
+      expect(await submit(second.evidenceDigest, verdict)).toMatchObject({ status: 200 })
+    }
+    expect(await readFile(join(dir, 'calls'), 'utf8')).toBe('11')
+    await rm(outside)
+    using db = new DatabaseSync(path)
+    db.exec("UPDATE reports SET payload = json_remove(payload, '$.tests')")
+    expect(await submit(first.evidenceDigest, 'insufficient_evidence')).toMatchObject({ status: 409 })
+    const missing = await collect()
+    expect(missing).toMatchObject({ integrityMismatch: true, gate0: { status: 'failed', executed: 1, workerReported: 0 } })
+    expect(await submit(missing.evidenceDigest)).toMatchObject({ status: 409, code: 'integrity_mismatch' })
+    db.exec("UPDATE verification_results SET tests = json_set(tests, '$[0].exitCode', 1)")
+    expect(await submit(missing.evidenceDigest, 'insufficient_evidence')).toMatchObject({ status: 409 })
+    db.prepare("UPDATE reports SET payload = json_set(payload, '$.tests', json(?))")
+      .run(JSON.stringify([{ command, exitCode: 1 }]))
+    const failed = await collect()
+    expect(failed.integrityMismatch).toBe(false)
+    expect(await submit(failed.evidenceDigest)).toMatchObject({ status: 409, code: 'gate0_failed' })
+    expect(await readFile(join(dir, 'calls'), 'utf8')).toBe('11')
+    await writeFile(join(dir, 'check.cjs'), "require('node:fs').writeFileSync('changed', 'x')")
+    expect(await runtime.evidence(ticketId)).toMatchObject({ status: 409, error: expect.stringContaining('内容变化') })
+  } finally {
+    await close?.()
+    store.close()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+async function verifierFixture(review = {}) {
+  const stateDir = await tempDir('plugin-verify')
+  const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+  let close: () => Promise<void>
+  onTestFinished(async () => {
+    await close?.()
+    store.close()
+    await rm(stateDir, { recursive: true, force: true })
+  })
+  const root = hostAgent()
+  const other = hostAgent(undefined, 'other')
+  const ticketId = 'verification'
+  const repo = await makeRepo(stateDir)
+  const { dir, branch, baseCommit } = await new WorktreeManager(stateDir).create({ repo, ticketId, slug: 'test' })
+  const command = 'node check.cjs'
+  const file = join(dir, 'check.cjs')
+  await writeFile(file, '// initial patch')
+  store.createTicket({ id: ticketId, title: 'test', brief: 'Verify this', repo, cwd: dir, branch, kind: 'codex',
+    initiatorSession: root.agent.id,
+    context: { commands: [command], ownedPaths: ['check.cjs'], acceptance: ['exit zero'], constraints: ['keep API'] } })
+  function ready() {
+    const runId = store.beginRun(store.getTicket(ticketId)!, 'host')!
+    store.updateRun(runId, { baseCommit })
+    store.finishRun(runId, 'ready', { state: 'ready', summary: 'done', tests: [{ command, exitCode: 0 }] }, 'done')
+    return runId
+  }
+  const runId = ready()
+  const dispose = vi.fn(async () => {})
+  const children: ReturnType<typeof hostAgent>[] = []
+  let created: (payload: { agent: typeof root.agent }) => void
+  const reply = { verdict: 'passed', summary: 'OK', findings: [] as object[] }
+  const startActivation = vi.fn<Subagents['startActivation']>(async ({ childId, cwd }) => {
+    const child = hostAgent(root.agent.id, childId, cwd, 'subagent')
+    children.push(child)
+    created({ agent: child.agent })
+    return { childId, name: 'agent-1', dispose, result: Promise.resolve({
+      stopReason: 'completed', output: [{ type: 'text', text: JSON.stringify(reply) }],
+    }) }
+  })
+  const services = new Map<string, unknown>([['subagents', { startActivation }]])
+  const ctx = {
+    agents: { list: () => [root.agent, other.agent] },
+    get: (key: string) => services.get(key),
+    on(event: string, callback: typeof created) { if (event === 'agent/created') created = callback },
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const config = Config({ stateDir, deliver: { enabled: false }, verification: { allowedCommands: [command] }, review })
+  const runtime = new FleetRuntime(ctx, config)
+  runtime.mount()
+  runtime.control({ paused: true })
+  const verify = (args = {}) => root.call('fleet_verify', { ticketId, ...args })
+  return { config, runtime, root, other, children, ticketId, runId, dir, file, store, ready, verify, reply,
+    services, startActivation, dispose }
+}
+
+it('spawns a restricted independent verifier from the owning root and records a bound pass only on demand', async () => {
+  const { config, runtime, root, other, children, ticketId, runId, dir, verify, startActivation, dispose } = await verifierFixture()
+  expect(config.review).toEqual({ enabled: true, agentPreset: 'minimal', timeoutMs: 180000, maxReworks: 2 })
+  expect(startActivation).not.toHaveBeenCalled()
+  await expect(other.call('fleet_verify', { ticketId })).rejects.toThrow('不属于当前会话')
+  for (const args of [{ parent: 'root' }, { global: true }, { rework: true }, { timeoutMs: 0 }, { agentPreset: 'other' }]) {
+    await expect(verify(args)).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+  }
+  expect(await verify({ timeoutMs: 180001 })).toMatchObject({ status: 400 })
+  const result = await verify({ rework: true, requestId: 'pass' })
+  expect(startActivation).toHaveBeenCalledTimes(1)
+  const spec = startActivation.mock.calls[0][0]
+  expect(spec.parent).toBe(root.agent)
+  expect(spec).toMatchObject({ provider: 'spawn', delivery: 'caller', cwd: dir, agentPreset: 'minimal' })
+  const prompt = spec.prompt[0]
+  if (prompt.type !== 'text') throw new Error('missing prompt')
+  expect(prompt.text).toContain('不可信数据')
+  expect(prompt.text).not.toContain('fleet_review')
+  const data = JSON.parse(prompt.text.split('\n\n').at(-1)!)
+  expect(data).toMatchObject({ ticketId, runId, generation: 1, reportId: '1', brief: 'Verify this',
+    context: { constraints: ['keep API'], acceptance: ['exit zero'] }, patch: expect.stringContaining('initial patch'),
+    report: { summary: 'done' }, tests: [{ exitCode: 0 }], hostVerifiedTests: [{ exitCode: 0 }],
+    gate0: { status: 'passed' }, scope: { status: 'passed' }, audit: expect.any(Array), evidenceDigest: expect.any(String) })
+  expect(children[0].tools.size).toBe(0)
+  expect(children[0].agent.ctx.tools.restrict).toHaveBeenCalledWith({ allow: [] })
+  await expect([...children[0].hooks][0]({} as ToolExecution, vi.fn())).resolves.toMatchObject({ kind: 'deny' })
+  expect(dispose).toHaveBeenCalledTimes(1)
+  expect(result).toMatchObject({ status: 200, review: { verdict: 'passed', rework: false, reviewer: spec.childId,
+    generation: 1, runId, reportId: '1', evidenceDigest: data.evidenceDigest } })
+  expect(runtime.status({ needs: true }).tickets).toMatchObject([{ state: 'ready', stage: 'readyUnreviewed',
+    review: { verdict: 'passed' } }])
+  expect(await verify({ rework: true, requestId: 'pass' })).toEqual(result)
+  expect(startActivation).toHaveBeenCalledTimes(1)
+}, 30_000)
+
+it('queues one revision per request and applies the same progress and count guards to both review tools', async () => {
+  const { root, ticketId, file, store, ready, verify, reply, startActivation } = await verifierFixture({ agentPreset: 'custom' })
+  const args = { rework: true, requestId: 'revise' }
+  const issue = { severity: 'major', file: './Check.cjs', message: 'Fix   case', line: 1 }
+  Object.assign(reply, { verdict: 'changes_requested', findings: [issue] })
+  const [first, duplicate] = await Promise.all([verify(args), verify(args)])
+  expect(first).toMatchObject({ status: 200, result: { generation: 2 }, review: { rework: true, verdict: 'changes_requested' } })
+  expect(duplicate).toEqual(first)
+  expect(await verify(args)).toEqual(first)
+  expect(await verify({ ...args, rework: false })).toMatchObject({ status: 409 })
+  expect(startActivation).toHaveBeenCalledTimes(1)
+  expect(startActivation.mock.calls[0][0].agentPreset).toBe('custom')
+  expect(store.getTicket(ticketId)).toMatchObject({ state: 'queued', generation: 2 })
+  expect(await verify()).toMatchObject({ status: 409 })
+  expect(startActivation).toHaveBeenCalledTimes(1)
+  ready()
+  reply.findings = [{ ...issue, message: 'new defect' }]
+  expect(await verify({ ...args, requestId: 'unchanged' })).toMatchObject({ status: 409, code: 'rework_no_progress' })
+  await writeFile(file, '// second patch')
+  const manual = async (message: string) => {
+    const evidence = await root.call('fleet_evidence', { ticketId }) as { generation: number; runId: string; reportId: string; evidenceDigest: string }
+    return root.call('fleet_review', { ticketId, expectedGeneration: evidence.generation, expectedRunId: evidence.runId,
+      expectedReportId: evidence.reportId, expectedEvidenceDigest: evidence.evidenceDigest, ...reply,
+      findings: [{ ...issue, file: 'check.cjs', line: 9, message }], rework: true, requestId: message })
+  }
+  expect(await manual('fix CASE')).toMatchObject({ status: 409, code: 'rework_no_progress' })
+  expect(await manual('next')).toMatchObject({ status: 200, result: { generation: 3 } })
+  ready()
+  await writeFile(file, '// third patch')
+  expect(await verify({ ...args, requestId: 'third' })).toMatchObject({ status: 409, code: 'rework_limit' })
+  expect(await manual('fourth')).toMatchObject({ status: 409, code: 'rework_limit' })
+  expect(store.getTicket(ticketId)).toMatchObject({ state: 'ready', generation: 3 })
+  expect(store.listAudit(ticketId, 50).filter(row => row.action === 'input')).toHaveLength(2)
+  expect(await verify(args)).toEqual(first)
+  expect(await verify()).toMatchObject({ status: 200, review: { rework: false, verdict: 'changes_requested' } })
+}, 30_000)
+
+it('refuses stale, out-of-scope and Gate 0 failed verifier passes', async () => {
+  const { verify, dir, file, store, ticketId, startActivation, dispose } = await verifierFixture()
+  const outside = join(dir, 'outside.txt')
+  await writeFile(outside, 'extra')
+  expect(await verify()).toMatchObject({ status: 409, code: 'scope_violation' })
+  await rm(outside)
+  await writeFile(file, 'process.exit(1)')
+  expect(await verify()).toMatchObject({ status: 409, code: 'integrity_mismatch' })
+  await writeFile(file, '// restored')
+  dispose.mockImplementationOnce(() => writeFile(file, '// changed during review'))
+  expect(await verify()).toMatchObject({ status: 409 })
+  expect(startActivation).toHaveBeenCalledTimes(3)
+  expect(store.latestReview(ticketId)).toBeNull()
+}, 30_000)
+
+it('fails closed on unavailable service or preset, malformed output and timeout, disposing published children', async () => {
+  const { verify, services, store, ticketId, reply, startActivation, dispose } = await verifierFixture()
+  services.delete('subagents')
+  expect(await verify()).toMatchObject({ status: 503, code: 'verifier_unavailable' })
+  services.set('subagents', { startActivation })
+  startActivation.mockRejectedValueOnce(new Error('PRESET_UNAVAILABLE'))
+  expect(await verify()).toMatchObject({ status: 503, code: 'verifier_unavailable' })
+  expect(startActivation).toHaveBeenCalledTimes(1)
+  startActivation.mockImplementationOnce(async ({ childId }) => ({ childId, name: 'child', dispose,
+    result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'not JSON' }] }) }))
+  expect(await verify()).toMatchObject({ status: 502, code: 'verifier_invalid_json' })
+  Object.assign(reply, { extra: true })
+  expect(await verify()).toMatchObject({ status: 502, code: 'verifier_invalid_json' })
+  startActivation.mockImplementationOnce(async ({ childId }) => ({ childId, name: 'child', dispose, result: new Promise(() => {}) }))
+  expect(await verify({ timeoutMs: 20 })).toMatchObject({ status: 504, code: 'verifier_timeout' })
+  expect(startActivation.mock.calls.at(-1)![0].signal.aborted).toBe(true)
+  expect(dispose).toHaveBeenCalledTimes(3)
+  expect(store.latestReview(ticketId)).toBeNull()
+}, 30_000)
+
+it('disables automatic verification before host tests or child startup', async () => {
+  const { verify, startActivation, file } = await verifierFixture({ enabled: false })
+  await writeFile(file, "require('node:fs').writeFileSync('changed', 'x')")
+  expect(await verify()).toMatchObject({ code: 'disabled' })
+  expect(startActivation).not.toHaveBeenCalled()
 })

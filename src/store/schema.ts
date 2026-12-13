@@ -180,9 +180,30 @@ function addTicketReviews(db: DatabaseSync): void {
   CREATE INDEX IF NOT EXISTS reviews_ticket ON reviews (ticket_id, id DESC)`)
 }
 
+function addEvidenceSnapshots(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS evidence_snapshots (
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE, generation INTEGER NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(run_id), report_id INTEGER NOT NULL REFERENCES reports(id),
+    head TEXT NOT NULL, version INTEGER NOT NULL, audit TEXT NOT NULL CHECK (json_valid(audit)),
+    PRIMARY KEY (ticket_id, generation, run_id, report_id, head, version)
+  );
+  CREATE TABLE IF NOT EXISTS verification_results (
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE, generation INTEGER NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(run_id), head TEXT NOT NULL, commands_hash TEXT NOT NULL,
+    tests TEXT NOT NULL CHECK (json_valid(tests)),
+    PRIMARY KEY (ticket_id, generation, run_id, head, commands_hash)
+  )`)
+}
+
+function addReviewGuards(db: DatabaseSync): void {
+  const columns = new Set(db.prepare('PRAGMA table_info(reviews)').all().map(({ name }) => name))
+  if (!columns.has('patch_digest')) db.exec('ALTER TABLE reviews ADD COLUMN patch_digest TEXT')
+  if (!columns.has('verify_request')) db.exec('ALTER TABLE reviews ADD COLUMN verify_request TEXT')
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
-  addAcknowledgedGeneration, addTicketReviews,
+  addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards,
 ]
 
 function version(db: DatabaseSync): number {

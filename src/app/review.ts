@@ -11,16 +11,30 @@ const finding = z.strictObject({
   evidence: text(1_000).optional(),
 })
 
-export const reviewSchema = z.strictObject({
-  ticketId: z.string().min(1),
+export const verdictSchema = z.strictObject({
   verdict: z.enum(['passed', 'changes_requested', 'insufficient_evidence']),
   summary: text(1_000),
   findings: z.array(finding).max(50),
+})
+
+const requestId = z.string().trim().min(1).max(128).refine(value => redact(value) === value, '请使用无敏感信息的唯一请求 ID')
+
+export const verifySchema = z.strictObject({
+  ticketId: z.string().min(1),
+  rework: z.boolean().default(false),
+  requestId: requestId.optional(),
+  timeoutMs: z.int().positive().optional(),
+}).refine(value => !value.rework || value.requestId, '返工必须提供 requestId')
+
+export type VerifyRequest = z.output<typeof verifySchema>
+
+export const reviewSchema = verdictSchema.extend({
+  ticketId: z.string().min(1),
   expectedGeneration: z.int().nonnegative(),
   expectedRunId: z.string().min(1).max(128),
   expectedReportId: z.string().regex(/^\d{1,20}$/),
   expectedEvidenceDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-  requestId: z.string().trim().min(1).max(128).refine(value => redact(value) === value, '请使用无敏感信息的唯一请求 ID'),
+  requestId,
   rework: z.boolean().optional(),
 }).refine(value => !value.rework || value.verdict === 'changes_requested',
   '仅 changes_requested 可请求返工')
@@ -28,6 +42,12 @@ export const reviewSchema = z.strictObject({
 export type ReviewRequest = z.output<typeof reviewSchema>
 export type ReviewSummary = Pick<ReviewRequest, 'verdict' | 'summary'> & { generation: number; findingsCount: number }
 export type EvidenceBinding = { baseCommit: string; head: string; evidenceDigest: string }
+
+export function findingSignature(findings: ReviewRequest['findings']) {
+  const normalize = (value: string) => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
+  return JSON.stringify(findings.map(({ severity, file, message }) =>
+    JSON.stringify([severity, normalize(file ?? '').replaceAll('\\', '/').replace(/^\.\//, ''), normalize(message)])).sort())
+}
 
 export function reworkText({ summary, findings }: ReviewRequest) {
   const lines = [
