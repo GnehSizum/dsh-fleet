@@ -36,7 +36,7 @@ it('checkpoints a legacy WAL into the v0 backup and leaves the backup alone on r
     expect(upgraded.latestReportView('ticket')).toEqual({
       reportId: '1', runId: null, generation: null, report: { state: 'ready', summary: 'WAL-only report' },
     })
-    expect(legacy.prepare('PRAGMA user_version').get()).toEqual({ user_version: 6 })
+    expect(legacy.prepare('PRAGMA user_version').get()).toEqual({ user_version: 7 })
     const backupPath = `${path}.bak-v0`
     using backup = new DatabaseSync(backupPath, { readOnly: true })
     expect(backup.prepare('PRAGMA user_version').get()).toEqual({ user_version: 0 })
@@ -66,7 +66,7 @@ it('completes a partially applied v1 report migration and keeps the v1 backup', 
   using previous = new DatabaseSync(path)
   previous.exec('PRAGMA user_version = 1; ALTER TABLE reports DROP COLUMN generation')
   new TicketStore(path).close()
-  expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 6 })
+  expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 7 })
   expect(previous.prepare('PRAGMA table_info(reports)').all().map(({ name }) => name).slice(-2))
     .toEqual(['run_id', 'generation'])
   expect(existsSync(`${path}.bak-v1`)).toBe(true)
@@ -77,7 +77,7 @@ it('rejects a future schema before changing the database or creating a backup', 
   future.exec(`PRAGMA user_version = 99; CREATE TABLE future (value TEXT); INSERT INTO future VALUES ('kept')`)
   future.close()
   const before = readFileSync(path)
-  expect(() => new TicketStore(path)).toThrow('Unsupported Fleet database schema version 99 (supported versions: 0–6)')
+  expect(() => new TicketStore(path)).toThrow('Unsupported Fleet database schema version 99 (supported versions: 0–7)')
   expect(readFileSync(path)).toEqual(before)
   expect(existsSync(`${path}-wal`)).toBe(false)
   expect(existsSync(`${path}.bak-v99`)).toBe(false)
@@ -148,6 +148,29 @@ it('attributes unambiguous v5 verdicts without inventing a historical sandbox', 
     }])
     expect(upgraded.retryTicket(ticket.id, { requestId: 'retry', expectedGeneration: 1, overrides: { model: 'fixed' } }))
       .toMatchObject({ status: 200, queued: { model: 'fixed' } })
+  } finally {
+    upgraded.close()
+  }
+})
+
+it('keeps v6 failures pending until explicitly acknowledged, including generation zero', () => {
+  const store = new TicketStore(path)
+  store.createTicket({ id: 'old', title: 'Old', brief: 'Task', kind: 'ds', repo: dir, cwd: dir, branch: 'old' })
+  store.updateTicket('old', { state: 'failed' })
+  store.close()
+  using previous = new DatabaseSync(path)
+  previous.exec('ALTER TABLE tickets DROP COLUMN acknowledged_generation; PRAGMA user_version = 6')
+  const upgraded = new TicketStore(path)
+  try {
+    expect(existsSync(`${path}.bak-v6`)).toBe(true)
+    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 7 })
+    expect(previous.prepare('SELECT acknowledged_generation FROM tickets').get()).toEqual({ acknowledged_generation: null })
+    expect(upgraded.queryTickets({ needs: true }).items).toMatchObject([
+      { id: 'old', generation: 0, acknowledged: false, stage: 'failedUnreviewed' },
+    ])
+    expect(upgraded.acknowledge('old', true)).toBe(200)
+    expect(upgraded.getTicket('old')?.acknowledged).toBe(true)
+    expect(upgraded.queryTickets({ needs: true }).total).toBe(0)
   } finally {
     upgraded.close()
   }

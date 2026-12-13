@@ -157,7 +157,7 @@ export function parseLimitDraft(draft: LimitDraft): FleetControlUpdate | undefin
   return update
 }
 
-export type TicketAction = 'cancel' | 'answer' | 'read' | 'retry' | 'input' | 'recheck' | 'redeliver'
+export type TicketAction = 'cancel' | 'answer' | 'read' | 'acknowledge' | 'retry' | 'input' | 'recheck' | 'redeliver'
 
 export function ticketError(action: TicketAction, status?: number, code?: string) {
   switch (code) {
@@ -167,6 +167,7 @@ export function ticketError(action: TicketAction, status?: number, code?: string
     case 'invalid_continuation': return 'invalid_continuation'
     case 'continuation_conflict': return 'continuationConflict'
     case 'stale_report': return 'readConflict'
+    case 'acknowledge_conflict': return 'acknowledgeConflict'
     case 'recheck_conflict': return 'recheckConflict'
     case 'recheck_enqueue_failed': return 'recheckEnqueueFailed'
     case 'delivery_conflict': return 'deliveryConflict'
@@ -179,14 +180,16 @@ export function ticketError(action: TicketAction, status?: number, code?: string
     case 'answer': return conflict ? 'answerConflict' : 'answerError'
     case 'cancel': return conflict ? 'cancelConflict' : 'cancelError'
     case 'read': return conflict ? 'readConflict' : 'readError'
+    case 'acknowledge': return conflict ? 'acknowledgeConflict' : 'acknowledgeError'
     case 'recheck': return conflict ? 'recheckConflict' : 'recheckError'
     case 'redeliver': return conflict ? 'deliveryConflict' : 'deliveryError'
     default: return conflict ? 'continuationConflict' : 'continuationError'
   }
 }
 
-export function ticketOutcome(action: TicketAction, result: { cancelled?: boolean; state?: string }) {
+export function ticketOutcome(action: TicketAction, result: { cancelled?: boolean; state?: string; acknowledged?: boolean }) {
   if (action === 'cancel') return result.cancelled ? 'cancelled' : 'cancelRejected'
+  if (action === 'acknowledge') return result.acknowledged ? 'failureIgnored' : 'failureRestored'
   if (action === 'recheck') return result.state === 'queued' ? 'recheckQueued' : 'recheckBlocked'
   if (action === 'redeliver') return 'deliveryQueued'
 }

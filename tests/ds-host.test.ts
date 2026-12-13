@@ -466,7 +466,7 @@ it('cleans up confirmed legacy sessions and UUID workspace titles while leaving 
   registry.list.mockReturnValue([oldWorkspace, orphanWorkspace, customWorkspace, otherWorkspace])
   const ticket = (id: string, cwd: string, state: Ticket['state'], externalId?: string): Ticket => ({
     id, cwd, state, externalId, title, kind: 'ds', mode: 'implement', repo: '/repo', branch: 'worker', brief: 'Do the task',
-    attempts: 1, generation: 0, createdAt: 0, updatedAt: 0,
+    attempts: 1, generation: 0, acknowledged: false, createdAt: 0, updatedAt: 0,
   })
 
   await host.cleanupLegacy([

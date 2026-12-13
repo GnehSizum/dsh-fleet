@@ -407,10 +407,10 @@ export class FleetRuntime {
       ...(includeRepos && { repos: this.store.listRepos(query.initiatorSession) }),
       ...(query.initiatorSession !== undefined && !ticketId && { running }),
       tickets: items.map(({
-        id, title, repo, kind, mode, fallbackFrom, state, stage, generation, currentRunId, initiatorSession, createdAt, updatedAt,
+        id, title, repo, kind, mode, fallbackFrom, state, stage, generation, acknowledged, currentRunId, initiatorSession, createdAt, updatedAt,
         startedAt, finishedAt, summary, runModel, runEffort, usage,
       }) => ({
-        id, title, repo, kind, mode, state, stage, generation, currentRunId, initiatorSession,
+        id, title, repo, kind, mode, state, stage, generation, acknowledged, currentRunId, initiatorSession,
         ...(fallbackFrom && { fallbackFrom, kindLabel: fallbackLabel(kind, fallbackFrom) }),
         ...ticketTimes({ state, createdAt, updatedAt }, { startedAt, finishedAt }),
         summary, model: runModel, effort: runEffort, usage,
@@ -762,6 +762,10 @@ export class FleetRuntime {
 
   markRead(ticketId: string, reportId?: string) {
     return this.store.markRead(ticketId, reportId)
+  }
+
+  acknowledge(ticketId: string, acknowledged: boolean) {
+    return this.store.acknowledge(ticketId, acknowledged)
   }
 
   markBatchRead(ticketIds: readonly string[]) {

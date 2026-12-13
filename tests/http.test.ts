@@ -46,6 +46,7 @@ function fixture(server = endpoint, runtime?: Pick<FleetRuntime, 'promptSettings
     retryDelivery: vi.fn<FleetRuntime['retryDelivery']>(),
     recheck: vi.fn<Parameters<typeof fleetRoute>[1]['recheck']>(),
     markRead: vi.fn<Parameters<typeof fleetRoute>[1]['markRead']>(),
+    acknowledge: vi.fn<FleetRuntime['acknowledge']>(),
     markBatchRead: vi.fn<FleetRuntime['markBatchRead']>(),
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
     health: vi.fn<Parameters<typeof fleetRoute>[1]['health']>(),
@@ -373,7 +374,7 @@ it.each(['retry', 'input'] as const)('validates and protects the %s route and re
 it('returns the ticket list and looks up detail by decoded ticket ID', async () => {
   const { fleet, call } = fixture()
   const ticket = {
-    id: 'ticket-a', title: 'Example', kind: 'codex', mode: 'implement', state: 'queued',
+    id: 'ticket-a', title: 'Example', kind: 'codex', mode: 'implement', state: 'queued', acknowledged: false,
     brief: 'Example', repo: '/repo', cwd: '/repo', branch: 'fleet/example', attempts: 0, generation: 0, createdAt: 1, updatedAt: 1,
   } as const
   const detail = { ticket, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
@@ -437,7 +438,7 @@ it('maps session to initiatorSession and combines it with needs, state and kind'
   const { fleet, call } = fixture()
   const initiatorSession = 'session-示例+1'
   const ticket = {
-    id: 'ticket-a', title: 'Example', repo: '/repo', kind: 'ds', mode: 'implement', state: 'blocked', stage: 'attention',
+    id: 'ticket-a', title: 'Example', repo: '/repo', kind: 'ds', mode: 'implement', state: 'blocked', stage: 'attention', acknowledged: false,
     usage: { inputTokens: null, outputTokens: null, totalTokens: null },
     initiatorSession, generation: 1, currentRunId: 'run', elapsedMs: 0, runElapsedMs: 0, summary: null, model: null, effort: null,
   } as const
@@ -501,6 +502,24 @@ it('posts an answer, preserves the supplied text and maps stale and unknown atte
   expect((await call(url, { ...post, body: JSON.stringify({ answer: 'Yes' }) })).status).toBe(400)
   expect((await call(url)).status).toBe(404)
   expect(fleet.answer).toHaveBeenCalledTimes(3)
+})
+
+it('requires a same-origin POST with an explicit boolean to acknowledge one failed ticket', async () => {
+  const { fleet, call } = fixture()
+  const url = `${prefix}/ticket%2Da/acknowledge`
+  const post = { method: 'POST', body: '{"acknowledged":true}' }
+  expect((await call(url)).status).toBe(404)
+  expect((await call(url, { ...post, headers: { host: headers.host } })).status).toBe(403)
+  for (const body of ['', '{', '{}', '{"acknowledged":1}', '{"acknowledged":"false"}', '{"acknowledged":true,"extra":1}']) {
+    expect(await call(url, { ...post, body })).toEqual({ status: 400, payload: { error: 'Invalid Fleet acknowledge body' } })
+  }
+  expect(fleet.acknowledge).not.toHaveBeenCalled()
+  fleet.acknowledge.mockReturnValueOnce(200).mockReturnValueOnce(200).mockReturnValueOnce(409).mockReturnValueOnce(404)
+  expect(await call(url, post)).toEqual({ status: 200, payload: { acknowledged: true } })
+  expect(await call(url, { ...post, body: '{"acknowledged":false}' })).toEqual({ status: 200, payload: { acknowledged: false } })
+  expect(fleet.acknowledge.mock.calls).toEqual([['ticket-a', true], ['ticket-a', false]])
+  expect(await call(url, post)).toMatchObject({ status: 409, payload: { code: 'acknowledge_conflict', ticketId: 'ticket-a' } })
+  expect(await call(url, post)).toEqual({ status: 404, payload: { error: 'Ticket not found' } })
 })
 
 it('requires the displayed report ID and rejects stale read receipts', async () => {
@@ -779,6 +798,8 @@ it('only accepts generation-bound model corrections on retry and keeps the next 
     const { fleet, call } = fixture()
     fleet.retry.mockImplementation(runtime.retry.bind(runtime))
     fleet.detail.mockImplementation(runtime.detail.bind(runtime))
+    fleet.status.mockImplementation(runtime.status.bind(runtime))
+    fleet.acknowledge.mockImplementation(runtime.acknowledge.bind(runtime))
     const path = `${prefix}/correct`
     const post = (body: object) => call(path + '/retry', { method: 'POST', body: JSON.stringify(body) })
     const ticket = store.createTicket({ id: 'correct', title: 'Test', brief: 'Test', kind: 'ds',
@@ -791,6 +812,10 @@ it('only accepts generation-bound model corrections on retry and keeps the next 
       tool: 'bash', decision: 'deny', revision: 4, reasonCode: 'stale_verdict',
     }))
     store.finishRun(first, 'failed', { state: 'failed', summary: 'Old failure' }, 'error')
+    expect((await call(path + '/acknowledge', { method: 'POST', body: '{"acknowledged":true}' })).status).toBe(200)
+    expect((await call(prefix + '?needs=true')).payload.total).toBe(0)
+    expect((await call(prefix)).payload.tickets).toMatchObject([{ state: 'failed', acknowledged: true, stage: null }])
+    expect((await call(path)).payload).toMatchObject({ ticket: { acknowledged: true }, action: { kind: 'retry' } })
     const overrides = { model: 'fixed', effort: null }
     const body = { requestId: 'correction', expectedGeneration: 1, expectedRunId: first, overrides }
     for (const invalid of [{ ...body, expectedGeneration: undefined }, { ...body, overrides: { ...overrides, repo: '/' } },

@@ -437,6 +437,47 @@ it('derives and prioritizes needs before pagination and tracks the report that w
   expect(store.getRun(originalRun)?.outcome).toBe('blocked')
 })
 
+it('acknowledges only the failed generation without changing the ticket or its execution history', () => {
+  const ticket = insert('failure', { initiatorSession: 'session' })
+  const needs = () => store.queryTickets({ needs: true, initiatorSession: 'session' })
+  expect(store.acknowledge('missing', true)).toBe(404)
+  expect(store.acknowledge(ticket.id, true)).toBe(409)
+  const first = store.beginRun(ticket, 'host')!
+  const failure = { state: 'failed', summary: 'Failed' } as const
+  store.finishRun(first, 'failed', failure, failure.summary)
+  const before = store.getTicket(ticket.id)!
+  const report = store.latestReportView(ticket.id)
+  const run = store.getRun(first)
+  const audit = store.listAudit(ticket.id, 100)
+  expect(before).toMatchObject({ acknowledged: false, generation: 1, state: 'failed' })
+  expect(store.markBatchRead([ticket.id])).toEqual({ read: 1, missing: [] })
+  expect(needs().total).toBe(1)
+  expect(store.acknowledge(ticket.id, true)).toBe(200)
+  expect(store.acknowledge(ticket.id, true)).toBe(200)
+  store.close()
+  store = new TicketStore(dbPath)
+  expect(needs()).toMatchObject({ total: 0, items: [] })
+  expect(store.queryTickets({ state: 'failed' }).items).toMatchObject([{ ...before, acknowledged: true, stage: null }])
+  expect(store.getTicket(ticket.id)).toEqual({ ...before, acknowledged: true })
+  expect(store.latestReportView(ticket.id)).toEqual(report)
+  expect(store.getRun(first)).toEqual(run)
+  expect(store.listAudit(ticket.id, 100)).toEqual(audit)
+
+  expect(store.acknowledge(ticket.id, false)).toBe(200)
+  expect(needs()).toMatchObject({ total: 1, items: [{ ...before, stage: 'failedUnreviewed' }] })
+  expect(store.acknowledge(ticket.id, true)).toBe(200)
+  expect(store.retryTicket(ticket.id, { requestId: 'retry' })).toMatchObject({
+    status: 200, queued: { generation: 2, acknowledged: false },
+  })
+  expect(store.acknowledge(ticket.id, false)).toBe(409)
+  const second = store.beginRun(store.getTicket(ticket.id)!, 'host')!
+  store.finishRun(second, 'failed', failure, failure.summary)
+  expect(needs()).toMatchObject({ total: 1, items: [{ generation: 2, acknowledged: false, stage: 'failedUnreviewed' }] })
+  using db = new DatabaseSync(dbPath, { readOnly: true })
+  expect(db.prepare('SELECT acknowledged_generation FROM tickets WHERE id = ?').get(ticket.id))
+    .toEqual({ acknowledged_generation: 1 })
+})
+
 it('marks the latest reports once per ticket and skips only missing tickets', () => {
   for (const id of ['a', 'b', 'no-report']) {
     insert(id)

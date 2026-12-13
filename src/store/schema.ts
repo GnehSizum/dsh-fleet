@@ -158,7 +158,16 @@ function addRunContext(db: DatabaseSync): void {
   ) WHERE generation IS NULL AND actor IN ('policy', 'judge', 'l3')`)
 }
 
-const migrations = [migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext]
+function addAcknowledgedGeneration(db: DatabaseSync): void {
+  if (!db.prepare('PRAGMA table_info(tickets)').all().some(({ name }) => name === 'acknowledged_generation')) {
+    db.exec('ALTER TABLE tickets ADD COLUMN acknowledged_generation INTEGER')
+  }
+}
+
+const migrations = [
+  migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
+  addAcknowledgedGeneration,
+]
 
 function version(db: DatabaseSync): number {
   const current = Number(db.prepare('PRAGMA user_version').get()?.user_version)

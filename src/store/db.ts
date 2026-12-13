@@ -52,6 +52,7 @@ export interface Ticket extends ModelOptions {
   state: TicketState
   attempts: number
   generation: number
+  acknowledged: boolean
   currentRunId?: string
   externalId?: string
   fallbackFrom?: AgentKind
@@ -191,7 +192,7 @@ const droppedDelivery = `state = 'dropped' AND last_error IS NOT 'withdrawn' AND
 const deliveryLeaseMs = 60_000
 
 const ticketColumns = `id, title, brief, kind, mode, repo, cwd, branch, base_commit AS baseCommit, state, attempts,
-  model, effort, model_kind AS modelKind,
+  model, effort, model_kind AS modelKind, acknowledged_generation IS generation AS acknowledged,
   generation, current_run_id AS currentRunId, external_id AS externalId, fallback_from AS fallbackFrom, write_scope AS writeScope,
   initiator_session AS initiatorSession, policy_revision AS policyRevision, created_at AS createdAt, updated_at AS updatedAt`
 
@@ -210,7 +211,7 @@ const ticketSummary = `CASE
 END`
 const stagePriority = `CASE
   WHEN state = 'blocked' AND EXISTS (SELECT 1 FROM attention WHERE ${pendingAttention}) THEN 1
-  WHEN state = 'failed' THEN 2
+  WHEN state = 'failed' AND acknowledged_generation IS NOT generation THEN 2
   WHEN state = 'ready' AND (
     SELECT CAST(id AS TEXT) IS NOT tickets.last_read_report_id FROM reports
     WHERE ticket_id = tickets.id ORDER BY id DESC LIMIT 1
@@ -220,12 +221,13 @@ const stagePriority = `CASE
 END`
 
 function toTicket(row: unknown): Ticket {
-  const ticket = row as Omit<Ticket, 'externalId' | 'fallbackFrom' | 'writeScope' | 'initiatorSession' | 'policyRevision' | 'currentRunId'> & {
+  const ticket = row as Omit<Ticket, 'externalId' | 'fallbackFrom' | 'writeScope' | 'initiatorSession' | 'policyRevision' | 'currentRunId' | 'acknowledged'> & {
+    acknowledged: number
     externalId: string | null; fallbackFrom: AgentKind | null; writeScope: WriteScope | null
     initiatorSession: string | null; policyRevision: number | null; currentRunId: string | null
   }
   return {
-    ...ticket, externalId: ticket.externalId ?? undefined, fallbackFrom: ticket.fallbackFrom ?? undefined,
+    ...ticket, acknowledged: !!ticket.acknowledged, externalId: ticket.externalId ?? undefined, fallbackFrom: ticket.fallbackFrom ?? undefined,
     writeScope: ticket.writeScope ?? undefined, initiatorSession: ticket.initiatorSession ?? undefined,
     policyRevision: ticket.policyRevision ?? undefined, currentRunId: ticket.currentRunId ?? undefined,
     model: ticket.model ?? undefined, effort: ticket.effort ?? undefined, modelKind: ticket.modelKind ?? undefined,
@@ -861,6 +863,15 @@ export class TicketStore {
         ? this.db.prepare(markLatestRead).run(ticketId)
         : this.db.prepare(`UPDATE tickets SET last_read_report_id = ?
           WHERE id = ? AND CAST(${latestReportId} AS TEXT) = ?`).run(reportId, ticketId, reportId)
+      if (changes) return 200
+      return this.getTicket(ticketId) ? 409 : 404
+    })
+  }
+
+  acknowledge(ticketId: string, acknowledged: boolean): 200 | 404 | 409 {
+    return this.write(() => {
+      const { changes } = this.db.prepare(`UPDATE tickets SET acknowledged_generation = CASE WHEN ? THEN generation END
+        WHERE id = ? AND state = 'failed'`).run(Number(acknowledged), ticketId)
       if (changes) return 200
       return this.getTicket(ticketId) ? 409 : 404
     })

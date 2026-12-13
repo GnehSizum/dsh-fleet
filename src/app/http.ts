@@ -10,10 +10,11 @@ import { promptResetSchema, promptUpdateSchema } from './prompt-settings.ts'
 import type { FleetRuntime } from './runtime.ts'
 
 type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
-  'markBatchRead' | 'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
+  'acknowledge' | 'markBatchRead' | 'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
   'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
+const acknowledgeBody = z.strictObject({ acknowledged: z.boolean() })
 const batchReadBody = z.strictObject({
   ticketIds: z.array(z.string().trim().min(1).max(128)).min(1).max(maxBatchReadSize),
 })
@@ -110,7 +111,7 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
       let ticketAction: string | undefined
       try {
         url = new URL(req.url ?? '/', 'http://localhost')
-        const match = /^\/fleet\/api\/tickets\/([^/]+)(?:\/(cancel|answer|retry|input|recheck|read|redeliver))?$/.exec(url.pathname)
+        const match = /^\/fleet\/api\/tickets\/([^/]+)(?:\/(cancel|answer|retry|input|recheck|read|acknowledge|redeliver))?$/.exec(url.pathname)
         if (match) {
           ticketId = decodeURIComponent(match[1])
           ticketAction = match[2]
@@ -310,6 +311,19 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           } else if (result.status === 409) {
             json(res, 409, { ...result.body, code: 'recheck_conflict', ticketId })
           } else json(res, result.status, result.body)
+        } else if (req.method === 'POST' && ticketId && ticketAction === 'acknowledge') {
+          let body: z.output<typeof acknowledgeBody>
+          try {
+            body = acknowledgeBody.parse(await readBody(req))
+          } catch {
+            req.resume()
+            json(res, 400, { error: 'Invalid Fleet acknowledge body' })
+            return
+          }
+          const status = fleet.acknowledge(ticketId, body.acknowledged)
+          if (status === 200) json(res, status, body)
+          else if (status === 409) json(res, status, { code: 'acknowledge_conflict', ticketId, error: 'Ticket is not failed' })
+          else json(res, status, { error: 'Ticket not found' })
         } else if (req.method === 'POST' && ticketId && ticketAction === 'read') {
           let body: z.output<typeof readReceiptBody>
           try {

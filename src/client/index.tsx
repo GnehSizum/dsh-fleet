@@ -195,6 +195,9 @@ const zh = {
   answerError: '无法提交回答。可以重试。',
   answerSaved: '回答已提交，第 {generation} 代已排队。', generation: '执行代次 {generation}',
   markRead: '标记已读', readError: '无法标记已读。', readConflict: '报告已更新，请查看最新报告后再标记已读。',
+  ignoreFailure: '忽略失败', restoreFailure: '取消忽略', ignored: '已忽略',
+  failureIgnored: '已忽略本次失败。可在「工单」中筛选「失败」查看。', failureRestored: '已取消忽略，工单已回到待复查。',
+  acknowledgeError: '无法更新忽略状态，请重试。', acknowledgeConflict: '工单已不处于失败状态，请查看最新详情。',
   checkTicket: '选择工单 #{id}', checkPage: '全选当前页', checkedCount: '已选 {count} 张', clearSelection: '取消选择',
   batchReadDone: '已标记 {count} 张已读', batchMissing: '{count} 张不存在',
   branch: '分支', tests: '测试', command: '命令', exitCode: '退出码', artifacts: '产物',
@@ -331,6 +334,9 @@ const en: Record<keyof typeof zh, string> = {
   answerError: 'Could not submit the answer. You can retry.',
   answerSaved: 'Answer submitted. Generation {generation} was queued.', generation: 'Generation {generation}',
   markRead: 'Mark as read', readError: 'Could not mark the report as read.',
+  ignoreFailure: 'Ignore failure', restoreFailure: 'Undo ignore', ignored: 'Ignored',
+  failureIgnored: 'Failure ignored. Filter by Failed in Tickets to find it.', failureRestored: 'Failure restored to Needs review.',
+  acknowledgeError: 'Could not update the ignore status. Try again.', acknowledgeConflict: 'This ticket is no longer failed. Check the latest details.',
   checkTicket: 'Select ticket #{id}', checkPage: 'Select this page', checkedCount: '{count} selected', clearSelection: 'Clear selection',
   batchReadDone: 'Marked {count} as read', batchMissing: '{count} not found',
   readConflict: 'The report has changed. Review the latest report before marking it as read.',
@@ -363,7 +369,8 @@ type T = TranslateNS<typeof ns>
 type TicketList = ReturnType<FleetRuntime['status']>
 type TicketRow = TicketList['tickets'][number]
 type TicketDetailData = NonNullable<ReturnType<FleetRuntime['detail']>>
-type TicketActionBody = AnswerRequest | (RetryRequest & { overrides?: RetryModel }) | AppendInputRequest | { reportId: string } | { runKey: string }
+type TicketActionBody = AnswerRequest | (RetryRequest & { overrides?: RetryModel }) | AppendInputRequest |
+  { reportId: string } | { runKey: string } | { acknowledged: boolean }
 type ControlView = ReturnType<FleetRuntime['control']>
 
 class FleetHttpError extends Error {
@@ -1413,7 +1420,7 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
     const continuation = action === 'retry' || action === 'input'
     try {
       const result = await request<{
-        generation?: number; cancelled?: boolean; state?: string; probe?: 'alive' | 'gone' | 'unknown'
+        generation?: number; cancelled?: boolean; acknowledged?: boolean; state?: string; probe?: 'alive' | 'gone' | 'unknown'
       }>(`${path}/${action}`, controller.signal, 'POST', body)
       if (!controller.signal.aborted) {
         const outcome = ticketOutcome(action, result)
@@ -1468,9 +1475,10 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
   const expectedRun = { expectedGeneration: current.generation, expectedRunId: current.currentRunId ?? null }
   const latestState = current.state
   const attention = latestState === 'blocked' ? data?.attention : undefined
-  const stage = data && latestState === 'blocked'
-    ? attention ? 'attention' : 'blockedLegacy'
+  const stage = latestState === 'failed' ? current.acknowledged ? null : 'failedUnreviewed'
+    : data && latestState === 'blocked' ? attention ? 'attention' : 'blockedLegacy'
     : latestState === row.state ? row.stage : null
+  const acknowledgeLabel = t(current.acknowledged ? 'restoreFailure' : 'ignoreFailure')
   const answer = draft && draft.attentionId === attention?.attentionId ? draft.answer : ''
   const action = data?.action
   const disabled = !!saving || !!action?.disabledReason
@@ -1507,6 +1515,7 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
           <h2>{data?.ticket.title ?? row.title}</h2>
           <div className="fleet-meta">
             {stage && <Pill tone={stageTones[stage]}>{t(stage)}</Pill>}
+            {current.acknowledged && <Pill tone="neutral">{t('ignored')}</Pill>}
             <Pill tone={stateTones[latestState]}>{t(latestState)}</Pill>
             <span className="fleet-executor">{executorLabel(data?.ticket ?? row)}</span>
           </div>
@@ -1518,6 +1527,11 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
       </button>}
       {reportIdToRead && <button type="button" disabled={!!saving} onClick={() => void mutate('read', { reportId: reportIdToRead })}>
         <Icon name="check" />{t('markRead')}
+      </button>}
+      {data && latestState === 'failed' && <button type="button" aria-label={acknowledgeLabel}
+        aria-busy={saving === 'acknowledge'} disabled={!!saving}
+        onClick={() => void mutate('acknowledge', { acknowledged: !current.acknowledged })}>
+        {saving === 'acknowledge' ? t('loading') : acknowledgeLabel}
       </button>}
     </header>
     <div className="fleet-detail-content">
@@ -1673,6 +1687,7 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, batch, narrow,
       <div className="fleet-ticket-top">
         <strong className="fleet-ellipsis">{title}</strong>
         {stage && <Pill tone={stageTones[stage]}>{t(stage)}</Pill>}
+        {row.acknowledged && <Pill tone="neutral">{t('ignored')}</Pill>}
       </div>
       <div className="fleet-ticket-meta">
         {selected && <span className="fleet-contrast-label">{t('selected')}</span>}

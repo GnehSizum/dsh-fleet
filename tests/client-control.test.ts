@@ -271,6 +271,15 @@ it('distinguishes action outcomes and gives recovery advice by code', () => {
   expect(ticketError('redeliver', 409, 'delivery_conflict')).toBe('deliveryConflict')
 })
 
+it('reports both failure acknowledgement outcomes and rejects stale or missing tickets', () => {
+  expect(ticketOutcome('acknowledge', { acknowledged: true })).toBe('failureIgnored')
+  expect(ticketOutcome('acknowledge', { acknowledged: false })).toBe('failureRestored')
+  expect(ticketError('acknowledge', 409, 'acknowledge_conflict')).toBe('acknowledgeConflict')
+  expect(ticketError('acknowledge', 409)).toBe('acknowledgeConflict')
+  expect(ticketError('acknowledge', 404)).toBe('ticketMissing')
+  expect(ticketError('acknowledge', 400)).toBe('acknowledgeError')
+})
+
 it('routes delivery warnings to a dedicated filter across ticket states', () => {
   const filters = healthTicketFilters({ type: 'delivery', pending: 3, stuck: 1, dropped: 2 })
   expect(filters).toEqual({ tab: 'tickets', state: 'deliveryIssues', kind: 'all', offset: 0, q: '' })
