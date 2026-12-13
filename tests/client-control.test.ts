@@ -4,8 +4,9 @@ import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
 import {
-  adjacentPanelTab, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
+  adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
   initialTicketFilters, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
+  pruneSelection, togglePage, toggleTicket,
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
@@ -151,6 +152,28 @@ it('shares search and executor filters while keeping each list state and page', 
   expect(ticketFiltersForTab('tickets', filters, 10)).toEqual(filters)
 })
 
+it('toggles individual tickets and selects only the current page from a mixed selection', () => {
+  const first = new Set(['a'])
+  expect(toggleTicket(first, 'b')).toEqual(new Set(['a', 'b']))
+  expect(toggleTicket(first, 'a').size).toBe(0)
+  expect(first).toEqual(new Set(['a']))
+  const page = ['a', 'b']
+  const all = togglePage(new Set(['a', 'off-page']), page)
+  expect(all).toEqual(new Set(page))
+  expect(togglePage(all, page).size).toBe(0)
+  expect(togglePage(first, []).size).toBe(0)
+})
+
+it('prunes vanished tickets and submits only unique visible IDs without a report ID', () => {
+  const checked = new Set(['a', 'b', 'c'])
+  expect(pruneSelection(checked, ['b', 'd'])).toEqual(new Set(['b']))
+  expect(batchReadBody(checked, ['a', 'a', 'c', 'd'])).toEqual({ ticketIds: ['a', 'c'] })
+  expect(batchReadBody(checked, ['d'])).toBeUndefined()
+  expect(batchReadBody(new Set(), ['a'])).toBeUndefined()
+  const ids = Array.from({ length: 101 }, (_, i) => String(i))
+  expect(batchReadBody(new Set(ids), ids)).toBeUndefined()
+})
+
 it('distinguishes first use, no pending work and no matches, then clears to all with the same page size', () => {
   const needs = ticketFiltersForTab('needs', initialTicketFilters, 0)
   const filtered = { ...needs, repo: '/b', offset: 50, limit: 50 } as const
@@ -159,6 +182,9 @@ it('distinguishes first use, no pending work and no matches, then clears to all 
   expect(ticketEmptyState(needs, ['/a'])).toBe('empty')
   expect(ticketEmptyState(initialTicketFilters, ['/a'])).toBe('emptyAll')
   expect(ticketEmptyState(filtered, ['/a', '/b'])).toBe('emptyAll')
+  expect(ticketEmptyState(filtered, ['/a', '/b'], true)).toBe('empty')
+  expect(ticketEmptyState(needs, [], true)).toBe('empty')
+  expect(ticketEmptyState(initialTicketFilters, ['/a'], true)).toBe('emptyAll')
   const cleared = clearedTicketFilters({ ...filtered, kind: 'ds', q: 'test' })
   expect(cleared).toEqual({ state: 'all', repo: '', kind: 'all', q: '', offset: 0, limit: 50 })
   expect(ticketQueryString(cleared)).toBe('offset=0&limit=50')

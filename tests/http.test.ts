@@ -18,6 +18,7 @@ import { tempDir } from './support.ts'
 
 const endpoint = { host: '127.0.0.1', port: 3080, protocol: 'http:' as const }
 const prefix = '/fleet/api/tickets'
+const batchReadPath = '/fleet/api/batch/read'
 const controlPath = '/fleet/api/control'
 const judgePath = '/fleet/api/judge'
 const promptPath = '/fleet/api/prompt'
@@ -45,6 +46,7 @@ function fixture(server = endpoint, runtime?: Pick<FleetRuntime, 'promptSettings
     retryDelivery: vi.fn<FleetRuntime['retryDelivery']>(),
     recheck: vi.fn<Parameters<typeof fleetRoute>[1]['recheck']>(),
     markRead: vi.fn<Parameters<typeof fleetRoute>[1]['markRead']>(),
+    markBatchRead: vi.fn<FleetRuntime['markBatchRead']>(),
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
     health: vi.fn<Parameters<typeof fleetRoute>[1]['health']>(),
     quota: vi.fn<Parameters<typeof fleetRoute>[1]['quota']>(),
@@ -523,6 +525,24 @@ it('requires the displayed report ID and rejects stale read receipts', async () 
   expect((await call(url)).status).toBe(404)
 })
 
+it('accepts a bounded batch of distinct IDs without routing it to a single ticket', async () => {
+  const { fleet, call } = fixture()
+  expect((await call(batchReadPath)).status).toBe(404)
+  for (const body of ['', '{', '{}', '[]', '{"ticketIds":"a"}', '{"ticketIds":[]}', '{"ticketIds":[" "]}',
+    '{"ticketIds":["a",2]}', '{"ticketIds":["a"],"reportId":"1"}', JSON.stringify({ ticketIds: Array(101).fill('a') }),
+    ' '.repeat(128 * 1024) + '{"ticketIds":["a"]}']) {
+    expect(await call(batchReadPath, { method: 'POST', body }))
+      .toEqual({ status: 400, payload: { error: 'Invalid Fleet batch read body' } })
+  }
+  expect(fleet.markBatchRead).not.toHaveBeenCalled()
+  const result = { read: 1, missing: ['missing'] }
+  fleet.markBatchRead.mockReturnValueOnce(result)
+  expect(await call(batchReadPath, { method: 'POST', body: '{"ticketIds":["a","missing","a"]}' }))
+    .toEqual({ status: 200, payload: result })
+  expect(fleet.markBatchRead).toHaveBeenCalledWith(['a', 'missing'])
+  expect(fleet.markRead).not.toHaveBeenCalled()
+})
+
 it('keeps an unseen report unread when another tab polls before a delayed receipt arrives', async () => {
   const stateDir = await tempDir('read-receipts')
   let stop: (() => Promise<void>) | undefined
@@ -545,6 +565,7 @@ it('keeps an unseen report unread when another tab polls before a delayed receip
     fleet.detail.mockImplementation(runtime.detail.bind(runtime))
     fleet.status.mockImplementation(runtime.status.bind(runtime))
     fleet.markRead.mockImplementation(runtime.markRead.bind(runtime))
+    fleet.markBatchRead.mockImplementation(runtime.markBatchRead.bind(runtime))
     const read = (reportId: string) => call(`${path}/read`, { method: 'POST', body: JSON.stringify({ reportId }) })
     const needs = () => call(`${prefix}?needs=true`)
 
@@ -574,6 +595,12 @@ it('keeps an unseen report unread when another tab polls before a delayed receip
     expect((await read(secondTab.reportId)).status).toBe(200)
     expect((await read(firstTab.reportId)).status).toBe(409)
     expect((await read(secondTab.reportId)).status).toBe(200)
+    expect((await needs()).payload.total).toBe(0)
+
+    store.appendReport('ticket-a', report)
+    expect((await needs()).payload.total).toBe(1)
+    expect(await call(batchReadPath, { method: 'POST', body: '{"ticketIds":["ticket-a","missing","ticket-a"]}' }))
+      .toEqual({ status: 200, payload: { read: 1, missing: ['missing'] } })
     expect((await needs()).payload.total).toBe(0)
   } finally {
     await stop?.()
@@ -635,7 +662,7 @@ it.each(['{', 'null', '{"enabled":true}'])('rejects invalid judge reset body %j'
   expect(fleet.resetJudgeSettings).not.toHaveBeenCalled()
 })
 
-it.each([`${prefix}/ticket-a/cancel`, `${prefix}/ticket-a/answer`, `${prefix}/ticket-a/read`, controlPath, judgePath, `${judgePath}/reset`])('protects %s against unmarked, cross-origin, non-loopback and rebinding requests', async (url) => {
+it.each([`${prefix}/ticket-a/cancel`, `${prefix}/ticket-a/answer`, `${prefix}/ticket-a/read`, batchReadPath, controlPath, judgePath, `${judgePath}/reset`])('protects %s against unmarked, cross-origin, non-loopback and rebinding requests', async (url) => {
   const { fleet, call } = fixture()
   const post = { method: 'POST', body: '{}' }
   expect((await call(url, { ...post, headers: { host: headers.host } })).status).toBe(403)
@@ -647,12 +674,14 @@ it.each([`${prefix}/ticket-a/cancel`, `${prefix}/ticket-a/answer`, `${prefix}/ti
   expect(fleet.cancel).not.toHaveBeenCalled()
   expect(fleet.answer).not.toHaveBeenCalled()
   expect(fleet.markRead).not.toHaveBeenCalled()
+  expect(fleet.markBatchRead).not.toHaveBeenCalled()
   expect(fleet.control).not.toHaveBeenCalled()
   expect(fleet.updateJudgeSettings).not.toHaveBeenCalled()
   expect(fleet.resetJudgeSettings).not.toHaveBeenCalled()
   expect(publicBinding.fleet.cancel).not.toHaveBeenCalled()
   expect(publicBinding.fleet.answer).not.toHaveBeenCalled()
   expect(publicBinding.fleet.markRead).not.toHaveBeenCalled()
+  expect(publicBinding.fleet.markBatchRead).not.toHaveBeenCalled()
   expect(publicBinding.fleet.control).not.toHaveBeenCalled()
   expect(publicBinding.fleet.updateJudgeSettings).not.toHaveBeenCalled()
   expect(publicBinding.fleet.resetJudgeSettings).not.toHaveBeenCalled()

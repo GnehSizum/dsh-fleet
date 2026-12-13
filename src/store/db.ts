@@ -8,7 +8,7 @@ import type { DeliveryHealth } from '../health.ts'
 import type { RetryModel } from '../app/model-settings.ts'
 import type { PromptMetadata } from '../app/prompt.ts'
 import { reportSchema, type Report, type Usage } from '../reports/schema.ts'
-import type { AppendInputRequest, CancelRequest, ExpectedRun, RetryRequest } from '../ticket-input.ts'
+import { maxBatchReadSize, type AppendInputRequest, type CancelRequest, type ExpectedRun, type RetryRequest } from '../ticket-input.ts'
 import { migrateDatabase } from './schema.ts'
 
 const ticketStates = ['queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done'] as const
@@ -198,6 +198,7 @@ const ticketColumns = `id, title, brief, kind, mode, repo, cwd, branch, base_com
 const pendingAttention = `attention.ticket_id = tickets.id AND attention.state = 'pending'
   AND attention.run_id = tickets.current_run_id AND attention.generation = tickets.generation`
 const latestReportId = '(SELECT id FROM reports WHERE ticket_id = tickets.id ORDER BY id DESC LIMIT 1)'
+const markLatestRead = `UPDATE tickets SET last_read_report_id = CAST(${latestReportId} AS TEXT) WHERE id = ?`
 const searchableSummary = `COALESCE(
   CASE WHEN tickets.state = 'running' THEN (SELECT progress_summary FROM runs WHERE run_id = tickets.current_run_id) END,
   (SELECT json_extract(payload, '$.summary') FROM reports WHERE id = ${latestReportId})
@@ -857,12 +858,24 @@ export class TicketStore {
   markRead(ticketId: string, reportId?: string): 200 | 404 | 409 {
     return this.write(() => {
       const { changes } = reportId === undefined
-        ? this.db.prepare(`UPDATE tickets SET last_read_report_id = CAST(${latestReportId} AS TEXT) WHERE id = ?`)
-          .run(ticketId)
+        ? this.db.prepare(markLatestRead).run(ticketId)
         : this.db.prepare(`UPDATE tickets SET last_read_report_id = ?
           WHERE id = ? AND CAST(${latestReportId} AS TEXT) = ?`).run(reportId, ticketId, reportId)
       if (changes) return 200
       return this.getTicket(ticketId) ? 409 : 404
+    })
+  }
+
+  markBatchRead(ticketIds: readonly string[]) {
+    if (!ticketIds.length || ticketIds.length > maxBatchReadSize) throw new RangeError('Invalid batch read size')
+    const ids = new Set(ticketIds)
+    return this.write(() => {
+      const update = this.db.prepare(markLatestRead)
+      const missing: string[] = []
+      for (const id of ids) {
+        if (!update.run(id).changes) missing.push(id)
+      }
+      return { read: ids.size - missing.length, missing }
     })
   }
 

@@ -29,9 +29,9 @@ import {
 import type { AnswerRequest, PendingAttention, TicketStage, TicketState } from '../store/db.ts'
 import { maxInputLength, type AppendInputRequest, type RetryRequest } from '../ticket-input.ts'
 import {
-  adjacentPanelTab, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
+  adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
   initialTicketFilters, isComposing, kinds, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
-  shouldSubmitAnswer, ticketError, ticketOutcome, type TicketAction,
+  pruneSelection, shouldSubmitAnswer, ticketError, ticketOutcome, togglePage, toggleTicket, type TicketAction,
   type LimitDraft, type PanelTab, type TicketFilters, type TicketFilterState,
 } from './control.ts'
 import { judgeNameFields, parseJudgeDraft, type JudgeDraft } from './judge-settings.ts'
@@ -62,6 +62,7 @@ declare module '@deepseek-ai/dsh-client-ui-sidebar-right/client' {
   }
 }
 const api = '/fleet/api/tickets'
+const batchReadApi = '/fleet/api/batch/read'
 const controlApi = '/fleet/api/control'
 const judgeApi = '/fleet/api/judge'
 const promptApi = '/fleet/api/prompt'
@@ -194,6 +195,8 @@ const zh = {
   answerError: '无法提交回答。可以重试。',
   answerSaved: '回答已提交，第 {generation} 代已排队。', generation: '执行代次 {generation}',
   markRead: '标记已读', readError: '无法标记已读。', readConflict: '报告已更新，请查看最新报告后再标记已读。',
+  checkTicket: '选择工单 #{id}', checkPage: '全选当前页', checkedCount: '已选 {count} 张', clearSelection: '取消选择',
+  batchReadDone: '已标记 {count} 张已读', batchMissing: '{count} 张不存在',
   branch: '分支', tests: '测试', command: '命令', exitCode: '退出码', artifacts: '产物',
   next: '下一步', reportJson: '报告原文', copyPath: '复制路径', copied: '已复制', copyError: '无法复制路径。',
   'view.fleet': '派工', sessionFleet: '本会话的派工', sessionEmpty: '本会话还没有派工',
@@ -328,6 +331,8 @@ const en: Record<keyof typeof zh, string> = {
   answerError: 'Could not submit the answer. You can retry.',
   answerSaved: 'Answer submitted. Generation {generation} was queued.', generation: 'Generation {generation}',
   markRead: 'Mark as read', readError: 'Could not mark the report as read.',
+  checkTicket: 'Select ticket #{id}', checkPage: 'Select this page', checkedCount: '{count} selected', clearSelection: 'Clear selection',
+  batchReadDone: 'Marked {count} as read', batchMissing: '{count} not found',
   readConflict: 'The report has changed. Review the latest report before marking it as read.',
   branch: 'Branch', tests: 'Tests', command: 'Command', exitCode: 'Exit code', artifacts: 'Artifacts',
   next: 'Next steps', reportJson: 'Raw report', copyPath: 'Copy path', copied: 'Copied', copyError: 'Could not copy the path.',
@@ -367,7 +372,7 @@ class FleetHttpError extends Error {
 
 async function request<T>(path: string, signal: AbortSignal, method = 'GET',
   body?: FleetControlUpdate | JudgeSettingsUpdate | PromptSettingsUpdate | ModelSettingsUpdate | SessionModelSettingsUpdate |
-    TicketActionBody,
+    TicketActionBody | { ticketIds: string[] },
 ): Promise<T> {
   const headers: Record<string, string> = { 'x-fleet-request': '1' }
   if (body !== undefined) headers['content-type'] = 'application/json'
@@ -1607,8 +1612,9 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
   </div>
 }
 
-function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
+function TicketRows({ tickets = [], groups, selectedId, onSelect, batch, narrow, t }: {
   tickets?: readonly TicketRow[]; groups?: readonly { stage: TicketStage | null; tickets: readonly TicketRow[] }[]
+  batch?: { checked: ReadonlySet<string>; disabled: boolean; toggle: (id: string) => void }
   selectedId?: string; onSelect: (id: string | undefined, listbox: HTMLElement | null) => void; narrow: boolean; t: T
 }) {
   const listId = useId()
@@ -1629,7 +1635,7 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
   }
 
   function navigateList(event: KeyboardEvent<HTMLDivElement>) {
-    if (!rows.length) return
+    if (event.target !== event.currentTarget || !rows.length) return
     const current = rows.findIndex((row) => row.id === activeId)
     let next: TicketRow | undefined
     switch (event.key) {
@@ -1655,7 +1661,7 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
       : state === 'waiting' ? t('appendInput') : state === 'blocked' ? t('recheck') : undefined
     const description = [next, summary || (state === 'running' ? t('noProgress') : undefined)].filter(Boolean).join(' · ')
     const selected = selectedId === id
-    return <div key={id} id={optionId(id)} role="option" aria-selected={selected} className="fleet-ticket"
+    const option = <div key={id} id={optionId(id)} role="option" aria-selected={selected} className="fleet-ticket"
       data-cursor={narrow && id === activeId || undefined}
       data-tone={stage ? stageTones[stage] : stateTones[state]} title={title} onClick={(event) => {
         const listbox = event.currentTarget.closest<HTMLElement>('[role="listbox"]')
@@ -1680,6 +1686,14 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
       </div>
       <span className="fleet-ticket-summary fleet-wrap fleet-muted">{row.repo}</span>
       {description && <span className="fleet-ticket-summary fleet-ellipsis" title={description}>{description}</span>}
+    </div>
+    if (!batch) return option
+    return <div key={id} className="fleet-ticket-row" role="presentation">
+      <label>
+        <input type="checkbox" aria-label={t('checkTicket', { id: id.slice(0, 8) })}
+          checked={batch.checked.has(id)} disabled={batch.disabled} onChange={() => batch.toggle(id)} />
+      </label>
+      {option}
     </div>
   }
 
@@ -1812,20 +1826,37 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
   const [composing, setComposing] = useState(false)
   const pendingView = listTab === 'needs'
   const query = ticketFiltersForTab(listTab, filters, needsOffset)
-  const { data, error, refresh: refreshTickets } = usePolling<TicketList>(`${api}?${ticketQueryString(query)}&includeRepos=true`, revision)
+  const queryString = ticketQueryString(query)
+  const { data, error, refresh: refreshTickets } = usePolling<TicketList>(`${api}?${queryString}&includeRepos=true`, revision)
   const unfilteredNeeds = pendingView && filters.kind === 'all' && !filters.repo && !filters.q
   const { data: needs } = usePolling<TicketList>(unfilteredNeeds ? undefined : `${api}?needs=true&limit=1`, revision)
   const needsCount = (unfilteredNeeds ? data : needs)?.total
   const [selected, setSelected] = useState<string>()
   const [directId, setDirectId] = useState<string>()
   const direct = usePolling<TicketList>(directId ? `${api}?ticketId=${encodeURIComponent(directId)}&limit=1` : undefined, revision)
-  const emptyState = ticketEmptyState(query, data?.repos)
+  const [checked, setChecked] = useState<ReadonlySet<string>>(new Set())
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchFeedback, setBatchFeedback] = useState<{ text: string; error?: boolean; read?: number }>()
+  const batchRequest = useRef<AbortController | undefined>(undefined)
+  const emptyState = ticketEmptyState(query, data?.repos, !!batchFeedback?.read)
   const [continuedRow, setContinuedRow] = useState<TicketRow>()
   const control = useDispatchControl(revision, refresh)
   const { data: health, refresh: refreshHealth } = usePolling<FleetHealth>(healthApi, 0, true, 30_000)
   const [queuedNotice, setQueuedNotice] = useState<QueuedNotice>()
   const { offset: queryOffset } = query
   const { offset } = pageBounds(queryOffset, filters.limit, data?.total ?? 0)
+
+  useLayoutEffect(() => {
+    setChecked(new Set())
+    setBatchFeedback(undefined)
+    setBatchBusy(false)
+    // A completed write still refreshes the panel, but belongs to the old page.
+    return () => { batchRequest.current = undefined }
+  }, [activeTab, queryString, search])
+
+  useLayoutEffect(() => {
+    if (data) setChecked(current => pruneSelection(current, data.tickets.map(row => row.id)))
+  }, [data])
 
   const applySearch = useCallback((value: string) => {
     const q = value.trim()
@@ -1913,6 +1944,40 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
   }
 
   const tickets = data?.tickets ?? []
+  const pageIds = tickets.map(row => row.id)
+  const batchDisabled = batchBusy || composing || search.trim() !== filters.q
+
+  function changeSelection(next: ReadonlySet<string>) {
+    setChecked(next)
+    setBatchFeedback(undefined)
+  }
+
+  async function markCheckedRead() {
+    const body = batchReadBody(checked, pageIds)
+    if (!body || batchDisabled || batchRequest.current) return
+    const controller = new AbortController()
+    batchRequest.current = controller
+    setBatchBusy(true)
+    setBatchFeedback(undefined)
+    try {
+      const { read, missing } = await request<ReturnType<FleetRuntime['markBatchRead']>>(batchReadApi, controller.signal, 'POST', body)
+      setRevision(value => value + 1)
+      if (batchRequest.current !== controller) return
+      setChecked(new Set())
+      const done = t('batchReadDone', { count: String(read) })
+      setBatchFeedback({ read, text: missing.length ? `${done} · ${t('batchMissing', { count: String(missing.length) })}` : done })
+    } catch (error) {
+      if (batchRequest.current !== controller) return
+      const text = error instanceof FleetHttpError ? t(ticketError('read', error.status, error.code)) : t('network_error')
+      setBatchFeedback({ text, error: true })
+    } finally {
+      if (batchRequest.current === controller) {
+        batchRequest.current = undefined
+        setBatchBusy(false)
+      }
+    }
+  }
+
   const groups = pendingView ? groupPendingTickets(tickets) : undefined
   const listedRow = tickets.find((row) => row.id === (directId ?? selected))
   const selectedRow = direct.data?.tickets[0] ?? listedRow ?? (continuedRow?.id === selected ? continuedRow : undefined)
@@ -2031,18 +2096,37 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
         <div className="fleet-grid">
           <section ref={list} tabIndex={-1} className="fleet-list" aria-label={t('tickets')}>
             {error && <ErrorBanner t={t} onRetry={() => void refreshTickets()} />}
+            {pageIds.length > 0 && <div className="fleet-batch" aria-busy={batchBusy}>
+              <label>
+                <input type="checkbox" checked={checked.size === pageIds.length} disabled={batchDisabled}
+                  ref={node => { if (node) node.indeterminate = checked.size > 0 && checked.size < pageIds.length }}
+                  onChange={() => changeSelection(togglePage(checked, pageIds))} />
+                {t('checkPage')}
+              </label>
+              {checked.size > 0 && <>
+                <span>{t('checkedCount', { count: String(checked.size) })}</span>
+                <button type="button" className="fleet-primary" disabled={batchDisabled} onClick={markCheckedRead}>
+                  {t(batchBusy ? 'loading' : 'markRead')}
+                </button>
+                <button type="button" disabled={batchDisabled} onClick={() => changeSelection(new Set())}>{t('clearSelection')}</button>
+              </>}
+            </div>}
+            {batchFeedback && <p role={batchFeedback.error ? 'alert' : 'status'}
+              className={batchFeedback.error ? 'fleet-error' : 'fleet-muted'}>{batchFeedback.text}</p>}
             {!data && !error && <TicketListLoading t={t} />}
             {data && data.total === 0 && !error && !directId && <EmptyState icon={emptyState === 'noTickets' ? 'agents' : 'inbox'}
               title={t(emptyState)} hint={emptyState === 'noTickets' ? undefined : t(emptyState === 'emptyAll' ? 'emptyFilterHelp' : 'emptyHelp')}>
               {emptyState === 'noTickets' ? <FirstTicket t={t} health={health} onSettings={() => selectTab('settings')} />
                 : emptyState === 'emptyAll' && <button type="button" onClick={clearFilters}>{t('clearFilters')}</button>}
             </EmptyState>}
-            <TicketRows tickets={tickets} groups={groups} selectedId={listedRow?.id} narrow={narrow} onSelect={(id, listbox) => {
-              if (id) rememberList(listbox)
-              setDirectId(undefined)
-              setContinuedRow(narrow ? tickets.find(row => row.id === id) : undefined)
-              setSelected(id)
-            }} t={t} />
+            <TicketRows tickets={tickets} groups={groups} selectedId={listedRow?.id} narrow={narrow}
+              batch={{ checked, disabled: batchDisabled, toggle: id => changeSelection(toggleTicket(checked, id)) }}
+              onSelect={(id, listbox) => {
+                if (id) rememberList(listbox)
+                setDirectId(undefined)
+                setContinuedRow(narrow ? tickets.find(row => row.id === id) : undefined)
+                setSelected(id)
+              }} t={t} />
             {data && data.total > filters.limit && <TicketPagination total={data.total} offset={offset} limit={filters.limit} onPage={changePage} t={t} />}
           </section>
           {selectedRow && <section ref={detail} tabIndex={-1} className="fleet-detail" aria-label={t('detail')}>

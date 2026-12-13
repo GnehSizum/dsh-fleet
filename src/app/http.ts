@@ -2,7 +2,7 @@ import type { WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { defaultTicketLimit, maxTicketLimit, ticketStateFilters } from '../store/db.ts'
-import { maxInputLength } from '../ticket-input.ts'
+import { maxBatchReadSize, maxInputLength } from '../ticket-input.ts'
 import { controlUpdateSchema } from './control.ts'
 import { judgeSettingsUpdateSchema } from './judge-settings.ts'
 import { modelRevisionSchema, modelSettingsUpdateSchema, retryModelSchema, sessionIdSchema, sessionModelSettingsUpdateSchema } from './model-settings.ts'
@@ -10,10 +10,13 @@ import { promptResetSchema, promptUpdateSchema } from './prompt-settings.ts'
 import type { FleetRuntime } from './runtime.ts'
 
 type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
-  'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
+  'markBatchRead' | 'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
   'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
+const batchReadBody = z.strictObject({
+  ticketIds: z.array(z.string().trim().min(1).max(128)).min(1).max(maxBatchReadSize),
+})
 const requestId = z.string().trim().min(1)
 const expectedRun = {
   expectedGeneration: z.int().nonnegative().optional(),
@@ -229,6 +232,16 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           const { session, ...filters } = query.data
           const { offset, limit } = filters
           json(res, 200, { ...fleet.status(session === undefined ? filters : { ...filters, initiatorSession: session }), offset, limit })
+        } else if (req.method === 'POST' && pathname === '/fleet/api/batch/read') {
+          let body: z.output<typeof batchReadBody>
+          try {
+            body = batchReadBody.parse(await readBody(req))
+          } catch {
+            req.resume()
+            json(res, 400, { error: 'Invalid Fleet batch read body' })
+            return
+          }
+          json(res, 200, fleet.markBatchRead([...new Set(body.ticketIds)]))
         } else if (req.method === 'GET' && ticketId && !ticketAction) {
           const detail = fleet.detail(ticketId)
           if (detail) json(res, 200, detail)

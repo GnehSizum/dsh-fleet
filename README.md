@@ -92,7 +92,7 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 
 ## 面板
 
-- **待处理**是默认页，按待回答、待复查、待阅读和待核查分组，标签显示待处理总数。
+- **待处理**是默认页，按待回答、待复查、待阅读和待核查分组，标签显示待处理总数。列表支持勾选当前页、全选当前页和批量标记已读；批量已读只清除待阅读，待复查和待回答仍保留。
 - **工单**的状态默认是「进行中」，包括排队、运行和等待。可切换到单个状态或查看全部。「待处理」和「工单」都支持执行器筛选、按标题或摘要搜索和 10、20、50 条分页，切换标签时保留筛选和搜索。
 - **设置**包含派工控制、模型默认值、提示词与审查设置。各组独立保存。
 - 首次使用时可展开「如何派工」。筛选无结果时可清除筛选，页数超过一页时才显示分页控件。
@@ -103,7 +103,7 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 
 Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/health` 提供 `status`、`checkedAt`、`executors`、`circuit`、`queue`、`pendingDeliveries`、`stuckDeliveries`、`droppedDeliveries` 及可选的 `lastFailure`。工单操作位于 `POST /fleet/api/tickets/:id/` 下，`answer` 接收 `{ attentionId, requestId, answer }`，`retry` 接收 `{ requestId }`，`input` 接收 `{ requestId, text }`，说明最多 4000 字符且须含非空白字符。重复提交相同请求返回首次接受的代次，重启后仍然有效。请求 ID 冲突或当前状态不允许返回 409，未知工单或问题返回 404，非法请求体返回 400。
 
-`GET /fleet/api/tickets/:id` 返回最新报告和独立的字符串 `reportId`，无报告时两者均为 `null`。`report.runId` 和 `report.generation` 标识生成报告的执行轮次。续跑中新报告尚未生成时，详情仍显示上一轮报告及其代次。历史报告的两个字段为 `null`，面板显示「未知」。详情中的 `delivery` 是该工单最新的投递记录，无记录时为 `null`。`POST /fleet/api/tickets/:id/read` 接收 `{ reportId }`，可重复确认同一份仍为最新的报告。报告已更新时返回 409 并保留已读位置。
+`GET /fleet/api/tickets/:id` 返回最新报告和独立的字符串 `reportId`，无报告时两者均为 `null`。`report.runId` 和 `report.generation` 标识生成报告的执行轮次。续跑中新报告尚未生成时，详情仍显示上一轮报告及其代次。历史报告的两个字段为 `null`，面板显示「未知」。详情中的 `delivery` 是该工单最新的投递记录，无记录时为 `null`。`POST /fleet/api/tickets/:id/read` 接收 `{ reportId }`，可重复确认同一份仍为最新的报告。报告已更新时返回 409 并保留已读位置。`POST /fleet/api/batch/read` 接收 `{ ticketIds }`（1–100，服务端去重），返回 `{ read, missing }`；不存在的 ID 不影响其他工单。
 
 `POST /fleet/api/tickets/:id/recheck` 无需请求体。它核查无待答问题的 blocked 工单中未结束的恢复轮次，返回 200 和 `{ state, probe, reason }`。`state` 为 `queued` 表示已接受重排，为 `blocked` 表示仍待核查。状态或当前执行绑定冲突时返回 409。重排时同步入队出错会返回 500。入队出错的工单会保存失败报告，可在详情点击「重试」。
 

@@ -307,6 +307,25 @@ export const panelStyles = `
 .fleet-panel .fleet-grid:not(:has(.fleet-detail)) { grid-template-columns: minmax(0, 1fr); }
 .fleet-panel .fleet-list, .fleet-panel .fleet-detail { min-width: 0; min-height: 0; }
 .fleet-panel .fleet-list { display: flex; flex-direction: column; gap: .5rem; }
+.fleet-panel .fleet-batch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+  padding-inline: .25rem;
+  font-size: .8125rem;
+}
+.fleet-panel :is(.fleet-batch, .fleet-ticket-row) > label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: var(--fleet-target-min);
+  min-block-size: var(--fleet-target-min);
+  gap: .375rem;
+  cursor: pointer;
+}
+.fleet-panel .fleet-ticket-row { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+.fleet-panel .fleet-ticket-row + .fleet-ticket-row { margin-block-start: 10px; }
 .fleet-panel [role="listbox"] {
   min-block-size: 0;
   padding: .25rem;

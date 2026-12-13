@@ -1,6 +1,7 @@
 import type { FleetControlUpdate } from '../app/control.ts'
 import { queueBacklogMs, type FleetHealth } from '../health.ts'
 import type { TicketStage } from '../store/db.ts'
+import { maxBatchReadSize } from '../ticket-input.ts'
 
 export const kinds = ['codex', 'agy', 'ds'] as const
 export const panelTabs = ['needs', 'tickets', 'settings'] as const
@@ -46,7 +47,29 @@ export function clearedTicketFilters({ limit }: TicketFilters): TicketFilters {
   return { ...initialTicketFilters, state: 'all', limit }
 }
 
-export function ticketEmptyState({ state, kind, repo, q }: TicketFilters, repos?: readonly string[]) {
+export function toggleTicket(checked: ReadonlySet<string>, id: string) {
+  const next = new Set(checked)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  return next
+}
+
+export function togglePage(checked: ReadonlySet<string>, page: readonly string[]) {
+  return page.every(id => checked.has(id)) ? new Set<string>() : new Set(page)
+}
+
+export function pruneSelection(checked: ReadonlySet<string>, page: readonly string[]) {
+  const remaining = new Set(page.filter(id => checked.has(id)))
+  return remaining.size === checked.size ? checked : remaining
+}
+
+export function batchReadBody(checked: ReadonlySet<string>, page: readonly string[]) {
+  const ticketIds = [...pruneSelection(checked, page)]
+  if (ticketIds.length > 0 && ticketIds.length <= maxBatchReadSize) return { ticketIds }
+}
+
+export function ticketEmptyState({ state, kind, repo, q }: TicketFilters, repos?: readonly string[], afterBatchRead = false) {
+  if (state === 'needs' && afterBatchRead) return 'empty'
   if (repos?.length === 0) return 'noTickets'
   return state === 'needs' && kind === 'all' && !repo && !q ? 'empty' : 'emptyAll'
 }

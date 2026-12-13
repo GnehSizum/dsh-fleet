@@ -1,4 +1,5 @@
 export const maxInputLength = 4_000
+export const maxBatchReadSize = 100
 
 export interface ExpectedRun {
   expectedGeneration?: number

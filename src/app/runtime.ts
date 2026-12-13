@@ -764,6 +764,10 @@ export class FleetRuntime {
     return this.store.markRead(ticketId, reportId)
   }
 
+  markBatchRead(ticketIds: readonly string[]) {
+    return this.store.markBatchRead(ticketIds)
+  }
+
   async cancel(ticketId: string, reason: string, request?: CancelRequest, session?: string) {
     if (session !== undefined) this.scopedTicket(ticketId, session)
     const result = await this.scheduler.cancel(ticketId, reason, request)

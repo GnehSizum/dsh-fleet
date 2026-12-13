@@ -437,6 +437,49 @@ it('derives and prioritizes needs before pagination and tracks the report that w
   expect(store.getRun(originalRun)?.outcome).toBe('blocked')
 })
 
+it('marks the latest reports once per ticket and skips only missing tickets', () => {
+  for (const id of ['a', 'b', 'no-report']) {
+    insert(id)
+    store.updateTicket(id, { state: 'ready' })
+  }
+  const report = { state: 'ready', summary: 'Finished' } as const
+  store.appendReport('a', report)
+  store.appendReport('b', report)
+  store.appendReport('a', report)
+  expect(store.queryTickets({ needs: true }).total).toBe(2)
+  expect(store.markBatchRead(['a', 'missing', 'a', 'no-report', 'missing', 'b']))
+    .toEqual({ read: 3, missing: ['missing'] })
+  expect(store.queryTickets({ needs: true }).total).toBe(0)
+  expect(store.markBatchRead(['a', 'b'])).toEqual({ read: 2, missing: [] })
+  store.appendReport('a', report)
+  store.appendReport('no-report', report)
+  expect(store.queryTickets({ needs: true }).total).toBe(2)
+})
+
+it('checks the raw batch size before deduplication or writes', () => {
+  insert('a')
+  expect(() => store.markBatchRead([])).toThrow(RangeError)
+  expect(() => store.markBatchRead(Array(101).fill('a'))).toThrow(RangeError)
+  expect(store.markBatchRead(Array(100).fill('a'))).toEqual({ read: 1, missing: [] })
+})
+
+it('rolls back the entire batch on a database error', () => {
+  for (const id of ['a', 'b']) {
+    insert(id)
+    store.updateTicket(id, { state: 'ready' })
+    store.appendReport(id, { state: 'ready', summary: 'Finished' })
+  }
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec(`CREATE TRIGGER fail_read BEFORE UPDATE OF last_read_report_id ON tickets
+      WHEN OLD.id = 'b' BEGIN SELECT RAISE(ABORT, 'failed receipt'); END`)
+  } finally {
+    db.close()
+  }
+  expect(() => store.markBatchRead(['a', 'b'])).toThrow('failed receipt')
+  expect(store.queryTickets({ needs: true }).total).toBe(2)
+})
+
 it('withdraws an older pending question and retains the answer attached to each run', () => {
   const ticket = insert('repeat')
   block(ticket, 'First question')
