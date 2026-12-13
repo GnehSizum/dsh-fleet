@@ -1,0 +1,1 @@
+{"name":"dry-merge","private":true,"scripts":{"test":"node test.js","check":"node check.js"}}

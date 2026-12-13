@@ -2,6 +2,14 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.28.1] - 2026-12-13
+
+### Tests / Docs
+
+- 新增 `evals/stage1/` dry-run fixtures（pagination、merge）与 `README.md`。
+- 完成 2 题 × C/D × 2 次 = 8 张工单 dry-run：隐藏检查 8/8 通过，Gate 0/checks/Verifier 链路稳定，但题目难度不足，没有质量差异信号。
+- `docs/EVAL-stage1.md` 记录 dry-run 结果；正式 12 题仍需冻结剩余题目并把 check 脚本移出 worker 工作树。
+
 ## [0.28.0] - 2026-12-13
 
 ### Added
