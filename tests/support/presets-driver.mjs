@@ -132,16 +132,33 @@ async function run(ctx, fixture) {
 
 async function verifyWorker(ctx, root, ticketId) {
   const signal = AbortSignal.timeout(105_000)
-  const call = (name) => ctx.tools.get(name, root).execute({ ticketId }, { signal })
   let ticket
-  do {
-    await delay(250, undefined, { signal })
-    const { tickets } = await call('fleet_status')
-    assert.equal(tickets.length, 1)
-    ticket = tickets[0]
-  } while (['queued', 'running'].includes(ticket.state))
-
-  const report = reportSchema.parse(await call('fleet_collect'))
+  let report
+  if (rootPtc) {
+    // A PTC root exposes only run_code; poll the durable store instead of ctx.tools.get().
+    const db = new DatabaseSync(join(state, 'fleet.sqlite'), { readOnly: true })
+    try {
+      do {
+        await delay(250, undefined, { signal })
+        ticket = db.prepare('SELECT state FROM tickets WHERE id = ?').get(ticketId)
+        assert.ok(ticket, 'Worker ticket disappeared')
+      } while (['queued', 'running'].includes(ticket.state))
+      const row = db.prepare('SELECT payload FROM reports WHERE ticket_id = ? ORDER BY id DESC LIMIT 1').get(ticketId)
+      report = row ? reportSchema.parse(JSON.parse(row.payload)) : undefined
+    } finally {
+      db.close()
+    }
+    assert.ok(report, 'Worker report is missing')
+  } else {
+    const call = (name) => ctx.tools.get(name, root).execute({ ticketId }, { signal })
+    do {
+      await delay(250, undefined, { signal })
+      const { tickets } = await call('fleet_status')
+      assert.equal(tickets.length, 1)
+      ticket = tickets[0]
+    } while (['queued', 'running'].includes(ticket.state))
+    report = reportSchema.parse(await call('fleet_collect'))
+  }
   const db = new DatabaseSync(join(state, 'fleet.sqlite'), { readOnly: true })
   let decisions
   let turn
@@ -182,10 +199,12 @@ async function verifyWorker(ctx, root, ticketId) {
     assert.equal(transport.length, 0, 'Native worker unexpectedly used PTC')
   }
   const events = agent.session.snapshotEvents()
+  // DSH 0.3 tool/result carries only the callId; the name belongs to its tool/call.
+  const callNames = new Map(events.filter(({ type }) => type === 'tool/call').map(({ data }) => [data.callId, data.name]))
   const tool = allowed.find(({ tool }) => ['write', 'write_file', 'bash'].includes(tool) &&
     events.some(({ type, data }) => workerPtc
       ? type === 'tool/ptc-dispatch' && !data.isError && data.name === tool
-      : type === 'tool/result' && !data.message.isError && data.message.name === tool))?.tool
+      : type === 'tool/result' && !data.message.isError && callNames.get(data.message.toolCallId) === tool))?.tool
   assert.ok(tool, 'Worker audit and session are missing a successful bash or write call')
   return { detail: `ticket=${ticketId} root=${preset} worker=${worker} tool=${tool} run_code=${workerPtc}` }
 }
