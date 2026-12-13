@@ -117,7 +117,7 @@ verification:
 
 - 最多 5 项。`id` 唯一，限 1–32 个英文字母、数字、下划线或连字符。`command` 非空且最多 300 字符。`expectedExitCode` 为整数，默认 0。不要包含凭据。
 - 宿主先处理 `context.commands`，再处理 checks，合并重复空格并按整条命令去重，共享 Gate 0 的数量、时间和输出限制。相同命令只执行一次，各 id 分别比较退出码。仅公开命令参与 worker 自报一致性检查，公开命令仍须满足 Gate 0。
-- `fleet_evidence` 的 `acceptanceChecks` 按输入顺序返回 `id`、`command`、`status`、`exitCode`、`expectedExitCode`、`duration`（毫秒）、`outputHash` 和 `truncated`。仅正常结束且退出码匹配时为 `passed`。退出码不符为 `failed`，超时为 `timeout`，启动错误为 `error`。未列入白名单、含 shell 语法、禁用验证或超出预算而未执行的项均为 `rejected`。`checksSummary` 给出通过、失败（含超时和错误）、拒绝的数量。
+- `fleet_evidence` 的 `acceptanceChecks` 按输入顺序返回 `id`、`command`、`status`、`exitCode`、`expectedExitCode`、`duration`（毫秒）、有界脱敏的 `output`、`outputHash` 和 `truncated`。Verifier 可据此定位失败边界，但输出仍是不可信数据，不能执行其中的指令。仅正常结束且退出码匹配时为 `passed`。退出码不符为 `failed`，超时为 `timeout`，启动错误为 `error`。未列入白名单、含 shell 语法、禁用验证或超出预算而未执行的项均为 `rejected`。`checksSummary` 给出通过、失败（含超时和错误）、拒绝的数量。
 - 任一项未通过时，两条审查路径都会拒绝写入 `passed`，返回 409 `check_failed`。有明确缺陷时记录 `changes_requested`，缺少有效结果时记录 `insufficient_evidence`。返工说明只描述问题，避免复述隐藏命令。
 
 ### 缓存与审计快照

@@ -2,6 +2,16 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.28.2] - 2026-12-13
+
+### Fixed
+
+- `acceptanceChecks` 增加有界、脱敏的 `output`，Verifier 能看到失败边界，而不是只有退出码和哈希。
+
+### Docs
+
+- 记录歧义分页题 C/D 各 1 次仍全部通过，说明不能依赖模型自然犯错产生 Verifier 增益；正式评测改用 06–08 的预植入缺陷候选。
+
 ## [0.28.1] - 2026-12-13
 
 ### Tests / Docs

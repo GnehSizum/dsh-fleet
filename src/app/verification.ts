@@ -28,7 +28,7 @@ export function summarizeChecks(checks: AcceptanceCheck[], results: HostTest[]) 
       : test.status === 'completed' ? (test.exitCode === expectedExitCode ? 'passed' : 'failed') : test.status
     return {
       id, command, status, exitCode: test?.exitCode ?? null, expectedExitCode, duration: test?.durationMs ?? 0,
-      outputHash: test?.outputHash ?? null, truncated: test?.truncated ?? false,
+      output: test?.output ?? '', outputHash: test?.outputHash ?? null, truncated: test?.truncated ?? false,
     }
   })
   const rejected = acceptanceChecks.filter(check => check.status === 'rejected').length
