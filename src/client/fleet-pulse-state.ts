@@ -1,0 +1,26 @@
+import type { FleetRuntime } from '../app/runtime.ts'
+
+export type ClusterTicket = ReturnType<FleetRuntime['status']>['tickets'][number]
+
+export function clusterStatus({ state, stage }: Pick<ClusterTicket, 'state' | 'stage'>) {
+  return state === 'waiting' || stage === 'attention' ? 'waitingInput' : state
+}
+
+export function clusterHue(id: string) {
+  let hash = 2166136261
+  for (const character of id) hash = Math.imul(hash ^ character.codePointAt(0)!, 16777619)
+  return (hash >>> 0) % 360
+}
+
+export function clusterConfig(config: { model?: string | null; effort?: string | null } | undefined, inherited: string) {
+  const model = config?.model?.trim()
+  const effort = config?.effort?.trim()
+  return model || effort ? `${model || inherited} · ${effort || inherited}` : inherited
+}
+
+export function clusterElapsed(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1_000))
+  if (seconds >= 3_600) return Math.floor(seconds / 3_600) + 'h'
+  if (seconds >= 60) return Math.floor(seconds / 60) + 'm'
+  return seconds + 's'
+}

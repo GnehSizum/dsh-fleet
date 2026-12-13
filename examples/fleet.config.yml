@@ -1,0 +1,42 @@
+# A full Fleet override for the target DSH profile's cordis.patch.yml.
+- id: dsh-fleet
+  config:
+    stateDir: /absolute/path/to/fleet-state
+    maxConcurrent: 4
+    pools:
+      codex: 2
+      agy: 2
+      ds: 2
+    timeoutMs: 1800000
+    baseRef: HEAD
+    fallback:
+      enabled: true
+      from: codex
+      to: agy
+    deliver:
+      enabled: true
+    codex:
+      # model: <Codex CLI model ID>
+      effort: medium
+      sandbox: workspace-write
+      # Set autoReview to false when using read-only.
+      autoReview: true
+    agy:
+      model: gemini-4-neon-high
+      timeoutMs: 900000
+    ds:
+      provider: deepseek-account
+      model: deepseek-flash
+      reasoningEffort: high
+    judge:
+      enabled: true
+      provider: deepseek-account
+      model: deepseek-flash
+      timeoutMs: 3000
+      cacheTtlMs: 600000
+      onUnavailable: deny
+      l3:
+        enabled: true
+        timeoutMs: 15000
+    # Set prompt overrides in Agent Fleet → Settings → Prompts.
+    # Boundary, verification, and team notes are stored in Fleet's SQLite database.

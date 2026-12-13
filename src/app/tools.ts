@@ -1,0 +1,74 @@
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { isAbsolute } from 'node:path'
+import { z } from 'zod'
+import { controlUpdateSchema } from './control.ts'
+import { effortSchema, modelNameSchema } from './model-settings.ts'
+import type { FleetRuntime } from './runtime.ts'
+
+function lossless<T extends object>(schema: T): T {
+  // Zod adds non-enumerable ~standard metadata that PTC rejects during schema projection.
+  return JSON.parse(JSON.stringify(schema))
+}
+
+function register<S extends z.ZodObject>(
+  agent: Agent, name: string, description: string, schema: S,
+  run: (args: z.output<S>, signal: AbortSignal) => unknown,
+): () => void {
+  const tool: ToolDefinition = {
+    name, description, parameters: lossless(z.toJSONSchema(schema, { io: 'input' })),
+    output: {
+      schema: lossless({ type: 'object', additionalProperties: true }),
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    execute: async (args, execution) => {
+      const parsed = schema.safeParse(args)
+      if (!parsed.success) throw new ToolArgsError(parsed.error.issues.map(({ path, message }) => `${path.join('.')}: ${message}`))
+      return run(parsed.data, execution.signal)
+    },
+  }
+  return agent.ctx.tools.register(tool)
+}
+
+const ticketId = z.string().min(1)
+const delegateSchema = z.strictObject({
+  kind: z.enum(['codex', 'agy', 'ds']),
+  mode: z.enum(['plan', 'implement']).default('implement'),
+  brief: z.string().refine((brief) => brief.trim().length > 0),
+  repo: z.string().refine(isAbsolute, 'repo must be an absolute path'),
+  title: z.string().min(1).optional(),
+  note: z.string().optional(),
+  model: modelNameSchema.optional(),
+  effort: effortSchema.optional(),
+}).refine(({ kind, mode }) => mode !== 'plan' || kind === 'codex', {
+  path: ['kind'], message: 'mode="plan" requires kind="codex"',
+})
+
+export type Delegation = z.input<typeof delegateSchema>
+
+export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
+  const disposers: (() => void)[] = []
+  const detach = () => { for (const dispose of disposers.splice(0).reverse()) dispose() }
+  try {
+    disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, Antigravity and DeepSeek. Use mode="plan" with Codex for read-only planning. Optionally override the model and, for Codex or DeepSeek, reasoning effort.',
+      delegateSchema, (args, signal) => fleet.delegate(args, signal, agent.id)))
+    disposers.push(register(agent, 'fleet_status', 'Read a fleet ticket or list up to 50 tickets and the total count. Set needs to true for tickets that require attention.',
+      z.strictObject({ ticketId: ticketId.optional(), needs: z.literal(true).optional() }), ({ ticketId, needs }) => {
+        const status = fleet.status({ ticketId, needs })
+        return ticketId ? { tickets: status.tickets } : status
+      }))
+    disposers.push(register(agent, 'fleet_control', 'Read Fleet load and controls. Optionally pause dispatch or change concurrency limits without interrupting running tickets.',
+      controlUpdateSchema, (args) => fleet.control(args)))
+    disposers.push(register(agent, 'fleet_collect', 'Read the latest full report and mode for a fleet ticket.',
+      z.strictObject({ ticketId }), ({ ticketId }) => fleet.collect(ticketId)))
+    disposers.push(register(agent, 'fleet_trace', 'Read structured ticket events, newest first. Defaults to 50, up to 500.',
+      z.strictObject({ ticketId: z.string(), limit: z.number().int().optional() }),
+      ({ ticketId, limit }) => fleet.trace(ticketId, limit)))
+    disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running fleet ticket.',
+      z.strictObject({ ticketId, reason: z.string().min(1) }), ({ ticketId, reason }) => fleet.cancel(ticketId, reason)))
+  } catch (error) {
+    detach()
+    throw error
+  }
+  return detach
+}

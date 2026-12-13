@@ -1,0 +1,7 @@
+# Fleet state lives outside the profile so reinstalling the plugin keeps tickets.
+# DSH_FLEET_STATE_DIR overrides it; the default follows macOS and Linux home directories.
+- insert:
+    - id: dsh-fleet
+      name: dsh-fleet
+      config:
+        stateDir: !!js process.env.DSH_FLEET_STATE_DIR || process.env.HOME + '/.dsh/fleet'

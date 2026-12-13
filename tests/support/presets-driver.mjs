@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+import { reportSchema } from '../../src/reports/schema.ts'
+
+const fromDsh = createRequire(process.env.FLEET_ACCEPTANCE_DSH_ENTRY)
+const { LlmAdapter } = await import(pathToFileURL(fromDsh.resolve('@deepseek-ai/dsh-llm')))
+
+export const inject = ['sessionController', 'agentPresets', 'llm', 'tools', 'webServer']
+
+const preset = process.env.PRESET
+const inPtc = preset === 'ptc'
+const live = process.env.LIVE_DS === '1'
+const state = process.env.FLEET_ACCEPTANCE_STATE
+const fleetTools = ['fleet_delegate', 'fleet_status', 'fleet_control', 'fleet_collect', 'fleet_trace', 'fleet_cancel']
+const toolCallId = 'fleet-preset-call'
+
+const textOf = (message) => message.content.filter(({ type }) => type === 'text').map(({ text }) => text).join('')
+
+class FixtureModel extends LlmAdapter {
+  async resolveModel(provider, model) {
+    assert.equal(model, 'fixture')
+    return { provider, id: model, name: model, defaultMaxTokens: 4096 }
+  }
+
+  async *stream({ messages, tools, signal }) {
+    signal.throwIfAborted()
+    try {
+      yield* this.respond(messages, tools ?? [])
+    } catch (error) {
+      this.failure = error
+      throw error
+    }
+  }
+
+  *respond(messages, tools) {
+    const result = messages.findLast(({ role }) => role === 'tool')
+    if (!result) {
+      const nativeTools = tools.map(({ name }) => name)
+      if (inPtc) {
+        assert.deepEqual(nativeTools, ['run_code'], 'PTC exposes only the native transport')
+        const system = messages.filter(({ role }) => role === 'system').map(textOf).join('\n')
+        for (const name of fleetTools) {
+          assert.ok(new RegExp(`^\\s*${name}\\s*:`, 'm').test(system), `PTC SDK is missing ${name}`)
+        }
+      } else {
+        for (const name of fleetTools) assert.ok(nativeTools.includes(name), `Native schema is missing ${name}`)
+        if (preset === 'minimal') {
+          for (const name of ['read', 'write', 'edit']) assert.ok(!nativeTools.includes(name), `minimal exposed ${name}`)
+        }
+      }
+
+      const tool = live ? 'fleet_delegate' : 'fleet_status'
+      const args = live ? {
+        kind: 'ds', repo: process.cwd(), title: 'PTC worker acceptance',
+        brief: 'Use the write tool to create ptc-worker.txt in this worktree with exactly two bytes: ok. '
+          + 'Read the file back to verify the contents. Return a ready JSON report after verifying it. Do not commit.',
+      } : {}
+      const name = inPtc ? 'run_code' : tool
+      const input = JSON.stringify(inPtc ? { code: `return await tools.${tool}(${JSON.stringify(args)})`,
+        description: live ? 'Delegate the PTC acceptance task' : 'Read Fleet status' } : args)
+      yield { type: 'block-start', blockType: 'tool-call', index: 0 }
+      yield { type: 'tool-call-delta', index: 0, id: toolCallId, name, argumentsDelta: input }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: toolCallId, name, arguments: input } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
+
+    assert.equal(result.toolCallId, toolCallId)
+    assert.ok(!result.isError, `${result.name} returned a tool error: ${textOf(result).slice(0, 240)}`)
+    const payload = JSON.parse(textOf(result))
+    if (live) assert.match(payload.ticketId, /^[a-f0-9-]{36}$/)
+    else assert.deepEqual(payload, { tickets: [], total: 0 })
+    this.payload = payload
+    const text = 'Fleet tool result confirmed.'
+    yield { type: 'block-start', blockType: 'text', index: 0 }
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+export function apply(ctx) {
+  const fixture = new FixtureModel()
+  ctx.llm.registerAdapter(['fleet-preset-fixture'], fixture)
+  process.once('message', async (message) => {
+    if (message !== 'fleet-acceptance-start') return
+    let result
+    try {
+      result = await run(ctx, fixture)
+    } catch (error) {
+      result = { reason: error.message }
+    }
+    process.send({ type: 'fleet-acceptance-result', result })
+  })
+  process.send({ type: 'fleet-acceptance-ready' })
+}
+
+async function run(ctx, fixture) {
+  assert.equal(ctx.agentPresets.defaultId, preset)
+  const { sessionId } = await ctx.sessionController.create({ sessionId: 'presets-accept-root', cwd: process.cwd() })
+  const { agent } = await ctx.sessionController.resolveAgent(sessionId)
+  assert.ok(agent, 'Web host did not resolve the root session')
+  assert.equal(ctx.agentPresets.composedPreset(agent.ctx), preset, 'Root session preset')
+  for (const name of fleetTools) {
+    assert.ok(ctx.tools.get(name, agent), `Root ${preset} scope is missing ${name}; tools service is loaded`)
+  }
+  const text = live ? 'Delegate the PTC acceptance task to a DS worker.' : 'Read Fleet status.'
+  agent.followup({ id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  await agent.whenIdle()
+  if (fixture.failure) throw fixture.failure
+  assert.ok(fixture.payload, 'Fleet tool result did not reach the model')
+  return live ? verifyWorker(ctx, agent, fixture.payload.ticketId) : {}
+}
+
+async function verifyWorker(ctx, root, ticketId) {
+  const signal = AbortSignal.timeout(105_000)
+  const call = (name) => ctx.tools.get(name, root).execute({ ticketId }, { signal })
+  let ticket
+  do {
+    await delay(250, undefined, { signal })
+    const { tickets } = await call('fleet_status')
+    assert.equal(tickets.length, 1)
+    ticket = tickets[0]
+  } while (['queued', 'running'].includes(ticket.state))
+
+  const report = reportSchema.parse(await call('fleet_collect'))
+  const db = new DatabaseSync(join(state, 'fleet.sqlite'), { readOnly: true })
+  let decisions
+  try {
+    if (ticket.state !== 'ready') {
+      const { reason } = db.prepare('SELECT reason FROM runs WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1')
+        .get(ticketId) ?? {}
+      const detail = providerFailure(reason)
+      if (detail) return { skipped: true, reason: `${detail} (ticket ${ticketId})` }
+      return { reason: `Worker ticket ${ticketId} reached ${ticket.state}; see Fleet report` }
+    }
+    decisions = db.prepare("SELECT detail FROM audit WHERE ticket_id = ? AND actor = 'policy' AND action = 'tool_call'")
+      .all(ticketId).map(({ detail }) => JSON.parse(detail))
+  } finally {
+    db.close()
+  }
+
+  assert.equal(report.state, 'ready')
+  assert.ok(report.summary.trim(), 'Ready report needs a summary')
+  assert.equal(await readFile(join(state, 'work', ticketId, 'ptc-worker.txt'), 'utf8'), 'ok')
+  const { agent } = await ctx.sessionController.resolveAgent(`fleet-${ticketId}`)
+  assert.ok(agent, 'Worker session is unavailable')
+  assert.equal(ctx.agentPresets.composedPreset(agent.ctx), 'ptc', 'Worker session preset')
+
+  assert.ok(decisions.some(({ tool, rule, decision }) => tool === 'run_code' && rule === 'ptc_sdk_call' && decision === 'allow'),
+    'Worker audit is missing an allowed PTC transport call')
+  const dispatched = agent.session.snapshotEvents().filter(({ type, data }) => type === 'tool/ptc-dispatch' && !data.isError)
+  const tool = decisions.find(({ tool, decision }) => decision === 'allow' && ['write', 'write_file', 'bash'].includes(tool)
+    && dispatched.some(({ data }) => data.name === tool))?.tool
+  assert.ok(tool, 'Worker audit and session are missing a successful PTC bash or write call')
+  return { detail: `ticket=${ticketId} tool=${tool} run_code=true` }
+}
+
+function providerFailure(reason) {
+  if (typeof reason !== 'string' || !/^(ds_no_output|ds_error): /.test(reason)) return
+  return [
+    [/\b(?:401|403)\b|unauthorized|not signed in|missing (?:api key|credential)|not authenticated|login required/i, 'authentication unavailable'],
+    [/\b429\b|rate limit|quota|insufficient balance/i, 'rate limit or quota unavailable'],
+    [/fetch failed|network error|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ECONNRESET|ETIMEDOUT/i, 'provider connection unavailable'],
+    [/unknown model|model not found|no adapter|model is not available|no default model/i, 'provider model unavailable'],
+  ].find(([pattern]) => pattern.test(reason))?.[1]
+}

@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"019ab834-2299-7862-89a6-949a2b6da68a"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"pwd","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"state\":\"ready\",\"summary\":\"Created hello.txt\",\"tests\":[{\"command\":\"test -f hello.txt\",\"exitCode\":0}],\"question\":null,\"next\":null}"}}
+{"type":"turn.completed","usage":{"input_tokens":29486,"cached_input_tokens":28000,"output_tokens":95}}

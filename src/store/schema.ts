@@ -1,0 +1,164 @@
+import { randomUUID } from 'node:crypto'
+import { chmodSync, closeSync, copyFileSync, fsyncSync, openSync, renameSync, rmSync, statSync } from 'node:fs'
+import { dirname } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+
+function migrateUnversioned(db: DatabaseSync): void {
+  db.exec(`
+  CREATE TABLE IF NOT EXISTS tickets (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, brief TEXT NOT NULL, kind TEXT NOT NULL,
+    repo TEXT NOT NULL, cwd TEXT NOT NULL, branch TEXT NOT NULL, state TEXT NOT NULL,
+    attempts INTEGER NOT NULL, external_id TEXT, fallback_from TEXT,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL, kind TEXT NOT NULL, external_id TEXT, host_id TEXT NOT NULL,
+    pid INTEGER, pid_start TEXT, started_at INTEGER, finished_at INTEGER, outcome TEXT, reason TEXT,
+    prompt_version TEXT, prompt_fragments TEXT, package_version TEXT, prompt_revision INTEGER, prompt_overrides TEXT,
+    UNIQUE (ticket_id, generation)
+  );
+  CREATE INDEX IF NOT EXISTS runs_started ON runs (started_at) WHERE started_at IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL CHECK (json_valid(payload)), created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS reports_ticket ON reports (ticket_id, id DESC);
+  CREATE TABLE IF NOT EXISTS attention (
+    attention_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, generation INTEGER NOT NULL,
+    question TEXT NOT NULL, options TEXT, state TEXT NOT NULL CHECK (state IN ('pending', 'answered', 'withdrawn')),
+    request_id TEXT UNIQUE, answer TEXT, created_at INTEGER NOT NULL, answered_at INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS attention_pending_ticket ON attention (ticket_id) WHERE state = 'pending';
+  CREATE INDEX IF NOT EXISTS attention_answer_generation ON attention (ticket_id, generation DESC) WHERE state = 'answered';
+  CREATE TABLE IF NOT EXISTS inputs (
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE, generation INTEGER NOT NULL,
+    request_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK (kind IN ('retry', 'input')),
+    text TEXT NOT NULL, executor TEXT NOT NULL, attempts_before INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY (ticket_id, generation)
+  );
+  CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS audit_ticket_action ON audit (ticket_id, action);
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS session_models (
+    session_id TEXT PRIMARY KEY, settings TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS deliveries (
+    run_key TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    text TEXT NOT NULL, message_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'delivered', 'dropped')),
+    attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, locked_at INTEGER,
+    last_error TEXT, created_at INTEGER NOT NULL, delivered_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries (next_at) WHERE state = 'pending';
+  CREATE INDEX IF NOT EXISTS deliveries_sending ON deliveries (locked_at) WHERE state = 'sending';
+  CREATE INDEX IF NOT EXISTS deliveries_ticket ON deliveries (ticket_id, created_at);
+  `)
+  const columns = new Set(db.prepare('PRAGMA table_info(tickets)').all().map(({ name }) => name))
+  const settingColumns = db.prepare('PRAGMA table_info(settings)').all()
+  if (!settingColumns.some(({ name }) => name === 'revision')) {
+    db.exec('ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0')
+  }
+  for (const [name, type] of Object.entries({
+    current_run_id: 'TEXT', generation: 'INTEGER NOT NULL DEFAULT 0',
+    fallback_from: 'TEXT', write_scope: 'TEXT', initiator_session: 'TEXT', policy_revision: 'INTEGER',
+    last_read_report_id: 'TEXT', model: 'TEXT', effort: 'TEXT',
+    mode: "TEXT NOT NULL DEFAULT 'implement' CHECK (mode IN ('plan', 'implement'))",
+  })) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE tickets ADD COLUMN ${name} ${type}`)
+  }
+  const runColumns = new Set(db.prepare('PRAGMA table_info(runs)').all().map(({ name }) => name))
+  for (const [name, type] of Object.entries({
+    prompt_version: 'TEXT', prompt_fragments: 'TEXT', package_version: 'TEXT',
+    prompt_revision: 'INTEGER', prompt_overrides: 'TEXT', progress_summary: 'TEXT',
+    model: 'TEXT', effort: 'TEXT', model_source: 'TEXT', effort_source: 'TEXT',
+  })) {
+    if (!runColumns.has(name)) db.exec(`ALTER TABLE runs ADD COLUMN ${name} ${type}`)
+  }
+  if (!runColumns.has('progress_summary')) {
+    // Older versions could persist waiting while keeping the finished run bound.
+    db.exec(`UPDATE tickets SET current_run_id = NULL WHERE state = 'waiting' AND EXISTS (
+      SELECT 1 FROM runs WHERE run_id = tickets.current_run_id AND finished_at IS NOT NULL
+    )`)
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS tickets_current_run ON tickets (current_run_id) WHERE current_run_id IS NOT NULL')
+}
+
+function addReportRunIdentity(db: DatabaseSync): void {
+  const columns = new Set(db.prepare('PRAGMA table_info(reports)').all().map(({ name }) => name))
+  if (!columns.has('run_id')) db.exec('ALTER TABLE reports ADD COLUMN run_id TEXT REFERENCES runs(run_id)')
+  if (!columns.has('generation')) db.exec('ALTER TABLE reports ADD COLUMN generation INTEGER')
+}
+
+const migrations = [migrateUnversioned, addReportRunIdentity]
+
+function version(db: DatabaseSync): number {
+  const current = Number(db.prepare('PRAGMA user_version').get()?.user_version)
+  if (current < 0 || current > migrations.length) {
+    throw new Error(`Unsupported Fleet database schema version ${current} (supported versions: 0–${migrations.length})`)
+  }
+  return current
+}
+
+function syncFile(path: string): void {
+  const fd = openSync(path, 'r')
+  try {
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function backupDatabase(path: string, current: number): string | undefined {
+  if (!statSync(path).size) return // A newly created database has no state to save.
+  const backup = `${path}.bak-v${current}`
+  const temporary = `${backup}.${randomUUID()}.tmp`
+  try {
+    // Create the temporary copy with restrictive permissions before copying bytes.
+    closeSync(openSync(temporary, 'wx', 0o600))
+    copyFileSync(path, temporary)
+    chmodSync(temporary, 0o600)
+    syncFile(temporary)
+    renameSync(temporary, backup)
+    if (process.platform !== 'win32') syncFile(dirname(path))
+    return backup
+  } finally {
+    rmSync(temporary, { force: true })
+  }
+}
+
+export function migrateDatabase(db: DatabaseSync, path: string): void {
+  if (version(db) === migrations.length) return
+  const onDisk = path !== ':memory:' && path !== ''
+  const checkpoint = onDisk ? db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() : undefined
+
+  db.exec('BEGIN IMMEDIATE')
+  let current: number | undefined
+  let backup: string | undefined
+  try {
+    current = version(db)
+    if (current < migrations.length && onDisk) {
+      // The write lock keeps the checkpointed main file stable during the copy.
+      if (checkpoint?.busy || statSync(`${path}-wal`, { throwIfNoEntry: false })?.size) {
+        throw new Error('Could not checkpoint the WAL for backup. Close other Fleet database connections and retry')
+      }
+      backup = backupDatabase(path, current)
+    }
+    for (let next = current; next < migrations.length; next++) {
+      migrations[next](db)
+      db.exec(`PRAGMA user_version = ${next + 1}`)
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK')
+    if (current === undefined) throw error
+    const saved = backup ? ` Pre-upgrade backup: ${backup}.` : ''
+    throw new Error(`Fleet database migration from schema version ${current} failed.${saved} ${String(error)}`, { cause: error })
+  }
+}

@@ -1,0 +1,235 @@
+# dsh-fleet
+
+dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH 根会话把任务交给 Codex、Antigravity 或 DeepSeek，在独立 Git worktree 中执行。
+适合希望由一个会话协调多个执行器、跟踪工单并收集报告和 Git 变更摘要的开发者。
+
+## 快速开始
+
+1. 准备 Node.js 24、pnpm 11 和 Git。桌面版需要 DSH `0.3.0-rc.1` 或更高的 `0.3.x`；命令行版运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`。从将要启动 DSH 的终端确认 `dsh --version`，并确认所用的 `codex` 或 `agy` 在 `PATH` 中且已完成各自的登录。首次使用 DSH 根会话时，还需在 Web 界面登录有可用模型额度的 DeepSeek 账户，或配置该会话可用的模型。
+2. 在 dsh-fleet 源码目录安装依赖并构建。
+
+   ```sh
+   pnpm install
+   pnpm build
+   ```
+
+3. 把源码目录装入正在使用的 profile。桌面版在 **设置 → 插件 → 添加插件** 选择该目录；也可以在会话中让助手调用 `plugin_manager` 的 `install_bundle`，`target` 用该目录的绝对路径。命令行 profile 可运行 `dsh plugin --profile <name> add <目录绝对路径>`。
+
+   插件自带默认 `stateDir`：`${DSH_FLEET_STATE_DIR:-~/.dsh/fleet}`，通常无需手工配置。需要自定义时，在 profile 的 `cordis.patch.yml` 中加入[最小配置](examples/cordis.patch.yml)，并把 `stateDir` 换成当前用户可写的绝对路径；每个运行中的 DSH 实例使用独立目录。
+
+   ```yaml
+   - id: dsh-fleet
+     config:
+       stateDir: /absolute/path/to/fleet-state
+       maxConcurrent: 4
+   ```
+
+4. 重新加载插件（插件管理器会重建插件行，客户端 HMR 会推送新的前端资源），然后从侧边栏进入 **Agent Fleet**。新的状态目录应显示空派工台。
+5. 在 Web 根会话中给助手发送一条包含执行器和 Git 仓库绝对路径的请求。例如，把路径换成已至少有一次提交的测试仓库，然后发送：「用 `fleet_delegate` 将查看 README 并摘要的任务派给已登录的 Codex，仓库是 `/absolute/path/to/repo`，返回工单 ID。」在侧边栏 **Agent Fleet → 工单 → 全部** 或该会话的「派工」中查看结果，也可让助手调用 `fleet_status` 和 `fleet_collect`。
+
+## 执行器与能力
+
+| 执行器 | 权限 | 中途进度 | 续跑 | 模型配置 |
+| --- | --- | --- | --- | --- |
+| Codex（`codex`） | Codex CLI 沙箱。默认 `workspace-write` 和 L1 自动审查，可配置 `read-only` | `--json` 流中完整的 `agent_message` | `codex exec resume`，明确无法续跑时在原工作树开新会话 | `codex.model`、`codex.effort`。模型省略时采用 CLI 设置 |
+| Antigravity（`agy`） | ACP 权限请求经过 Fleet L0 策略和适用的 L2/L3 审查 | 从 ACP `agent_message_chunk` 识别完整 JSON，同轮相同摘要只上报一次 | 优先 `session/load`，其次 `session/resume` | `agy.model`，模型 ID 决定推理档位 |
+| DeepSeek（`ds`） | DSH worker 在工具执行前经过 Fleet L0 策略和适用的 L2/L3 审查 | 本轮结束后提供最终报告 | 通过宿主 `sessionController` 复用 worker 会话 | `ds.provider`、`ds.model`、`ds.reasoningEffort` |
+
+Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP 累计消息文本读取，DeepSeek 从宿主 transcript 读取。DS worker 使用 `fleet-<ticketId>` 会话，运行时标题为 `Fleet · <工单标题>`，执行结束后归档。续跑先恢复原会话。每次启动前，Fleet 将该轮解析出的模型和推理强度用于下一次执行。DeepSeek 通过宿主会话的模型选择接口更新，供应商沿用 `ds.provider`。
+
+## 权限模型
+
+- **L0 策略**检查 Antigravity 和 DeepSeek 的工具与作用范围。已知只读工具、边界内文件编辑及明确允许的命令可通过。红带命令和越界写入直接拒绝。缺少可核实范围的请求默认拒绝。Antigravity 在返回 ACP 权限选项前等待裁决，并在收到工作树和 `/tmp` 之外的写入通知时取消会话。**Antigravity 当前没有可强制执行的只读文件系统沙箱**：ACP 的 `--sandbox` 帮助仅声明终端限制，未提供可验证的文件工具强制隔离；Fleet 依赖 L0 拦截与独立 worktree，部分 `write_file` 可能在通知前写入，取消无法回滚已发生的写入。主工作区不受影响，但审阅/只读用途必须在合并前检查 diff；详情页也会显示此限制。DS worker 在工具执行前等待裁决。
+- **L1 自动审查**由 Codex CLI 负责。新会话默认传 `--approve-for-me`，配合 `workspace-write`。设置 `codex.autoReview: false` 后使用 `-s <sandbox>`。续跑使用 `-c` 设置 `sandbox_mode` 和 `approval_policy="never"`，仍受派工时记录的写权限和当前配置约束。
+- **L2 judge**通过宿主 `llm` 服务审查范围可核实的灰区命令。关闭 judge 时拒绝灰区请求。不可用、超时或响应格式错误时，按 `judge.onUnavailable` 处理，默认拒绝。`cacheTtlMs: 0` 关闭缓存。启用缓存时最多保留 200 条，按策略修订号、工单、工具、命令或路径及工作目录区分。
+- **L3 reviewer**可接手 judge 返回 `escalate` 的请求，以及配置为升级处理的 judge 错误。专用 `fleet-reviewer` 使用宿主默认会话模型，在 `<stateDir>/review` 中串行裁决，工具禁用，每次裁决后归档。关闭 L3、缺少宿主服务、响应无效或超时（含排队）均拒绝。
+- **L4 人工裁决**尚未实现。
+
+策略与审查决定写入审计，含层级、原因、修订号及适用的耗时和缓存命中。ACP 返回允许选项或 DS 执行工具前会复查裁决使用的设置修订号。期间设置变更时拒绝本次调用并记录 `stale_verdict`。
+
+## 工单生命周期
+
+| 状态 | 含义与后续操作 |
+| --- | --- |
+| `queued` | 等待派工，受全局并发、执行器池上限和暂停状态约束。可取消。 |
+| `running` | 本轮已启动，可查看代次和进度，也可取消。自动重试在退避及等待重新派工期间释放槽位，保留工作树租约。 |
+| `waiting` | 本轮结束，等待补充信息或外部条件。释放槽位和租约，保留分支、worktree 和会话，可「追加说明并继续」。重启后仍保持等待。 |
+| `ready` | 有完整结果。可「标记已读」或「追加说明并继续」。产生新报告后可再次待阅读。 |
+| `blocked` | 有明确问题时用「回答并继续」。无待答问题且当前恢复轮次仍未结束时，可在详情点「重新核查」。确认执行已结束且工单允许追加时，可用「追加说明并继续」。 |
+| `failed` | 本轮失败，可「重试」。 |
+| `cancelled` | 工单取消，报告为 `dropped` 的任务也归入该状态。 |
+| `done` | 工单状态模型中的已完成状态。此版本正常报告结算为 `ready`，标记已读保留其状态。 |
+
+重试、追加说明和回答均创建新代次，沿用工单、worktree、分支与可恢复会话。失败重试把尝试次数归零，并给执行器上次失败摘要。追加说明保留累计次数，执行器收到原任务和补充文本。回答会附上上一轮问题及用户回答。已有待答问题应走回答入口，尚未确认结束的旧执行会阻止发起新一轮。
+
+进度消息采用 `{"state":"progress","summary":"…"}`。调度器保存当前代次的最新进度并写入审计与 trace，本轮继续占用槽位。是否显示进度取决于执行器发送的消息。
+
+暂停或调低并发上限时，已在执行的尝试继续运行。恢复或提高上限后，调度器从队首选取第一个还有池槽位的任务。暂停状态和并发上限持久化，重启时优先于 profile 默认值。瞬态连接错误或 HTTP 408、5xx 最多尝试三次，分别退避 15 秒、60 秒。退避开始时释放全局和执行器槽位，到期后加入队尾，重新取得槽位才发起下一次尝试。等候期间可取消，调度器关闭时按已启动工单处理，且等候时间计入本轮超时预算。
+
+地区、认证或供应商限流错误（如 HTTP 429）可触发对应执行器熔断 10 分钟。Codex 返回模型不存在或不受支持时，当前工单失败并提示检查模型配置，其他 Codex 工单可继续派发。
+
+正常关闭时，尚未启动的工单保留排队状态、代次和已接受的输入，重启后按保存的调度设置继续派发。运行中的工单按关闭流程停止。
+
+进程中断后，确认旧进程退出或 PID 被复用才安全重排。仍在运行或身份无法核实时，工单进入待核查并保留 worktree 和执行占用。宿主启动和面板「重新核查」都可重新探测。确认退出后，Fleet 结束旧轮次并自动排队。仍存活或在 5 秒内无法确认时，面板保留阻塞状态并显示原因。缺少代次的旧工单按历史规则恢复，审计标记 `legacy`。续跑时应检查 `git status`、近期提交和已有 diff，再沿用原分支。达到尝试上限后可结算为 `failed`。
+
+## 结果回传与补发队列
+
+`ready`、`blocked`、`failed` 的结果以「【Agent Fleet】」开头的短消息回传到仍存在的发起根会话。默认 `deliver.mode: status` 只发送固定状态、短工单 ID、标题和「派工」入口，不携带执行器生成的摘要、问题或命令输出，避免把执行器文本当成用户指令。消息来源标记为 `dsh-fleet` 并带工单 ID 与代次，前端可区别于用户输入；DSH 的 `followup` 仍会开启一次模型回合，忙碌时排入下一轮。完整报告仍可在「派工」查看。等待、进度和取消无需发送通知。
+
+`deliver.mode` 可选 `status`（默认）、`summary`（附带脱敏后的摘要/问题）和 `panel`（不向会话发送消息，仅保留面板与角标）。
+
+报告和通知在同一 SQLite 事务保存，每轮只入队一次。投递器在启动时和每 5 秒检查队列，重启后继续处理待发通知，发送中的锁超过 60 秒可重新领取。临时失败依次等待 10、20、40、80 秒再试，第 5 次失败后停止。会话不存在、已删除或属于 worker 时停止回传。
+
+队列采用至少一次（at-least-once）投递。DSH 已接受消息而 Fleet 尚未来得及记录成功时，重启可能重复提交，同一轮重试复用持久化的 `messageId` 供宿主去重。将 `deliver.enabled` 设为 `false` 并重启，可暂停队列及停止新增通知。
+
+## 提示词覆盖
+
+在 **Agent Fleet → 设置 → 提示词** 覆盖 `[边界]`、`[验证]` 或追加 `[团队约定]`。每段最多 4000 字符，边界中的 `{cwd}` 会替换成工单工作树路径。Fleet 生成的 `[任务]` 和 `[报告]` 以及报告 JSON 契约固定。覆盖在下一次执行启动时生效，当前轮继续使用启动时的版本。
+
+每次保存覆盖时记录默认正文的指纹 `baseVersion`。升级后旧覆盖继续生效，面板标记「默认内容已更新」，可查看新默认，选择「使用新默认」或「保留我的文本」。保存、重置会增加 `revision`。提交时携带开始编辑时的 `expectedRevision`，并发编辑或过期 `baseVersion` 返回 409，面板保留草稿。详情显示模板、插件版本与覆盖修订号，历史代次可按 `runId` 查看 trace 的 `launch` 事件。
+
+## 面板
+
+- **待处理**是默认页，按待回答、待复查、待阅读和待核查分组，标签显示待处理总数。
+- **工单**的状态默认是「进行中」，包括排队、运行和等待。可切换到单个状态或查看全部。「待处理」和「工单」都支持执行器筛选、按标题或摘要搜索和 10、20、50 条分页，切换标签时保留筛选和搜索。
+- **设置**包含派工控制、模型默认值、提示词与审查设置。各组独立保存。
+- 首次使用时可展开「如何派工」。筛选无结果时可清除筛选，页数超过一页时才显示分页控件。[390px 首次使用](docs/screenshots/p2-empty-390.png)
+- 在「待处理」或「工单」选中一项后，桌面在右侧显示详情。窗口宽度不超过 640px 时直接进入详情，可从顶部返回原列表，保留筛选、分页、滚动和键盘焦点。待答、重新核查和取消位于详情上方。[390px 工单详情](docs/screenshots/mobile-detail-390.png)「执行配置」显示该轮的模型、推理强度及各自来源。详情还可查看执行代次、进度、最新报告、最近 100 条审计、50 条 trace，以及最新通知的投递状态、失败计数和末次错误。全局面板和会话「派工」跟随 DSH 深浅色主题，交接时同时显示当前和原执行器。
+- 三页顶部均显示负载和健康，正常时只显示绿点。通知投递终止、仍待补发且已失败至少三次、执行器不可用、熔断或排队超过 5 分钟均会触发告警。最多显示三条，投递告警优先。可点击执行器、熔断、排队和近期失败告警跳到「工单」并应用对应筛选。
+- 控制、列表和所选详情每 3 秒刷新一次。可见面板每 30 秒读取健康数据，请求失败时保留上次结果。
+- 会话顶栏「派工」只显示当前会话发起的工单，支持回答、重试、追加说明、标记已读和取消。「打开 Agent Fleet 面板」可进入全局视图。
+
+Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/health` 提供 `status`、`checkedAt`、`executors`、`circuit`、`queue`、`pendingDeliveries`、`stuckDeliveries`、`droppedDeliveries` 及可选的 `lastFailure`。工单操作位于 `POST /fleet/api/tickets/:id/` 下，`answer` 接收 `{ attentionId, requestId, answer }`，`retry` 接收 `{ requestId }`，`input` 接收 `{ requestId, text }`，说明最多 4000 字符且须含非空白字符。重复提交相同请求返回首次接受的代次，重启后仍然有效。请求 ID 冲突或当前状态不允许返回 409，未知工单或问题返回 404，非法请求体返回 400。
+
+`GET /fleet/api/tickets/:id` 返回最新报告和独立的字符串 `reportId`，无报告时两者均为 `null`。`report.runId` 和 `report.generation` 标识生成报告的执行轮次。续跑中新报告尚未生成时，详情仍显示上一轮报告及其代次。历史报告的两个字段为 `null`，面板显示「未知」。详情中的 `delivery` 是该工单最新的投递记录，无记录时为 `null`。`POST /fleet/api/tickets/:id/read` 接收 `{ reportId }`，可重复确认同一份仍为最新的报告。报告已更新时返回 409 并保留已读位置。
+
+`POST /fleet/api/tickets/:id/recheck` 无需请求体。它核查无待答问题的 blocked 工单中未结束的恢复轮次，返回 200 和 `{ state, probe, reason }`。`state` 为 `queued` 表示已接受重排，为 `blocked` 表示仍待核查。状态或当前执行绑定冲突时返回 409。重排时同步入队出错会返回 500。入队出错的工单会保存失败报告，可在详情点击「重试」。
+
+启动恢复期间，`POST /fleet/api/tickets/:id/cancel` 也可取消已保存到 SQLite 且尚未绑定执行轮次的 `queued` 工单，返回 `{ cancelled: true }`。启动装载队列时会跳过已取消的工单。
+
+HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下文时 `ticketId` 为 `null`。可用工单 ID 查看 trace，错误事件会记录错误码、运行 ID 和代次。
+
+### Agent 集群
+
+会话标题工具区的「Agent 集群」在收起时显示当前会话的工单总数，展开后在列表顶部显示已展示数与总数。预览最多 50 张，先选取活跃和待处理工单，再在同一优先级内按更新时间排序。窄屏优先保留工单标题和状态文字。展开时占满标题区的独立一行，为正文和输入区留出空间。720px 起，左侧选择工单，右侧查看内联详情。列表和详情可独立滚动，也可通过「在右侧栏打开」在 DSH 右栏查看。详情中的「打开派工台」按工单 ID 打开对应详情。[集群预览](docs/screenshots/p2-cluster-scope.png) 小于 720px 时，单列显示列表或详情，通过「返回集群」回到列表。
+
+列表支持上下方向键。桌面随焦点更新详情，窄屏按 Enter 打开详情。按 Esc 或点击关闭按钮可收起面板并将焦点还给集群入口。[桌面展开](docs/screenshots/cluster-v4-expanded.png) · [桌面详情](docs/screenshots/cluster-v4-detail.png) · [390px 列表](docs/screenshots/cluster-v4-390.png)
+
+模型优先显示 DSH 会话记录的模型，读不到时标为「Fleet 执行默认」。在 Linux 上，当前 DSH 进程树中的 `codex exec` 和 `agy` 运行计入「外部运行」；macOS 没有 `/proc`，该扫描返回 `unsupported`，集群显示「外部 ?」，不影响派工与工单统计。排除 Fleet 执行进程及其子树和 `agy models`、`codex debug models`、`agy -p /usage` 等管理命令。所有会话共享总数，展开集群可查看各 CLI 数量。
+
+`GET /fleet/api/external` 使用相同的访问校验，返回 `{count, byKind, checkedAt, state, error?}`。`checkedAt` 是最近一次探测完成的 Unix 毫秒时间戳。`state` 为 `ok` 时可以使用计数。平台不支持时返回 `unsupported`，扫描失败时返回 `unavailable`，集群均显示「外部 ?」。计数每 3 秒刷新，浏览器页面隐藏时暂停轮询。
+
+[桌面收起](docs/screenshots/cluster-v3-overview.png) · [桌面右栏详情](docs/screenshots/cluster-v3-detail.png) · [390px 收起](docs/screenshots/cluster-v3-390.png) · [390px 展开](docs/screenshots/cluster-v3-390-expanded.png) · [390px 详情](docs/screenshots/cluster-v3-390-detail.png)
+
+### 侧栏额度
+
+DSH 侧栏底部显示 Codex 和 Antigravity 的最低窗口剩余比例，以及 DeepSeek 的首个币种余额。点击可查看各窗口的重置时间和全部币种。剩余低于 10% 时标为低额度。窄侧栏保留低额度文字与比例，强制配色下以文字和轮廓提示。
+
+- **Codex** 从 `~/.codex/auth.json` 读取 ChatGPT 登录所需字段，向 ChatGPT 查询套餐、额度窗口和点数。登录过期后在 Codex CLI 重新登录，Fleet 无自动续期操作。[脱敏响应示例](https://github.com/openai/codex/issues/49349)
+- **Antigravity** 通过 `PATH` 中的 `agy -p /usage` 查询 Gemini 与 Claude + GPT 的额度，要求 agy 1.1.11 或更高版本。macOS 上该命令约需 7 秒，探测超时因此为 20 秒。[Orca 用量说明](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/agents/usage-tracking.mdx)
+- **DeepSeek** 优先使用 Web 进程的 `DEEPSEEK_API_KEY` 环境变量，其次匹配 `${DSH_HOME:-$HOME/.dsh}/fleet-secrets.env` 中的 `DEEPSEEK_API_KEY=...` 行，查询余额。没有配置 key 时侧栏显示「未配置」。[DeepSeek 余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)
+
+`GET /fleet/api/quota` 使用与面板相同的 loopback、同源和请求头校验。各执行器独立探测，内存缓存为 5 分钟，失败和登录过期缓存为 1 分钟。弹窗按来源显示状态、检测时间和错误。「刷新」通过同源 POST 强制重探测，单个来源每 15 秒最多接受一次手动重探测，并发请求共用进行中的探测。Fleet 额度探测只使用上述凭据来源，响应和日志仅使用筛选后的额度数据与固定的状态描述。
+
+[正常](docs/screenshots/quota-normal.png) · [窄侧栏低额度](docs/screenshots/p2-quota-narrow.png) · [未配置](docs/screenshots/quota-unconfigured.png)
+
+### 模型默认值
+
+模型和推理强度分别按 **单次派工 > 会话设置 > 面板默认 > Cordis 配置** 取值。Antigravity 只接受模型设置。
+
+面板「模型默认值」和「本会话模型」优先显示执行器提供的完整目录，支持按显示名或模型 ID 搜索。已知模型档位时，只列出它支持的档位。「继承」显示实际档位，并标出不兼容的值。更换模型遇到档位不兼容时，面板清除显式档位并回到继承。继承档位仍不兼容时，需选择可用档位后保存。保存前，面板会标出不兼容的组合和可用档位。Antigravity 只显示模型。模型菜单在输入框下方展开，支持方向键、Enter 与 Esc。「使用说明」可按需展开。[Codex 模型](docs/screenshots/model-catalog-codex.png) · [Codex 推理强度](docs/screenshots/model-catalog-codex-efforts.png) · [Antigravity 模型](docs/screenshots/model-catalog-agy.png)
+
+目录不可用时，继续提供最多 8 个建议，来源依次为 Cordis 配置、面板默认值、已保存的会话设置及最近 100 条已启动记录。没有这些来源时使用该执行器的内置建议。可以手输模型 ID。目录缺失、模型未收录或档位未知时，可以使用 Fleet 支持的档位。
+
+Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Codex 和 DeepSeek 最终生效的模型与档位。已知组合不兼容时，工单以模型配置错误结算。摘要列出模型、档位、各自来源和可用档位。该错误发生在本轮执行器启动前，且只影响当前工单。
+
+在会话顶栏打开「派工」，展开「本会话模型」即可编辑三个执行器的会话默认值。留空模型或将推理强度选为「继承」会使用面板默认值，面板也留空时沿用 Cordis 配置。点击「恢复默认」清除该会话的所有覆盖。保存后会显示每个字段的当前来源。面板和会话模型设置遇到修订号冲突时会在设置区提示，点击「加载最新值」会清除该组本地草稿并载入最新修订号，之后可继续保存或恢复默认。[会话设置](docs/screenshots/session-models-settings.png) · [重置冲突](docs/screenshots/model-reset-conflict.png)
+
+设置在该会话的下一次执行启动时生效，已经启动的轮次保留当时的执行配置。重试、追加说明和续跑沿用该票的单次覆盖。Codex 交接到 Antigravity 时，使用会话或面板为 Antigravity 设置的值，最后回退到 Cordis 配置。每轮的实际值和来源可在工单详情查看。[执行配置](docs/screenshots/session-models-execution.png)
+
+`GET /fleet/api/models` 返回 `{settings, defaults, effective, revision, suggestions, catalog, catalogStatus}`。`defaults` 来自 Cordis，`effective` 包含生效值和来源，`suggestions` 保留 `codex`、`agy`、`ds` 三组模型 ID 数组。`catalog` 按同样的来源分组，每项包含 `{id, name, efforts?}`。
+
+目录分别从 Codex CLI、Antigravity CLI 和宿主 `ds.provider` 读取。各来源成功后缓存 10 分钟，探测最多等待 30 秒（macOS 上 `codex debug models` 约 5 秒、`agy models` 约 7–12 秒，受网络影响）。失败时保留该来源最近一次成功的目录，60 秒后按需重试。`catalogStatus` 按来源返回 `{state, updatedAt, error?}`。`ok` 表示上次探测成功，`stale` 表示探测失败但仍使用缓存，`error` 表示尚无成功结果。`updatedAt` 是上次成功的 Unix 毫秒时间戳，尚无成功结果时为 `null`。面板与会话设置均显示来源状态，历史建议和手动填写仍可使用。
+
+`POST /fleet/api/models` 合并提交的字段，例如 `{codex: {model: "example-model", effort: "low"}, expectedRevision: 0}`。传空字符串或 `null` 可清空字段，传 `{codex: null}` 可恢复整组。保存增加修订号，`expectedRevision` 与当前值冲突时返回 409。
+
+会话接口 `GET /fleet/api/session/models?session=<id>` 返回 `{settings, effective, revision, panel, defaults, suggestions, catalog}`，与面板共用目录。`POST /fleet/api/session/models` 接收 `{session, codex?, agy?, ds?, expectedRevision?}`，清除字段和组的语义与面板接口一致。`POST /fleet/api/session/models/reset?session=<id>` 清除该会话全部覆盖，可携带 `{expectedRevision}`。保存或重置时修订号冲突返回 409。
+
+## 配置参考
+
+[完整配置](examples/fleet.config.yml)与[最小配置](examples/cordis.patch.yml)均可合入 profile 的 `cordis.patch.yml`。表中列出常用字段及其默认值。
+
+| 字段 | 含义与默认值 |
+| --- | --- |
+| `stateDir` | 绝对路径，默认 `~/.dsh/fleet`，可由 `DSH_FLEET_STATE_DIR` 覆盖。SQLite 数据库（WAL）、worktree、报告产物和 trace 均放于此。 |
+| `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds` 各为 2。面板修改的上限在 SQLite 中持久化。 |
+| `timeoutMs` / `baseRef` | Codex 和 DeepSeek 单轮超时默认 `1800000` ms。新工作树基准默认 `HEAD`。 |
+| `fallback` | 默认启用 `codex` → `agy` 单次交接。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
+| `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
+| `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
+| `agy` | `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
+| `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
+| `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。旧 profile 的 `onUnavailable: allow` 需改为支持的值，SQLite 中旧的 `allow` 会在启动时迁移为 `deny`。 |
+
+审查设置在 SQLite 中持久化，保存后用于后续裁决。「恢复默认」清除覆盖并使用 profile 配置。保存或恢复均增加 `fleet.judge` 修订号，同时记录变更前后的生效值。
+
+Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
+
+## 预设兼容性
+
+`standard`、`ptc` 和 `minimal` 的 Web 根会话均可使用六个 Fleet 工具。DS worker 会自动选择未挂载 `tool-registry-ptc` 的原生工具预设（优先 `standard`）：Fleet 的 L0 检查在每次工具调用前执行，而任意 `run_code` 程序都能通过 Node API 绕过它，因此 worker 不能运行在 PTC 预设下。若 profile 没有原生预设，worker 仍按 PTC 受限模式运行，只能使用单次 SDK 调用形式的 `run_code`。`minimal` 关闭原生 `read`、`write` 和 `edit`，依赖这些能力的 DS worker 任务应使用 `standard`。真实验收记录见 [docs/PRESETS.md](docs/PRESETS.md) 与 [CHANGELOG](CHANGELOG.md)。
+
+## 平台支持
+
+Linux 和 macOS 均受支持，构建目标为 Node.js 24。
+
+- 进程存活判定在 Linux 读取 `/proc/<pid>/stat`，在 macOS 读取内核启动时间加 `ps -o lstart=` 的起始时间标记。DSH 重启后仍能识别同一轮次的进程，进程消失或被复用时释放工单。
+- 可写的临时目录在 Linux 为 `/tmp`，在 macOS 同时接受 `/tmp` 与 `TMPDIR`。
+- 外部运行扫描仅支持 Linux；macOS 上该入口返回 `unsupported`。
+- 启动器从 Finder 启动时 `PATH` 可能缺少 `~/.local/bin`、Homebrew 等目录。确认 `codex`、`agy`、`git` 在 DSH 进程的 `PATH` 中，否则健康检查显示对应执行器不可用。
+
+## 常见问题
+
+- **插件未显示**。确认 tgz 装入正在使用的 profile，该 profile 的 Fleet 条目有可写的绝对 `stateDir`。修改后重启 DSH Web，并打开进程打印的 loopback 地址。
+- **会话「派工」与其它插件重复或缺失**。Fleet 使用独立的会话视图 ID，与 dsh-context 共存。旧客户端仍有冲突时，确认已加载当前版本并重启 Web，再重新打开页面。
+- **Codex 无法恢复原会话**。CLI 明确报告会话丢失、不可恢复或续跑协议不支持时，调度器在原工作树开新会话，审计与 trace 记录 `resume_fallback`。其它续跑错误按各自原因处理。
+- **Antigravity 工具被拒绝**。检查工具名、路径与命令，查看 L0 审计及后续 judge/reviewer 裁决。灰区调用需要可核实的范围，judge 无法裁决时默认拒绝。
+- **DeepSeek worker 不可用或无输出**。确认 profile 提供 `sessionController` 并有可用的模型配置和登录。无 assistant 输出时查看 `ds_no_output` 的会话事件统计。Headless profile 也需要同一服务才能创建 worker。
+- **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex 和 Antigravity 探测 CLI 版本，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。这些信号反映 CLI 或服务存在情况。
+
+## SQLite 升级与回滚
+
+1. 升级前停止使用该 `stateDir` 的 DSH 实例，再用新版插件启动。首次启动会把 WAL 刷入主库，在同目录生成 `fleet.sqlite.bak-v<旧 schema 版本>`，然后逐级迁移。0.18.0 支持 schema 2，早期无版本标记的数据库按 schema 0 处理。启动失败时可根据错误中的版本和备份路径定位，迁移事务失败会回滚。
+2. 回滚前停止 DSH。先将当前的 `fleet.sqlite` 和现存的 `fleet.sqlite-wal`、`fleet.sqlite-shm` 一并移到另一个目录留存；将与旧插件版本对应的升级前备份**复制**为原位置的 `fleet.sqlite`，再用旧插件启动。
+3. 检查工单和近期报告。恢复的数据库停在备份创建时点，备份后写入的数据仍在第二步留存的数据库文件中。详见[数据库迁移设计](docs/design.md#sqlite-schema-升级)。
+
+## 开发与验收
+
+```sh
+pnpm check
+RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
+```
+
+`pnpm check` 做类型检查、Vitest 和构建。两个环境变量分别打开 Codex（含 resume）与 Antigravity（含 ACP permission gate）的真实 CLI 用例。运行前确认 CLI 登录、可用模型及额度。需要单独执行时，分别用 `RUN_E2E=1 pnpm test tests/e2e.test.ts tests/resume-e2e.test.ts` 和 `RUN_E2E_AGY=1 pnpm test tests/agy-e2e.test.ts tests/agy-gate-e2e.test.ts`。设置 `FLEET_E2E_CODEX_MODEL` 可让 Codex 新建与续跑用例显式指定测试模型。
+
+[GitHub Actions CI](.github/workflows/ci.yml) 在推送和 PR 时使用 Node 24 与 pnpm 11，按锁文件缓存 pnpm store，并运行冻结安装、`pnpm check` 与 `pnpm build`。真实 CLI E2E 由上述环境变量单独启用。CI 使用 [pnpm 安装与缓存 action](https://github.com/pnpm/action-setup)。
+
+验证安装时，把 `DSH_HOME` 指向新建的隔离目录，在这个环境中按快速开始安装本地 tgz，使用独立 `stateDir` 并选用空闲的 loopback 端口。用 Playwright 打开终端打印的地址，从侧栏打开 **Agent Fleet**，检查空列表、收起的详情和隔离 profile 中实际安装的插件版本。
+
+## 工具与报告参考
+
+六个工具仅向有会话 header、无 `parentSession` 和子会话 `origin` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `fleet_delegate` | `{kind: 'codex' \| 'agy' \| 'ds', mode?: 'plan' \| 'implement', brief, repo, title?, note?, model?, effort?}` | `{ticketId}`。默认 `implement`。`plan` 仅支持 Codex，并以只读方式产出方案。`repo` 是已提交基准的 Git 仓库绝对路径，`brief` 原样交给执行器，`note` 写入审计。`model` 为最多 120 字符的非空白文本。`effort` 可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。Codex 和 DeepSeek 透传所选值，Antigravity 忽略它并记一条 trace 告警。非法参数返回工具错误。 |
+| `fleet_status` | `{ticketId?, needs?: true}` | 指定 ID 返回 `{tickets}`。省略 ID 返回 `{tickets, total}`，默认最多 50 条，`needs: true` 按待处理优先级最多列出 50 条。摘要优先显示本代次进度，其次是最新报告。 |
+| `fleet_control` | `{paused?, maxConcurrent?, pools?: {codex?, agy?, ds?}}` | `{paused, limits, load}`。空对象读取状态，提供字段时立即更新。 |
+| `fleet_collect` | `{ticketId}` | 最新完整 Report 和 `mode`。规划报告包含 `plan`，实现报告可含测试、用量和产物。 |
+| `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
+| `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
+
+执行器最终消息只输出一个 JSON 对象。`summary` 最多 400 字符。新 `blocked` 报告须给出 `question: {text, options?}`，其余填 `null`，旧缺问题报告标记 `legacy: true`。`next` 给出后续建议，无建议填 `null`。
+
+- 实现报告的 `state` 为 `ready`、`waiting`、`blocked`、`failed` 或 `dropped`。`tests` 只列实际执行的 `{command, exitCode}`，无测试填 `null`。
+- 规划报告的 `state` 为 `ready`、`blocked` 或 `failed`。`plan` 包含 `goal`、`steps`、`files`、`risks` 和 `verification`，其中 `verification` 是拟执行的验收方法。

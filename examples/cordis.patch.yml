@@ -1,0 +1,6 @@
+# Optional: the bundle defaults stateDir to ${DSH_FLEET_STATE_DIR:-~/.dsh/fleet}.
+# Add this entry to the target DSH profile's cordis.patch.yml only to override it.
+- id: dsh-fleet
+  config:
+    stateDir: /absolute/path/to/fleet-state
+    maxConcurrent: 4

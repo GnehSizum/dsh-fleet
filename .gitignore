@@ -1,0 +1,4 @@
+/.local-check/
+/lib/
+/node_modules/
+*.tgz

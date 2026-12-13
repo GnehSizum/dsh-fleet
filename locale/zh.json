@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent Fleet",
+    "description": "把任务派给 Codex、Antigravity 和 DeepSeek，在独立 Git worktree 中执行，并回收报告与改动。"
+  }
+}

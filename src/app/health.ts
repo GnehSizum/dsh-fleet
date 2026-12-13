@@ -1,0 +1,73 @@
+import { execFile } from 'node:child_process'
+import { promisify, stripVTControlCharacters } from 'node:util'
+import { queueBacklogMs, type DeliveryHealth, type ExecutorHealth, type FleetHealth } from '../health.ts'
+
+const probeTimeoutMs = 2_000
+const probeCacheMs = 60_000
+const recentFailureMs = 10 * 60_000
+
+type ProbeOptions = { timeout: number; killSignal: 'SIGKILL'; maxBuffer: number }
+type RunVersion = (command: string, args: string[], options: ProbeOptions) => Promise<{ stdout: string }>
+
+async function probeVersion(command: string, run: RunVersion): Promise<ExecutorHealth> {
+  try {
+    const { stdout } = await run(command, ['--version'], { timeout: probeTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 16_384 })
+    const version = stripVTControlCharacters(stdout).trim().split(/\r?\n/, 1)[0].slice(0, 160)
+    return { available: true, ...(version && { version }) }
+  } catch (error) {
+    const { code, killed, signal } = (error ?? {}) as NodeJS.ErrnoException & { killed?: boolean; signal?: string }
+    const reason = code === 'ENOENT' ? 'not_found' : killed && signal === 'SIGKILL' ? 'timeout' : 'probe_failed'
+    return { available: false, reason }
+  }
+}
+
+export function probeExecutors(run: RunVersion = promisify(execFile), now = Date.now) {
+  async function probe() {
+    const [codex, agy, dsh] = await Promise.all([
+      probeVersion('codex', run), probeVersion('agy', run), probeVersion('dsh', run),
+    ])
+    return { codex, agy, dsh }
+  }
+
+  let cached: { result: Awaited<ReturnType<typeof probe>>; until: number } | undefined
+  let pending: ReturnType<typeof probe> | undefined
+  async function versions() {
+    if (cached && now() < cached.until) return cached.result
+    return pending ??= probe().then((result) => {
+      cached = { result, until: now() + probeCacheMs }
+      return result
+    }).finally(() => { pending = undefined })
+  }
+
+  return async (hasSessionController: () => boolean): Promise<FleetHealth['executors']> => {
+    const { codex, agy, dsh } = await versions()
+    const available = hasSessionController()
+    return {
+      codex, agy,
+      ds: {
+        available,
+        ...(dsh.version && { version: dsh.version }),
+        ...(!available && { reason: 'session_controller_missing' }),
+      },
+    }
+  }
+}
+
+export function assessHealth(
+  checkedAt: number,
+  executors: FleetHealth['executors'],
+  circuit: FleetHealth['circuit'],
+  { queued, oldestQueuedAt }: { queued: number; oldestQueuedAt: number | null },
+  lastFailure?: FleetHealth['lastFailure'],
+  deliveries: DeliveryHealth = { pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 0 },
+): FleetHealth {
+  const oldestWaitMs = oldestQueuedAt === null ? null : Math.max(0, checkedAt - oldestQueuedAt)
+  const degraded = Object.values(executors).some(({ available }) => !available) ||
+    Object.values(circuit).some(({ open }) => open) || (oldestWaitMs ?? 0) > queueBacklogMs ||
+    deliveries.stuckDeliveries > 0 || deliveries.droppedDeliveries > 0
+  return {
+    status: degraded ? 'degraded' : 'ok', checkedAt, executors, circuit, queue: { queued, oldestWaitMs },
+    ...deliveries,
+    ...(lastFailure && checkedAt - lastFailure.at <= recentFailureMs && { lastFailure }),
+  }
+}

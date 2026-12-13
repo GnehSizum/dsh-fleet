@@ -1,0 +1,81 @@
+import { expect, it, vi } from 'vitest'
+import { assessHealth, probeExecutors } from '../src/app/health.ts'
+import type { FleetHealth } from '../src/health.ts'
+
+const executors: FleetHealth['executors'] = { codex: { available: true }, agy: { available: true }, ds: { available: true } }
+const closed: FleetHealth['circuit'] = { codex: { open: false }, agy: { open: false }, ds: { open: false } }
+
+it('probes versions in parallel, classifies missing and timed out commands, and shares the 60-second cache', async () => {
+  let now = 0
+  const run = vi.fn(async (command: string) => {
+    if (command === 'codex') return { stdout: '\x1b[32mcodex-cli 1.2.3\x1b[0m\nextra data' }
+    if (command === 'agy') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+    throw Object.assign(new Error('terminated'), { killed: true, signal: 'SIGKILL' })
+  })
+  const health = probeExecutors(run, () => now)
+  const [withService, withoutService] = await Promise.all([health(() => true), health(() => false)])
+  expect(withService).toEqual({
+    codex: { available: true, version: 'codex-cli 1.2.3' }, agy: { available: false, reason: 'not_found' }, ds: { available: true },
+  })
+  expect(withoutService.ds).toEqual({ available: false, reason: 'session_controller_missing' })
+  const options = { timeout: 2_000, killSignal: 'SIGKILL', maxBuffer: expect.any(Number) }
+  expect(run.mock.calls).toEqual(['codex', 'agy', 'dsh'].map((command) => [command, ['--version'], options]))
+
+  now = 59_999
+  expect(await health(() => true)).toEqual(withService)
+  expect(run).toHaveBeenCalledTimes(3)
+  now++
+  run.mockResolvedValueOnce({ stdout: 'codex-cli 1.2.4' })
+    .mockRejectedValueOnce(Object.assign(new Error('terminated'), { killed: true, signal: 'SIGKILL' }))
+    .mockResolvedValueOnce({ stdout: '0.2.2-rc.5\n' })
+  expect(await health(() => false)).toEqual({
+    codex: { available: true, version: 'codex-cli 1.2.4' }, agy: { available: false, reason: 'timeout' },
+    ds: { available: false, version: '0.2.2-rc.5', reason: 'session_controller_missing' },
+  })
+  expect(run).toHaveBeenCalledTimes(6)
+})
+
+it('handles other version probe failures without exposing raw diagnostics', async () => {
+  const health = probeExecutors(async () => { throw new Error('raw CLI output') })
+  expect(await health(() => true)).toEqual({
+    codex: { available: false, reason: 'probe_failed' }, agy: { available: false, reason: 'probe_failed' }, ds: { available: true },
+  })
+})
+
+it('classifies unavailability, open circuits, and waits greater than five minutes independently', () => {
+  const at = 1_000_000
+  const empty = { queued: 0, oldestQueuedAt: null }
+  expect(assessHealth(at, executors, closed, empty)).toMatchObject({
+    status: 'ok', checkedAt: at, queue: { queued: 0, oldestWaitMs: null },
+  })
+  expect(assessHealth(at, { ...executors, agy: { available: false } }, closed, empty).status).toBe('degraded')
+  expect(assessHealth(at, executors, { ...closed, codex: { open: true, until: at + 10 } }, empty).status).toBe('degraded')
+  expect(assessHealth(at, executors, closed, { queued: 1, oldestQueuedAt: at - 300_000 }).status).toBe('ok')
+  expect(assessHealth(at, executors, closed, { queued: 2, oldestQueuedAt: at - 300_001 })).toMatchObject({
+    status: 'degraded', queue: { queued: 2, oldestWaitMs: 300_001 },
+  })
+})
+
+it('keeps recent failures informational and omits them after ten minutes', () => {
+  const failure = { ticketId: 'a', title: 'Example', summary: 'Failed', at: 100 }
+  const queue = { queued: 0, oldestQueuedAt: null }
+  expect(assessHealth(600_100, executors, closed, queue, failure)).toMatchObject({ status: 'ok', lastFailure: failure })
+  expect(assessHealth(600_101, executors, closed, queue, failure)).not.toHaveProperty('lastFailure')
+})
+
+it('treats stuck or dropped deliveries as degraded and reports all delivery counts', () => {
+  const at = 1_000_000
+  const empty = { queued: 0, oldestQueuedAt: null }
+  expect(assessHealth(at, executors, closed, empty, undefined,
+    { pendingDeliveries: 2, stuckDeliveries: 0, droppedDeliveries: 0 })).toMatchObject({
+    status: 'ok', pendingDeliveries: 2, stuckDeliveries: 0, droppedDeliveries: 0,
+  })
+  expect(assessHealth(at, executors, closed, empty, undefined,
+    { pendingDeliveries: 2, stuckDeliveries: 1, droppedDeliveries: 0 })).toMatchObject({
+    status: 'degraded', pendingDeliveries: 2, stuckDeliveries: 1,
+  })
+  expect(assessHealth(at, executors, closed, empty, undefined,
+    { pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 1 })).toMatchObject({
+    status: 'degraded', pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 1,
+  })
+})

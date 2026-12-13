@@ -1,0 +1,501 @@
+import type { Context } from '@deepseek-ai/cordis'
+import { rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { Judge, type ToolJudge, type ToolReviewer } from '../src/app/judge.ts'
+import { Scheduler, type AdapterDefaults } from '../src/app/scheduler.ts'
+import { Config } from '../src/deployment.ts'
+import { failure, type AgentAdapter, type AgentEvent, type AgentKind, type RunResult } from '../src/executors/adapter.ts'
+import { AgyAdapter } from '../src/executors/agy.ts'
+import { TicketStore, type Ticket } from '../src/store/db.ts'
+import { tempDir } from './support.ts'
+import { MockAcpServer } from './support/acp-server.ts'
+
+let dir: string
+let store: TicketStore
+let scheduler: Scheduler | undefined
+const model = 'gemini-4-neon-high'
+const report = { state: 'ready', summary: '已完成' }
+const text = JSON.stringify(report)
+
+beforeEach(async () => {
+  dir = await tempDir('agy')
+  store = new TicketStore(join(dir, 'fleet.sqlite'))
+})
+
+afterEach(async () => {
+  vi.useRealTimers()
+  await scheduler?.close()
+  scheduler = undefined
+  store.close()
+  await rm(dir, { recursive: true, force: true })
+})
+
+function ticket(id: string, kind: AgentKind = 'agy') {
+  return store.createTicket({ id, title: id, brief: id, kind, repo: dir, cwd: kind === 'codex' ? join(dir, id) : dir, branch: id,
+    writeScope: kind === 'codex' ? 'read-only' : 'workspace-write' })
+}
+
+function schedule(adapter: AgyAdapter, prepare?: ConstructorParameters<typeof Scheduler>[2]['prepare'], codex?: AgentAdapter) {
+  const adapters = new Map<AgentKind, AgentAdapter>([['agy', adapter]])
+  if (codex) adapters.set('codex', codex)
+  const defaults = new Map<AgentKind, AdapterDefaults>([
+    ['agy', { sandbox: 'workspace-write', model, effort: 'high', timeoutMs: 900_000 }],
+    ['codex', { sandbox: 'read-only', autoReview: false, model: 'codex-test', effort: 'medium', timeoutMs: 1_800_000 }],
+  ])
+  scheduler = new Scheduler(store, adapters, { maxConcurrent: 1, defaults, prepare })
+  return scheduler
+}
+
+it('initializes, sets a model, joins text chunks and collects the end_turn usage', async () => {
+  const events: AgentEvent[] = []
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      mock.send(mock.message(text.slice(0, 28)), mock.message(text.slice(28)), {
+        id: frame.id, result: { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 7, totalTokens: 31 } },
+      })
+    }
+  })
+  const adapter = new AgyAdapter(store, () => server.transport)
+  const handle = await adapter.start({
+    ticketId: ticket('chunks').id, mode: 'implement', cwd: dir, prompt: 'Please report', model,
+    sandbox: 'workspace-write', timeoutMs: 5_000, signal: new AbortController().signal,
+    onEvent: (event) => events.push(event),
+  })
+  const usage = { inputTokens: 15, outputTokens: 7, totalTokens: 31, model }
+  expect(await handle.done).toEqual({ ok: true, finalText: text, report, usage })
+  expect(handle.externalId).toBe('mock-session')
+  expect(server.frames).toEqual([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } },
+    { jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir, mcpServers: [] } },
+    { jsonrpc: '2.0', id: 3, method: 'session/set_model', params: { sessionId: 'mock-session', modelId: model } },
+    { jsonrpc: '2.0', id: 4, method: 'session/prompt', params: { sessionId: 'mock-session', prompt: [{ type: 'text', text: 'Please report' }] } },
+  ])
+  expect(events).toEqual([
+    { type: 'started', externalId: 'mock-session' },
+    { type: 'message', text: text.slice(0, 28) }, { type: 'message', text: text.slice(28) },
+    { type: 'usage', ...usage },
+  ])
+  expect(server.signals).toEqual([])
+})
+
+it('describes an invalid ACP response without retaining the body', async () => {
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method !== 'session/prompt') return
+    mock.send(mock.message('PRIVATE_BODY sk-fixture-marker'), { id: frame.id, result: { stopReason: 'end_turn' } })
+  })
+  const result = await schedule(new AgyAdapter(store, () => server.transport)).enqueue(ticket('invalid'))
+  expect(result).toMatchObject({ ok: false, error: { code: 'invalid_report' } })
+  expect(store.latestReport('invalid')?.summary).toContain('"hasJson":false')
+  expect(JSON.stringify([result, store.listAudit('invalid', 10)])).not.toMatch(/PRIVATE_BODY|fixture-marker/)
+})
+
+it('emits complete and split ACP progress reports once per summary before the final report', async () => {
+  const events: AgentEvent[] = []
+  const first = { state: 'progress', summary: 'Checked the worktree' }
+  const second = { state: 'progress', summary: 'Verified "} hello"', tests: [{ command: 'pnpm test', exitCode: 0 }] }
+  const duplicate = JSON.stringify({ ...first, next: 'Write the result' })
+  const secondText = JSON.stringify(second)
+  const escapeSplit = secondText.indexOf('\\"') + 1
+  const braceSplit = secondText.indexOf('}') + 1
+  const chunks = [JSON.stringify(first), secondText.slice(0, escapeSplit),
+    secondText.slice(escapeSplit, braceSplit), secondText.slice(braceSplit) + duplicate, `\n${text}`]
+  let beforeFinal: AgentEvent[] = []
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method !== 'session/prompt') return
+    mock.send(...chunks.slice(0, -1).map((chunk) => mock.message(chunk)))
+    beforeFinal = events.filter(({ type }) => type === 'progress')
+    mock.send(mock.message(chunks.at(-1)!), { id: frame.id, result: { stopReason: 'end_turn' } })
+  })
+  const handle = await new AgyAdapter(store, () => server.transport).start({
+    ticketId: ticket('progress').id, mode: 'implement', cwd: dir, prompt: 'Please report', sandbox: 'workspace-write',
+    timeoutMs: 5_000, signal: new AbortController().signal, onEvent: (event) => events.push(event),
+  })
+  expect(await handle.done).toEqual({ ok: true, finalText: chunks.join(''), report })
+  expect(beforeFinal).toEqual([{ type: 'progress', report: first }, { type: 'progress', report: second }])
+  expect(events.filter(({ type }) => type === 'progress')).toEqual(beforeFinal)
+})
+
+it('ignores malformed reports, nested reports, and progress after a final report', async () => {
+  const events: AgentEvent[] = []
+  const progress = { state: 'progress', summary: 'Checked' }
+  const chunks = [
+    '{"state":"progress","summary":"Malformed",}',
+    '{"state":"progress","summary":false}',
+    '{"state":"progress","summary":"Invalid optional field","tests":null}',
+    JSON.stringify({ example: progress }),
+    `${JSON.stringify(progress)}\n${JSON.stringify({ ...report, tests: null })}`,
+    JSON.stringify({ state: 'progress', summary: 'Too late' }),
+    text,
+  ]
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method !== 'session/prompt') return
+    mock.send(...chunks.map((chunk) => mock.message(`${chunk}\n`)), { id: frame.id, result: { stopReason: 'end_turn' } })
+  })
+  const handle = await new AgyAdapter(store, () => server.transport).start({
+    ticketId: ticket('progress-final').id, mode: 'implement', cwd: dir, prompt: 'Please report', sandbox: 'workspace-write',
+    timeoutMs: 5_000, signal: new AbortController().signal, onEvent: (event) => events.push(event),
+  })
+  expect(await handle.done).toEqual({ ok: true, finalText: `${chunks.join('\n')}\n`, report })
+  expect(events.filter(({ type }) => type === 'progress')).toEqual([{ type: 'progress', report: progress }])
+})
+
+it('audits model selection failure and continues with the ACP session default', async () => {
+  const audit = vi.spyOn(store, 'appendAudit')
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      mock.send(mock.message('Checked the worktree.\n'), mock.message(text), { id: frame.id, result: { stopReason: 'end_turn' } })
+    }
+  }, { rejectModel: true, currentModel: 'acp-default' })
+  expect(await schedule(new AgyAdapter(store, () => server.transport)).enqueue(ticket('model'))).toMatchObject({ ok: true, report })
+  expect(audit).toHaveBeenCalledWith('model', 'agy', 'set_model_failed', JSON.stringify({ modelId: model }))
+  expect(store.runForTicket(store.getTicket('model')!)).toMatchObject({ model: 'acp-default', modelSource: 'config' })
+})
+
+it.each(['load', 'resume', 'new'] as const)('uses %s to recover an ACP turn', async (via) => {
+  const audit = vi.spyOn(store, 'appendAudit')
+  const target = ticket('recover-acp')
+  store.updateTicket(target.id, { state: 'running', attempts: 1, externalId: 'mock-session' })
+  const recovered = store.recoverLegacyRun(target.id)!
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/load' || frame.method === 'session/resume') {
+      if (frame.method === `session/${via}`) {
+        mock.send(mock.message('Historical message'), { id: frame.id, result: { sessionId: 'mock-session', models: {} } })
+      } else {
+        mock.send({ id: frame.id, error: { code: -32602, message: 'Session unavailable' } })
+      }
+    } else if (frame.method === 'session/prompt') {
+      mock.send(mock.message(text), { id: frame.id, result: { stopReason: 'end_turn' } })
+    }
+  })
+  const fresh = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') mock.send(mock.message(text), { id: frame.id, result: { stopReason: 'end_turn' } })
+  })
+  const transport = vi.fn().mockReturnValueOnce(server.transport).mockReturnValueOnce(fresh.transport)
+  expect(await schedule(new AgyAdapter(store, transport)).enqueue(recovered)).toMatchObject({ ok: true, finalText: text, report })
+  const expected = ['initialize', 'session/load']
+  if (via !== 'load') expected.push('session/resume')
+  if (via !== 'new') expected.push('session/set_model', 'session/prompt')
+  expect(server.frames.map(({ method }) => method)).toEqual(expected)
+  expect(server.frames[1].params).toEqual({ sessionId: 'mock-session', cwd: dir, mcpServers: [] })
+  if (via === 'new') {
+    expect(fresh.frames.map(({ method }) => method)).toEqual(['initialize', 'session/new', 'session/set_model', 'session/prompt'])
+    expect(audit).toHaveBeenCalledWith(target.id, 'scheduler', 'resume_fallback', 'Session unavailable')
+  } else {
+    expect(server.frames.find(({ method }) => method === 'session/set_model')?.params)
+      .toEqual({ sessionId: 'mock-session', modelId: model })
+    expect(transport).toHaveBeenCalledTimes(1)
+  }
+})
+
+it('responds with the permission option ID and audits each command decision', async () => {
+  const audit = vi.spyOn(store, 'appendAudit')
+  let promptId: string | number | undefined
+  const allowed = { toolCallId: 'green', name: 'run_command', kind: 'execute', status: 'pending', args: { CommandLine: 'git status' }, locations: [] }
+  const denied = { ...allowed, toolCallId: 'red', args: { CommandLine: 'sudo ls' } }
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      promptId = frame.id
+      mock.send(mock.update({ sessionUpdate: 'tool_call', ...allowed }), mock.permission(4, allowed),
+        mock.update({ sessionUpdate: 'tool_call', ...denied }), mock.permission('red-req', denied))
+    } else if (frame.id === 'red-req') {
+      mock.send(mock.update({ sessionUpdate: 'tool_call_update', toolCallId: 'green', status: 'completed' }),
+        mock.message(text), { id: promptId, result: { stopReason: 'end_turn' } })
+    }
+  })
+  expect(await schedule(new AgyAdapter(store, () => server.transport)).enqueue(ticket('permissions'))).toMatchObject({ ok: true, report })
+  expect(server.frames.filter(({ result }) => result)).toEqual([
+    { jsonrpc: '2.0', id: 4, result: { outcome: { outcome: 'selected', optionId: 'allow' } } },
+    { jsonrpc: '2.0', id: 'red-req', result: { outcome: { outcome: 'selected', optionId: 'deny' },
+      _meta: { reason: 'Command matches red rule: sudo' } } },
+  ])
+  expect(audit.mock.calls).toEqual([
+    ['permissions', 'policy', 'tool_call', JSON.stringify({ rule: 'default_allow', decision: 'allow', tool: 'run_command' })],
+    ['permissions', 'policy', 'request_permission', JSON.stringify({ rule: 'default_allow', decision: 'allow', tool: 'run_command' })],
+    ['permissions', 'policy', 'tool_call', JSON.stringify({ rule: 'sudo', decision: 'deny', tool: 'run_command' })],
+    ['permissions', 'policy', 'request_permission', JSON.stringify({ rule: 'sudo', decision: 'deny', tool: 'run_command' })],
+  ])
+})
+
+it.each([
+  ['write_file', 'missing_write_path'], ['unknown_tool', 'unknown_tool'],
+])('rejects an ACP permission request for %s without a verifiable scope', async (name, rule) => {
+  const audit = vi.spyOn(store, 'appendAudit')
+  const judge = { review: vi.fn() }
+  const toolCall = { toolCallId: 'unverified', name, locations: [] }
+  let promptId: string | number | undefined
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      promptId = frame.id
+      mock.send(mock.permission('unverified', toolCall))
+    } else if (frame.id === 'unverified') {
+      mock.send(mock.message(text), { id: promptId, result: { stopReason: 'end_turn' } })
+    }
+  })
+  expect(await schedule(new AgyAdapter(store, () => server.transport, judge)).enqueue(ticket('permissions')))
+    .toMatchObject({ ok: true, report })
+  expect(server.frames).toContainEqual(expect.objectContaining({ id: 'unverified', result: {
+    outcome: { outcome: 'selected', optionId: 'deny' }, _meta: { reason: 'Tool scope could not be verified' },
+  } }))
+  expect(audit).toHaveBeenCalledWith('permissions', 'policy', 'request_permission', JSON.stringify({ rule, decision: 'review', tool: name }))
+  expect(judge.review).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['allow', 'allow'], ['deny', 'deny'], ['escalate', 'allow'], ['escalate', 'deny'],
+] as const)('returns the ACP %s review as %s for a grey command', async (judgeDecision, decision) => {
+  const command = 'python3 x.py'
+  const toolCall = { toolCallId: 'grey', name: 'run_command', kind: 'execute', args: { CommandLine: command } }
+  const reviewing = Promise.withResolvers<void>()
+  const verdict = Promise.withResolvers<void>()
+  const stream = vi.fn<Context['llm']['stream']>(async function* () {
+    reviewing.resolve()
+    await verdict.promise
+    yield { type: 'text-delta', index: 0, text: JSON.stringify({ decision: judgeDecision, reason: 'Reviewed' }) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const llm = { resolveCallConfig: async (config: unknown) => config, stream }
+  const ctx = { get: () => llm } as unknown as Context
+  const judge = new Judge(ctx, Config({ stateDir: dir }).judge, store.appendAudit.bind(store))
+  const reviewer = { review: vi.fn<ToolReviewer['review']>().mockResolvedValue({ decision, reason: 'L3 reviewed' }) }
+  let promptId: string | number | undefined
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      promptId = frame.id
+      mock.send(mock.update({ sessionUpdate: 'tool_call', ...toolCall }), mock.permission('grey-req', toolCall))
+    } else if (frame.id === 'grey-req') {
+      mock.send(mock.message(text), { id: promptId, result: { stopReason: 'end_turn' } })
+    }
+  })
+  const target = ticket('grey-permission')
+  const pending = schedule(new AgyAdapter(store, () => server.transport, judge, reviewer)).enqueue(target)
+  await reviewing.promise
+  expect(server.frames.some(({ id }) => id === 'grey-req')).toBe(false)
+  verdict.resolve()
+  expect(await pending).toMatchObject({ ok: true, report })
+  expect(stream).toHaveBeenCalledOnce()
+  if (judgeDecision === 'escalate') {
+    expect(reviewer.review).toHaveBeenCalledExactlyOnceWith({
+      ticketId: target.id, tool: 'run_command', command, path: undefined, cwd: dir, signal: expect.any(AbortSignal), revision: 0,
+    }, dir, 'request_permission')
+  } else {
+    expect(reviewer.review).not.toHaveBeenCalled()
+  }
+  expect(server.frames.find(({ id }) => id === 'grey-req')?.result).toEqual({
+    outcome: { outcome: 'selected', optionId: decision },
+    ...(decision === 'deny' && { _meta: { reason: judgeDecision === 'escalate' ? 'L3 reviewed' : 'Reviewed' } }),
+  })
+  const entry = store.listAudit(target.id, 100).find(({ actor }) => actor === 'judge')
+  expect(entry?.action).toBe('request_permission')
+  expect(JSON.parse(entry!.detail)).toEqual({
+    rule: 'judge', decision: judgeDecision, tool: 'run_command', reason: 'Reviewed', cached: false, latencyMs: expect.any(Number),
+    tier: 'L2', revision: 0, reasonCode: judgeDecision,
+  })
+})
+
+it('cancels a write_file outside the worktree and persists a failed report with its path', async () => {
+  const audit = vi.spyOn(store, 'appendAudit')
+  const path = '/var/fleet-outside/file.txt'
+  let promptId: string | number | undefined
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      promptId = frame.id
+      mock.send(mock.update({ sessionUpdate: 'tool_call', toolCallId: 'write', name: 'write_file', kind: 'edit',
+        status: 'pending', locations: [{ path }], args: {} }))
+    } else if (frame.method === 'session/cancel') {
+      mock.send({ id: promptId, result: { stopReason: 'cancelled' } })
+    }
+  })
+  const target = ticket('outside')
+  const result = await schedule(new AgyAdapter(store, () => server.transport)).enqueue(target)
+  expect(result).toMatchObject({ ok: false, error: { code: 'policy_violation', retryable: false } })
+  expect(server.frames.at(-1)).toEqual({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'mock-session' } })
+  expect(store.getTicket(target.id)).toMatchObject({ state: 'failed', attempts: 1 })
+  expect(store.latestReport(target.id)).toEqual({ state: 'failed', summary: `Write outside worktree or /tmp: ${path}` })
+  expect(audit).toHaveBeenCalledWith(target.id, 'policy', 'tool_call',
+    JSON.stringify({ rule: 'write_outside_worktree', decision: 'deny', tool: 'write_file', path }))
+  expect(server.signals).toEqual([])
+})
+
+it('sends session/cancel and stores cancelled after ACP returns stopReason cancelled', async () => {
+  const prompting = Promise.withResolvers<void>()
+  let promptId: string | number | undefined
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      promptId = frame.id
+      prompting.resolve()
+    } else if (frame.method === 'session/cancel') {
+      mock.send({ id: promptId, result: { stopReason: 'cancelled' } })
+    }
+  })
+  const target = ticket('cancel')
+  const fleet = schedule(new AgyAdapter(store, () => server.transport))
+  const result = fleet.enqueue(target)
+  await prompting.promise
+  expect(await fleet.cancel(target.id, 'Stop now')).toBe(true)
+  expect(await result).toMatchObject({ ok: false, error: { code: 'cancelled', message: 'Stop now' } })
+  expect(server.frames.filter(({ method }) => method === 'session/cancel')).toEqual([
+    { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'mock-session' } },
+  ])
+  expect(store.getTicket(target.id)?.state).toBe('cancelled')
+  expect(store.latestReport(target.id)).toEqual({ state: 'dropped', summary: 'Stop now' })
+  expect(server.signals).toEqual([])
+})
+
+it('reports an ACP cancelled result when there is no local stop reason', async () => {
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') mock.send({ id: frame.id, result: { stopReason: 'cancelled' } })
+  })
+  const result = await schedule(new AgyAdapter(store, () => server.transport)).enqueue(ticket('remote-cancel'))
+  expect(result).toMatchObject({ ok: false, error: { code: 'cancelled' } })
+  expect(store.getTicket('remote-cancel')?.state).toBe('cancelled')
+})
+
+it('escalates a timed-out prompt from ACP cancel to SIGTERM and SIGKILL at five-second intervals', async () => {
+  vi.useFakeTimers()
+  const server = new MockAcpServer(() => {}, { ignoreEof: true, ignoreTerm: true })
+  const handle = await new AgyAdapter(store, () => server.transport).start({
+    ticketId: ticket('timeout').id, mode: 'implement', cwd: dir, prompt: 'Wait', sandbox: 'workspace-write', timeoutMs: 100,
+    signal: new AbortController().signal, onEvent: () => {},
+  })
+  await vi.advanceTimersByTimeAsync(100)
+  expect(server.frames.at(-1)).toMatchObject({ method: 'session/cancel' })
+  await vi.advanceTimersByTimeAsync(4_999)
+  expect(server.signals).toEqual([])
+  await vi.advanceTimersByTimeAsync(1)
+  expect(server.signals).toEqual(['SIGTERM'])
+  await vi.advanceTimersByTimeAsync(4_999)
+  expect(server.signals).toEqual(['SIGTERM'])
+  await vi.advanceTimersByTimeAsync(1)
+  expect(server.signals).toEqual(['SIGTERM', 'SIGKILL'])
+  expect(await handle.done).toMatchObject({ ok: false, error: { code: 'timeout', retryable: false } })
+})
+
+it('limits transient retries to two with 15s/60s delays and reuses the prepared worktree', async () => {
+  vi.useFakeTimers()
+  const opens: string[] = []
+  const worktree = { cwd: join(dir, 'work'), branch: 'fleet/retry' }
+  const prepare = vi.fn(async () => worktree)
+  const errors = ['socket hang up', 'HTTP 408: request timeout', 'HTTP 503: unavailable']
+  const fleet = schedule(new AgyAdapter(store, (cwd) => {
+    const message = errors[opens.length]
+    opens.push(cwd)
+    return new MockAcpServer((frame, mock) => {
+      if (frame.method === 'session/prompt') mock.send({ id: frame.id, error: { code: -32603, message } })
+    }).transport
+  }), prepare)
+  const target = ticket('retry')
+  const result = fleet.enqueue(target)
+  await vi.advanceTimersByTimeAsync(14_999)
+  expect(opens).toEqual([worktree.cwd])
+  await vi.advanceTimersByTimeAsync(1)
+  expect(opens).toEqual([worktree.cwd, worktree.cwd])
+  await vi.advanceTimersByTimeAsync(59_999)
+  expect(opens).toHaveLength(2)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await result).toMatchObject({ ok: false, error: { message: errors[2], retryable: true } })
+  expect(opens).toEqual([worktree.cwd, worktree.cwd, worktree.cwd])
+  expect(prepare).toHaveBeenCalledTimes(1)
+  expect(store.getTicket(target.id)).toMatchObject({ ...worktree, attempts: 3, state: 'failed' })
+})
+
+it('cancels a ticket during backoff without starting another ACP server', async () => {
+  vi.useFakeTimers()
+  const transport = vi.fn(() => new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') mock.send({ id: frame.id, error: { code: -32603, message: 'ECONNRESET' } })
+  }).transport)
+  const fleet = schedule(new AgyAdapter(store, transport))
+  const target = ticket('retry-cancel')
+  const result = fleet.enqueue(target)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await fleet.cancel(target.id)).toBe(true)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(await result).toMatchObject({ ok: false, error: { code: 'cancelled' } })
+  expect(transport).toHaveBeenCalledTimes(1)
+})
+
+it.each(['FAILED_PRECONDITION: unsupported location', 'HTTP 401: authentication failed'])(
+  'opens a ten-minute circuit for agy only on %s', async (message) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const transport = vi.fn(() => new MockAcpServer((frame, mock) => {
+      if (frame.method === 'session/prompt') mock.send({ id: frame.id, error: { code: -32603, message } })
+    }).transport)
+    const codexDone = Promise.withResolvers<RunResult>()
+    const start = vi.fn(async () => ({ externalId: 'codex-thread', done: codexDone.promise,
+      async cancel() { codexDone.resolve(failure('cancelled', 'Cancelled')) },
+    }))
+    const prepare = vi.fn(async ({ cwd, branch }: Ticket) => ({ cwd, branch }))
+    const fleet = schedule(new AgyAdapter(store, transport), prepare, { kind: 'codex', start })
+    const openedAt = Date.now()
+    expect(await fleet.enqueue(ticket('first'))).toMatchObject({ ok: false, error: { code: 'provider_unavailable', retryable: false } })
+    expect(fleet.circuitState()).toEqual({ codex: { open: false }, agy: { open: true, until: openedAt + 600_000 }, ds: { open: false } })
+    expect(store.latestReport('first')?.summary).toContain('换支持地区的出口节点')
+    const codex = fleet.enqueue(ticket('codex', 'codex'))
+    vi.setSystemTime(openedAt + 599_999)
+    expect(await fleet.enqueue(ticket('second'))).toMatchObject({ ok: false, error: { code: 'circuit_open' } })
+    expect(store.getTicket('second')).toMatchObject({ state: 'failed', attempts: 0 })
+    expect(store.latestReport('second')?.summary).toContain('换支持地区的出口节点')
+    expect(prepare.mock.calls.map(([ticket]) => ticket.id)).toEqual(['first', 'codex'])
+    expect(transport).toHaveBeenCalledTimes(1)
+    codexDone.resolve({ ok: true, finalText: text, report: { state: 'ready', summary: report.summary } })
+    expect(await codex).toMatchObject({ ok: true })
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ model: 'codex-test', effort: 'medium', timeoutMs: 1_800_000 }))
+    vi.setSystemTime(openedAt + 600_000)
+    expect(fleet.circuitState().agy).toEqual({ open: false })
+    expect(await fleet.enqueue(ticket('third'))).toMatchObject({ ok: false, error: { code: 'provider_unavailable' } })
+    expect(transport).toHaveBeenCalledTimes(2)
+  },
+)
+
+it.each(['L2', 'L3'] as const)('rejects a stale %s allow through ACP request_permission', async (tier) => {
+  const waiting = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let promptId: string | number | undefined
+  const executed = vi.fn()
+  const target = ticket('stale-permission')
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      promptId = frame.id
+      mock.send(mock.permission('review', {
+        toolCallId: 'grey', name: 'run_command', kind: 'execute', args: { CommandLine: 'python3 x.py' },
+      }))
+    } else if (frame.id === 'review') {
+      if (JSON.stringify(frame.result).includes('"optionId":"allow"')) executed()
+      mock.send(mock.message(text), { id: promptId, result: { stopReason: 'end_turn' } })
+    }
+  })
+  const currentRevision = () => store.getVersionedSetting('fleet.judge').revision
+  const judge: ToolJudge = {
+    currentRevision,
+    async review() {
+      const revision = currentRevision()
+      if (tier === 'L2') {
+        waiting.resolve()
+        await release.promise
+      }
+      return { decision: tier === 'L2' ? 'allow' : 'escalate', reason: 'Reviewed', cached: false, revision }
+    },
+  }
+  const reviewer: ToolReviewer = {
+    async review(request) {
+      expect(request.revision).toBe(0)
+      waiting.resolve()
+      await release.promise
+      return { decision: 'allow', reason: 'Reviewed' }
+    },
+  }
+  const pending = schedule(new AgyAdapter(store, () => server.transport, judge, reviewer)).enqueue(target)
+  await waiting.promise
+  expect(executed).not.toHaveBeenCalled()
+  store.updateVersionedSetting('fleet.judge', () => ({
+    value: '{"enabled":false}', actor: 'panel', action: 'judge.settings', before: {}, after: { enabled: false },
+  }))
+  release.resolve()
+  expect(await pending).toMatchObject({ ok: true })
+  expect(executed).not.toHaveBeenCalled()
+  expect(server.frames).toContainEqual(expect.objectContaining({ id: 'review', result: {
+    outcome: { outcome: 'selected', optionId: 'deny' }, _meta: { reason: 'Judge settings changed during review' },
+  } }))
+  const audit = store.listAudit(target.id, 10).find(({ action }) => action === 'stale_verdict')
+  expect(JSON.parse(audit!.detail)).toMatchObject({ revision: 0, currentRevision: 1, tier, reasonCode: 'stale_verdict' })
+})

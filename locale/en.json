@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent Fleet",
+    "description": "Delegate work to Codex, Antigravity, and DeepSeek in isolated Git worktrees, then review reports and diffs."
+  }
+}

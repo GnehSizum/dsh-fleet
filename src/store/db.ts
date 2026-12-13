@@ -1,0 +1,958 @@
+import { randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import type { AgentKind, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
+import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
+import { redact, redactDetail, redactedJson } from '../app/redact.ts'
+import type { FailureCategory } from '../executors/errors.ts'
+import type { DeliveryHealth } from '../health.ts'
+import type { PromptMetadata } from '../app/prompt.ts'
+import { reportSchema, type Report } from '../reports/schema.ts'
+import type { AppendInputRequest, RetryRequest } from '../ticket-input.ts'
+import { migrateDatabase } from './schema.ts'
+
+const ticketStates = ['queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done'] as const
+export type TicketState = typeof ticketStates[number]
+
+const stateGroups = {
+  open: ['queued', 'running', 'waiting'],
+  ended: ['ready', 'failed', 'cancelled', 'done'],
+} as const satisfies Record<string, readonly TicketState[]>
+
+export const ticketStateFilters = [...ticketStates, 'open', 'ended'] as const
+export const defaultTicketLimit = 50
+export const maxTicketLimit = 200
+
+const ticketStages = [null, 'attention', 'failedUnreviewed', 'readyUnreviewed', 'blockedLegacy'] as const
+export type TicketStage = NonNullable<typeof ticketStages[number]>
+
+export interface TicketQuery {
+  state?: typeof ticketStateFilters[number]
+  needs?: true
+  kind?: AgentKind
+  q?: string
+  initiatorSession?: string
+  cluster?: true
+  offset?: number
+  limit?: number
+}
+
+export interface Ticket extends ModelOptions {
+  id: string
+  title: string
+  brief: string
+  kind: AgentKind
+  mode: TicketMode
+  repo: string
+  cwd: string
+  branch: string
+  state: TicketState
+  attempts: number
+  generation: number
+  currentRunId?: string
+  externalId?: string
+  fallbackFrom?: AgentKind
+  writeScope?: WriteScope
+  initiatorSession?: string
+  policyRevision?: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ExecutionRun extends ExecutionConfig {
+  runId: string
+  ticketId: string
+  generation: number
+  kind: AgentKind
+  externalId: string | null
+  hostId: string
+  pid: number | null
+  pidStart: string | null
+  startedAt: number | null
+  finishedAt: number | null
+  outcome: string | null
+  reason: string | null
+  promptVersion: string | null
+  promptFragments: string[] | null
+  packageVersion: string | null
+  promptRevision: number | null
+  overrides: PromptMetadata['overrides'] | null
+  progressSummary: string | null
+}
+
+export interface PendingAttention {
+  attentionId: string
+  question: string
+  options?: string[]
+}
+
+export interface AnswerRequest {
+  attentionId: string
+  requestId: string
+  answer: string
+}
+
+export type AnswerResult =
+  | { status: 200; result: { ticketId: string; attentionId: string; requestId: string; generation: number }; queued?: Ticket }
+  | { status: 404 | 409 }
+
+export type ContinuationResult =
+  | { status: 200; result: { ticketId: string; requestId: string; generation: number }; queued?: Ticket }
+  | { status: 404 | 409 }
+
+interface TicketInput {
+  kind: 'retry' | 'input'
+  text: string
+  executor: AgentKind
+  attemptsBefore: number
+}
+
+type StoredReport = Report & { legacy?: true }
+export type RunIdentity = Pick<ExecutionRun, 'runId' | 'generation'>
+type ReportView = { reportId: string; report: StoredReport; runId: string | null; generation: number | null }
+
+export interface AuditEntry {
+  actor: string
+  action: string
+  revision?: number | 'unknown'
+  detail: string
+  createdAt: number
+}
+
+export interface Fallback {
+  from: AgentKind
+  to: AgentKind
+  code: string
+  category?: FailureCategory
+}
+
+type NewTicket = Pick<Ticket, 'id' | 'title' | 'brief' | 'kind' | 'repo' | 'cwd' | 'branch' |
+  'writeScope' | 'initiatorSession' | 'policyRevision' | keyof ModelOptions> & { mode?: TicketMode }
+type TicketUpdate = Partial<Pick<Ticket, 'cwd' | 'branch' | 'state' | 'attempts' | 'externalId'>>
+type TicketFilter = Partial<Pick<Ticket, 'state' | 'kind' | 'repo'>>
+type RunCompletionState = Exclude<TicketState, 'queued' | 'running'>
+
+export interface DeliveryInput {
+  runKey: string
+  ticketId: string
+  sessionId: string
+  text: string
+  messageId: string
+}
+
+export interface ClaimedDelivery extends DeliveryInput {
+  generation: number
+  attempts: number
+  lockedAt: number
+}
+
+interface DeliveryStatus {
+  state: 'pending' | 'sending' | 'delivered' | 'dropped'
+  attempts: number
+  lastError: string | null
+  nextAt: number
+  createdAt: number
+  deliveredAt: number | null
+}
+
+type ResultDelivery = (ticket: Ticket, runKey: string, report: Report) => DeliveryInput | undefined
+
+const deliveryLeaseMs = 60_000
+
+const ticketColumns = `id, title, brief, kind, mode, repo, cwd, branch, state, attempts,
+  model, effort,
+  generation, current_run_id AS currentRunId, external_id AS externalId, fallback_from AS fallbackFrom, write_scope AS writeScope,
+  initiator_session AS initiatorSession, policy_revision AS policyRevision, created_at AS createdAt, updated_at AS updatedAt`
+
+const pendingAttention = `attention.ticket_id = tickets.id AND attention.state = 'pending'
+  AND attention.run_id = tickets.current_run_id AND attention.generation = tickets.generation`
+const latestReportId = '(SELECT id FROM reports WHERE ticket_id = tickets.id ORDER BY id DESC LIMIT 1)'
+const ticketSummary = `COALESCE(
+  CASE WHEN tickets.state = 'running' THEN (SELECT progress_summary FROM runs WHERE run_id = tickets.current_run_id) END,
+  (SELECT json_extract(payload, '$.summary') FROM reports WHERE id = ${latestReportId})
+)`
+const stagePriority = `CASE
+  WHEN state = 'blocked' AND EXISTS (SELECT 1 FROM attention WHERE ${pendingAttention}) THEN 1
+  WHEN state = 'failed' THEN 2
+  WHEN state = 'ready' AND (
+    SELECT CAST(id AS TEXT) IS NOT tickets.last_read_report_id FROM reports
+    WHERE ticket_id = tickets.id ORDER BY id DESC LIMIT 1
+  ) THEN 3
+  WHEN state = 'blocked' THEN 4
+  ELSE 0
+END`
+
+function toTicket(row: unknown): Ticket {
+  const ticket = row as Omit<Ticket, 'externalId' | 'fallbackFrom' | 'writeScope' | 'initiatorSession' | 'policyRevision' | 'currentRunId'> & {
+    externalId: string | null; fallbackFrom: AgentKind | null; writeScope: WriteScope | null
+    initiatorSession: string | null; policyRevision: number | null; currentRunId: string | null
+  }
+  return {
+    ...ticket, externalId: ticket.externalId ?? undefined, fallbackFrom: ticket.fallbackFrom ?? undefined,
+    writeScope: ticket.writeScope ?? undefined, initiatorSession: ticket.initiatorSession ?? undefined,
+    policyRevision: ticket.policyRevision ?? undefined, currentRunId: ticket.currentRunId ?? undefined,
+    model: ticket.model ?? undefined, effort: ticket.effort ?? undefined,
+  }
+}
+
+export class TicketStore {
+  private readonly db: DatabaseSync
+  private readonly deliveryForResult?: ResultDelivery
+
+  constructor(path: string, deliveryForResult?: ResultDelivery) {
+    this.db = new DatabaseSync(path)
+    this.deliveryForResult = deliveryForResult
+    try {
+      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON')
+      migrateDatabase(this.db, path)
+      this.db.exec('PRAGMA journal_mode=WAL')
+      this.db.function('fleet_lower', { deterministic: true }, (value) =>
+        typeof value === 'string' ? value.toLowerCase() : null)
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  private write<T>(operation: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = operation()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  getSetting(key: string): string | undefined {
+    return this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value as string | undefined
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value)
+  }
+
+  enqueueDelivery({ runKey, ticketId, sessionId, text, messageId }: DeliveryInput): boolean {
+    const now = Date.now()
+    // A legacy claim may already have reached the host. Preserve it as a deduplication marker.
+    return this.db.prepare(`INSERT OR IGNORE INTO deliveries
+      (run_key, ticket_id, session_id, text, message_id, state, next_at, created_at)
+      SELECT ?, ?, ?, ?, ?, 'pending', ?, ? WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = ?)`)
+      .run(runKey, ticketId, sessionId, redact(text), messageId, now, now, `fleet.delivered.${runKey}`).changes > 0
+  }
+
+  claimDueDeliveries(now: number, limit: number): ClaimedDelivery[] {
+    return this.write(() => {
+      // Queued settlements use the pre-settlement generation in their key. The
+      // first unstarted run at or after that generation owns the notice.
+      const rows = this.db.prepare(`SELECT run_key AS runKey, ticket_id AS ticketId,
+        COALESCE((SELECT generation FROM runs WHERE run_id = deliveries.run_key),
+          (SELECT generation FROM runs WHERE ticket_id = deliveries.ticket_id AND started_at IS NULL
+            AND deliveries.run_key LIKE 'queued.%'
+            AND generation >= CAST(substr(deliveries.run_key, length('queued.' || deliveries.ticket_id || '.') + 1) AS INTEGER)
+            ORDER BY generation LIMIT 1), 0) AS generation,
+        session_id AS sessionId, text, message_id AS messageId, attempts, ? AS lockedAt FROM deliveries
+        WHERE (state = 'pending' AND next_at <= ?) OR (state = 'sending' AND locked_at < ?)
+        ORDER BY next_at, created_at, run_key LIMIT ?`).all(now, now, now - deliveryLeaseMs, limit)
+      const lock = this.db.prepare("UPDATE deliveries SET state = 'sending', locked_at = ? WHERE run_key = ?")
+      for (const { runKey } of rows) lock.run(now, runKey)
+      return rows as unknown as ClaimedDelivery[]
+    })
+  }
+
+  deliveryStatus(ticketId: string, generation: number) {
+    return this.db.prepare(`SELECT title, json_extract(payload, '$.state') AS state,
+      trim(coalesce(json_extract(payload, '$.question.text'), '')) <> '' AS pending
+      FROM reports JOIN tickets ON tickets.id = reports.ticket_id
+      WHERE reports.ticket_id = ? AND reports.generation = ? ORDER BY reports.id LIMIT 1`)
+      .get(ticketId, generation) as { title: string; state: Report['state']; pending: number } | undefined
+  }
+
+  ownsDelivery({ runKey, lockedAt }: ClaimedDelivery): boolean {
+    return Date.now() - lockedAt <= deliveryLeaseMs && !!this.db.prepare(`SELECT 1 FROM deliveries
+      WHERE run_key = ? AND state = 'sending' AND locked_at = ?`).get(runKey, lockedAt)
+  }
+
+  markDelivered(runKey: string, lockedAt?: number): void {
+    this.db.prepare(`UPDATE deliveries SET state = 'delivered', locked_at = NULL, last_error = NULL, delivered_at = ?
+      WHERE run_key = ? AND state = 'sending' AND locked_at = COALESCE(?, locked_at)`)
+      .run(Date.now(), runKey, lockedAt ?? null)
+  }
+
+  markRetry(runKey: string, error: string, nextAt: number, lockedAt?: number): void {
+    this.db.prepare(`UPDATE deliveries SET state = 'pending', locked_at = NULL, attempts = attempts + 1,
+      last_error = ?, next_at = ? WHERE run_key = ? AND state = 'sending' AND locked_at = COALESCE(?, locked_at)`)
+      .run(redact(error), nextAt, runKey, lockedAt ?? null)
+  }
+
+  markDropped(runKey: string, reason: string, lockedAt?: number, failedAttempt = false): void {
+    this.db.prepare(`UPDATE deliveries SET state = 'dropped', locked_at = NULL, last_error = ?, attempts = attempts + ?
+      WHERE run_key = ? AND state = 'sending' AND locked_at = COALESCE(?, locked_at)`)
+      .run(redact(reason), Number(failedAttempt), runKey, lockedAt ?? null)
+  }
+
+  deliveryHealth(): DeliveryHealth {
+    return this.db.prepare(`SELECT
+      COUNT(*) FILTER (WHERE state IN ('pending', 'sending')) AS pendingDeliveries,
+      COUNT(*) FILTER (WHERE state IN ('pending', 'sending') AND attempts >= 3) AS stuckDeliveries,
+      COUNT(*) FILTER (WHERE state = 'dropped' AND rowid = (
+        SELECT MAX(latest.rowid) FROM deliveries latest WHERE latest.ticket_id = deliveries.ticket_id
+      )) AS droppedDeliveries
+      FROM deliveries`).get() as unknown as DeliveryHealth
+  }
+
+  latestDelivery(ticketId: string): DeliveryStatus | null {
+    const row = this.db.prepare(`SELECT state, attempts, last_error AS lastError, next_at AS nextAt,
+      created_at AS createdAt, delivered_at AS deliveredAt FROM deliveries
+      WHERE ticket_id = ? ORDER BY rowid DESC LIMIT 1`).get(ticketId)
+    return row ? row as unknown as DeliveryStatus : null
+  }
+
+  private enqueueResult(ticket: Ticket, runKey: string, report: Report): void {
+    const delivery = this.deliveryForResult?.(ticket, runKey, report)
+    if (delivery) this.enqueueDelivery(delivery)
+  }
+
+  getVersionedSetting(key: string): { value?: string; revision: number } {
+    const row = this.db.prepare('SELECT value, revision FROM settings WHERE key = ?').get(key)
+    return row ? { value: String(row.value), revision: Number(row.revision) } : { revision: 0 }
+  }
+
+  updateVersionedSetting(key: string, update: (value: string | undefined, revision: number) => {
+    value: string; actor: string; action: string; before: unknown; after: unknown
+  } | undefined): { value: string; revision: number } | undefined {
+    return this.write(() => {
+      const current = this.getVersionedSetting(key)
+      const changed = update(current.value, current.revision)
+      if (!changed) return
+      const { value, ...audit } = changed
+      const revision = current.revision + 1
+      this.db.prepare(`INSERT INTO settings (key, value, revision) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, revision = excluded.revision`)
+        .run(key, value, revision)
+      const createdAt = Date.now()
+      this.setSetting(`${key}.audit.${createdAt}.${randomUUID()}`, redactedJson({ ...audit, revision, createdAt }))
+      return { value, revision }
+    })
+  }
+
+  getSessionModels(sessionId: string): { value?: string; revision: number } {
+    const row = this.db.prepare('SELECT settings, revision FROM session_models WHERE session_id = ?').get(sessionId)
+    return row ? { value: String(row.settings), revision: Number(row.revision) } : { revision: 0 }
+  }
+
+  *listSessionModelSettings(): Iterable<string> {
+    for (const row of this.db.prepare('SELECT settings FROM session_models ORDER BY updated_at DESC, rowid DESC').iterate()) {
+      yield String(row.settings)
+    }
+  }
+
+  updateSessionModels(sessionId: string, update: (value: string | undefined, revision: number) => string | undefined) {
+    return this.write(() => {
+      const current = this.getSessionModels(sessionId)
+      const value = update(current.value, current.revision)
+      if (value === undefined) return { revision: current.revision }
+      const revision = current.revision + 1
+      this.db.prepare(`INSERT INTO session_models (session_id, settings, revision, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET settings = excluded.settings, revision = excluded.revision, updated_at = excluded.updated_at`)
+        .run(sessionId, value, revision, Date.now())
+      return { value, revision }
+    })
+  }
+
+  createTicket(input: NewTicket, note?: string): Ticket {
+    const mode = input.mode ?? 'implement'
+    if (mode === 'plan' && input.kind !== 'codex') throw new Error('mode="plan" requires kind="codex"')
+    return this.write(() => {
+      const now = Date.now()
+      this.db.prepare(`INSERT INTO tickets
+        (id, title, brief, kind, mode, repo, cwd, branch, state, attempts, write_scope, initiator_session, policy_revision,
+          model, effort, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.id, input.title, input.brief, input.kind, mode, input.repo, input.cwd, input.branch,
+          mode === 'plan' ? 'read-only' : input.writeScope ?? null, input.initiatorSession ?? null, input.policyRevision ?? null,
+          input.model ?? null, input.effort ?? null, now, now)
+      this.insertAudit(input.id, 'main', 'delegate', mode === 'plan' ? JSON.stringify({ mode, note }) : note ?? '')
+      return this.requireTicket(input.id)
+    })
+  }
+
+  getTicket(id: string): Ticket | undefined {
+    const row = this.db.prepare(`SELECT ${ticketColumns} FROM tickets WHERE id = ?`).get(id)
+    return row && toTicket(row)
+  }
+
+  private requireTicket(id: string): Ticket {
+    const ticket = this.getTicket(id)
+    if (!ticket) throw new Error(`Ticket not found: ${id}`)
+    return ticket
+  }
+
+  listTickets(filter: TicketFilter = {}): Ticket[] {
+    return this.db.prepare(`SELECT ${ticketColumns} FROM tickets
+      WHERE (? IS NULL OR state = ?) AND (? IS NULL OR kind = ?) AND (? IS NULL OR repo = ?)
+      ORDER BY created_at, rowid`)
+      .all(filter.state ?? null, filter.state ?? null, filter.kind ?? null, filter.kind ?? null,
+        filter.repo ?? null, filter.repo ?? null)
+      .map(toTicket)
+  }
+
+  queuedHealth(): { queued: number; oldestQueuedAt: number | null } {
+    // Requeue updates this timestamp so an old ticket can start a fresh wait.
+    return this.db.prepare(`SELECT count(*) AS queued, min(updated_at) AS oldestQueuedAt
+      FROM tickets WHERE state = 'queued'`).get() as { queued: number; oldestQueuedAt: number | null }
+  }
+
+  lastFailure(): { ticketId: string; title: string; summary: string; at: number } | undefined {
+    return this.db.prepare(`SELECT id AS ticketId, title, coalesce(${ticketSummary}, '') AS summary, updated_at AS at
+      FROM tickets WHERE state = 'failed' ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get() as
+      { ticketId: string; title: string; summary: string; at: number } | undefined
+  }
+
+  queryTickets({ state, kind, q, needs, initiatorSession, cluster, offset = 0, limit = defaultTicketLimit }: TicketQuery = {}, ticketId?: string): {
+    items: (Ticket & {
+      stage: TicketStage | null; summary: string | null; runModel: string | null; runEffort: string | null
+    })[]
+    total: number
+    running: number
+  } {
+    const states = state === 'open' || state === 'ended' ? stateGroups[state] : state && [state]
+    // The count and page share one snapshot, including when the offset yields no items.
+    const clusterPriority = `CASE
+      WHEN state = 'running' THEN 1
+      WHEN state IN ('waiting', 'blocked') THEN 2
+      WHEN state = 'queued' THEN 3
+      WHEN priority > 0 THEN 4
+      ELSE 5
+    END`
+    const rows = this.db.prepare(`
+      WITH staged AS (
+        SELECT rowid, created_at, updated_at, state, ${stagePriority} AS priority FROM tickets
+        WHERE ${ticketId === undefined ? 'true' : 'id = $id'}
+          AND ($states IS NULL OR state IN (SELECT value FROM json_each($states)))
+          AND ($kind IS NULL OR kind = $kind)
+          AND ($session IS NULL OR tickets.initiator_session = $session)
+          AND ($q IS NULL OR instr(fleet_lower(title), $q) > 0 OR instr(fleet_lower(${ticketSummary}), $q) > 0)
+      ), matching AS (
+        SELECT * FROM staged WHERE $needs = 0 OR priority > 0
+      ), page AS (
+        SELECT rowid, priority, ${clusterPriority} AS cluster_priority FROM matching
+        ORDER BY CASE WHEN $cluster = 1 THEN cluster_priority END,
+          CASE WHEN $needs = 1 THEN priority END,
+          CASE WHEN $session IS NOT NULL AND $needs = 0 THEN updated_at END DESC,
+          created_at DESC, rowid DESC LIMIT $limit OFFSET $offset
+      )
+      SELECT ${ticketColumns}, ${ticketSummary} AS summary, runModel, runEffort, priority, total, running
+      FROM (SELECT count(*) AS total, count(*) FILTER (WHERE state = 'running') AS running FROM matching)
+      LEFT JOIN page ON true
+      LEFT JOIN tickets ON tickets.rowid = page.rowid
+      LEFT JOIN (SELECT run_id AS statusRunId, model AS runModel, effort AS runEffort FROM runs)
+        ON statusRunId = coalesce(tickets.current_run_id, (
+          SELECT run_id FROM runs WHERE ticket_id = tickets.id ORDER BY generation DESC LIMIT 1
+        ))
+      ORDER BY CASE WHEN $cluster = 1 THEN cluster_priority END,
+        CASE WHEN $needs = 1 THEN priority END,
+        CASE WHEN $session IS NOT NULL AND $needs = 0 THEN tickets.updated_at END DESC,
+        tickets.created_at DESC, tickets.rowid DESC
+    `).all({
+      ...(ticketId === undefined ? {} : { $id: ticketId }),
+      $needs: needs ? 1 : 0,
+      $cluster: cluster ? 1 : 0,
+      $states: states ? JSON.stringify(states) : null,
+      $kind: kind ?? null,
+      $session: initiatorSession ?? null,
+      $q: q?.toLowerCase() || null,
+      $limit: Math.min(maxTicketLimit, Math.max(1, limit)),
+      $offset: Math.max(0, offset),
+    })
+    return {
+      items: rows.filter(({ id }) => id !== null)
+        .map(({ total: _total, running: _running, priority, summary, runModel, runEffort, ...ticket }) => ({
+          ...toTicket(ticket), stage: ticketStages[Number(priority)], summary: summary as string | null,
+          runModel: runModel as string | null, runEffort: runEffort as string | null,
+        })),
+      total: Number(rows[0].total),
+      running: Number(rows[0].running),
+    }
+  }
+
+  private saveTicket(id: string, patch: TicketUpdate): Ticket {
+    const ticket = { ...this.requireTicket(id), ...patch, updatedAt: Date.now() }
+    this.db.prepare(`UPDATE tickets SET cwd = ?, branch = ?, state = ?, attempts = ?,
+      external_id = ?, updated_at = ? WHERE id = ?`)
+      .run(ticket.cwd, ticket.branch, ticket.state, ticket.attempts, ticket.externalId ?? null, ticket.updatedAt, id)
+    return ticket
+  }
+
+  updateTicket(id: string, patch: TicketUpdate): Ticket {
+    return this.write(() => this.saveTicket(id, patch))
+  }
+
+  private queuedTicket(expected: Ticket): Ticket | undefined {
+    const ticket = this.getTicket(expected.id)
+    if (ticket?.state === 'queued' && ticket.generation === expected.generation && ticket.attempts === expected.attempts &&
+        ticket.kind === expected.kind && ticket.mode === expected.mode) return ticket
+  }
+
+  recordWriteScope(expected: Ticket, scope: WriteScope, reason: string): Ticket | undefined {
+    return this.write(() => {
+      const ticket = this.queuedTicket(expected)
+      if (!ticket) return
+      const update = this.db.prepare(`UPDATE tickets SET write_scope = ?, updated_at = ? WHERE id = ?
+        AND (write_scope IS NULL OR (write_scope = 'workspace-write' AND ? = 'read-only'))`)
+        .run(scope, Date.now(), ticket.id, scope)
+      if (update.changes) this.insertAudit(ticket.id, 'scheduler', 'write_scope', reason)
+      return this.requireTicket(ticket.id)
+    })
+  }
+
+  recentRunModels(limit: number): Pick<ExecutionRun, 'kind' | 'model'>[] {
+    return this.db.prepare(`SELECT kind, model FROM runs WHERE started_at IS NOT NULL
+      ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(limit) as Pick<ExecutionRun, 'kind' | 'model'>[]
+  }
+
+  activeRunProcesses(): Pick<ExecutionRun, 'hostId' | 'pid' | 'pidStart'>[] {
+    return this.db.prepare(`SELECT host_id AS hostId, pid, pid_start AS pidStart FROM runs
+      WHERE finished_at IS NULL AND pid IS NOT NULL`).all() as Pick<ExecutionRun, 'hostId' | 'pid' | 'pidStart'>[]
+  }
+
+  getRun(runId: string): ExecutionRun | undefined {
+    const row = this.db.prepare(`SELECT run_id AS runId, ticket_id AS ticketId, generation, kind,
+      external_id AS externalId, host_id AS hostId, pid, pid_start AS pidStart,
+      started_at AS startedAt, finished_at AS finishedAt, outcome, reason,
+      model, effort, model_source AS modelSource, effort_source AS effortSource,
+      prompt_version AS promptVersion, prompt_fragments AS promptFragments, package_version AS packageVersion,
+      prompt_revision AS promptRevision, prompt_overrides AS overrides, progress_summary AS progressSummary
+      FROM runs WHERE run_id = ?`)
+      .get(runId) as (Omit<ExecutionRun, 'promptFragments' | 'overrides'> & {
+        promptFragments: string | null; overrides: string | null
+      }) | undefined
+    if (!row) return
+    return {
+      ...row,
+      promptFragments: row.promptFragments === null ? null : JSON.parse(row.promptFragments) as string[],
+      overrides: row.overrides === null ? null : JSON.parse(row.overrides) as PromptMetadata['overrides'],
+    }
+  }
+
+  isRunCurrent(runId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM tickets WHERE current_run_id = ? AND state = 'running'").get(runId)
+  }
+
+  runForTicket(ticket: Ticket): ExecutionRun | undefined {
+    if (ticket.currentRunId) return this.getRun(ticket.currentRunId)
+    const run = this.db.prepare('SELECT run_id FROM runs WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1').get(ticket.id)
+    if (run) return this.getRun(String(run.run_id))
+  }
+
+  recordProgress(runId: string, summary: string): boolean {
+    return this.write(() => {
+      const ticket = this.db.prepare("SELECT id FROM tickets WHERE current_run_id = ? AND state = 'running'").get(runId)
+      if (!ticket) return false
+      this.db.prepare('UPDATE runs SET progress_summary = ? WHERE run_id = ?').run(redact(summary).slice(0, 400), runId)
+      this.insertAudit(String(ticket.id), 'scheduler', 'progress', JSON.stringify({ runId, summary }))
+      return true
+    })
+  }
+
+  private hasRunInWorktree(ticket: Ticket, cwd = ticket.cwd, exceptRunId = ''): boolean {
+    // Keep the lease for alive and unverified runs, even when their ticket is blocked.
+    return !!this.db.prepare(`SELECT 1 FROM runs JOIN tickets ON tickets.id = runs.ticket_id
+      WHERE (tickets.id = ? OR tickets.cwd = ?) AND runs.started_at IS NOT NULL AND runs.finished_at IS NULL
+        AND runs.run_id <> ?`)
+      .get(ticket.id, cwd, exceptRunId)
+  }
+
+  private insertRun(ticket: Ticket, hostId: string, startedAt: number | null, generation: number): string {
+    const runId = randomUUID()
+    this.db.prepare(`INSERT INTO runs (run_id, ticket_id, generation, kind, host_id, started_at, external_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(runId, ticket.id, generation, ticket.kind, hostId, startedAt, ticket.externalId ?? null)
+    return runId
+  }
+
+  private bindRun(ticket: Ticket, hostId: string, startedAt: number | null, generation = ticket.generation + 1): string {
+    const runId = this.insertRun(ticket, hostId, startedAt, generation)
+    this.db.prepare('UPDATE tickets SET current_run_id = ?, generation = ? WHERE id = ?')
+      .run(runId, generation, ticket.id)
+    return runId
+  }
+
+  private pendingRun(ticket: Ticket): ExecutionRun | undefined {
+    const run = ticket.currentRunId ? this.getRun(ticket.currentRunId) : undefined
+    if (run && run.startedAt === null && run.finishedAt === null) return run
+  }
+
+  private queuedGeneration(ticket: Ticket): number {
+    // An accepted answer, retry or follow-up reserves its generation before a run can claim it.
+    return !ticket.currentRunId && ticket.generation > 0 ? ticket.generation : ticket.generation + 1
+  }
+
+  beginRun(expected: Ticket, hostId: string): string | 'busy' | undefined {
+    return this.write(() => {
+      const ticket = this.queuedTicket(expected)
+      if (!ticket || ticket.writeScope !== expected.writeScope) return
+      if (this.hasRunInWorktree(ticket)) return 'busy'
+      const now = Date.now()
+      const runId = this.pendingRun(ticket)?.runId ?? this.bindRun(ticket, hostId, now, this.queuedGeneration(ticket))
+      this.db.prepare('UPDATE runs SET host_id = ?, started_at = ? WHERE run_id = ?').run(hostId, now, runId)
+      this.saveTicket(ticket.id, { state: 'running', attempts: ticket.attempts + 1 })
+      return runId
+    })
+  }
+
+  updateRun(runId: string, patch: Pick<TicketUpdate, 'cwd' | 'branch' | 'externalId'> &
+    Partial<Pick<ExecutionRun, 'pid' | 'pidStart' | keyof PromptMetadata | keyof ExecutionConfig>>): boolean {
+    return this.write(() => {
+      if (!this.isRunCurrent(runId)) return false
+      const run = this.getRun(runId)!
+      const ticket = this.requireTicket(run.ticketId)
+      const {
+        pid = run.pid, pidStart = run.pidStart, promptVersion = run.promptVersion,
+        promptFragments = run.promptFragments, packageVersion = run.packageVersion,
+        model = run.model, effort = run.effort, modelSource = run.modelSource, effortSource = run.effortSource,
+        promptRevision = run.promptRevision, overrides = run.overrides, ...ticketPatch
+      } = patch
+      if (patch.cwd !== undefined && patch.cwd !== ticket.cwd && this.hasRunInWorktree(ticket, patch.cwd, runId)) {
+        throw new Error('无法安全绑定工作树：该路径已有未确认结束的执行')
+      }
+      const updated = this.saveTicket(ticket.id, ticketPatch)
+      this.db.prepare(`UPDATE runs SET external_id = ?, pid = ?, pid_start = ?,
+        prompt_version = ?, prompt_fragments = ?, package_version = ?, prompt_revision = ?, prompt_overrides = ?,
+        model = ?, effort = ?, model_source = ?, effort_source = ? WHERE run_id = ?`)
+        .run(updated.externalId ?? null, pid, pidStart, promptVersion,
+          promptFragments === null ? null : JSON.stringify(promptFragments), packageVersion, promptRevision,
+          overrides === null ? null : JSON.stringify(overrides), model, effort, modelSource, effortSource, runId)
+      return true
+    })
+  }
+
+  private endRun(runId: string, outcome: string, reason: string): void {
+    this.db.prepare('UPDATE runs SET finished_at = ?, outcome = ?, reason = ? WHERE run_id = ?')
+      .run(Date.now(), outcome, redact(reason), runId)
+  }
+
+  nextAttempt(runId: string, hostId: string, reason: string, increment: boolean): string | undefined {
+    return this.write(() => {
+      if (!this.isRunCurrent(runId)) return
+      const { ticketId } = this.getRun(runId)!
+      const ticket = this.requireTicket(ticketId)
+      this.endRun(runId, 'retry', reason)
+      const next = this.saveTicket(ticketId, { externalId: undefined, attempts: ticket.attempts + Number(increment) })
+      return this.bindRun(next, hostId, Date.now())
+    })
+  }
+
+  handoffRun(runId: string, hostId: string, fallback: Fallback): Ticket | undefined {
+    return this.write(() => {
+      if (!this.isRunCurrent(runId)) return
+      const { ticketId } = this.getRun(runId)!
+      const { from, to, code } = fallback
+      const { mode, writeScope } = this.requireTicket(ticketId)
+      if (to !== 'codex' && (mode === 'plan' || writeScope === 'read-only')) throw new Error('降级会放宽写权限')
+      const updated = this.db.prepare(`UPDATE tickets SET kind = ?, fallback_from = ?, state = 'queued',
+        attempts = 0, external_id = NULL, updated_at = ?
+        WHERE current_run_id = ? AND kind = ? AND state = 'running' AND fallback_from IS NULL`)
+        .run(to, from, Date.now(), runId, from)
+      if (!updated.changes) return
+      this.endRun(runId, 'fallback', code)
+      this.bindRun(this.requireTicket(ticketId), hostId, null)
+      this.insertAudit(ticketId, 'scheduler', 'fallback', JSON.stringify(fallback))
+      return this.requireTicket(ticketId)
+    })
+  }
+
+  fallbackCode(id: string): string | undefined {
+    return this.db.prepare(`SELECT json_extract(detail, '$.code') AS code FROM audit
+      WHERE ticket_id = ? AND action = 'fallback' LIMIT 1`).get(id)?.code as string | undefined
+  }
+
+  deleteTicket(id: string): boolean {
+    return this.write(() => this.db.prepare('DELETE FROM tickets WHERE id = ?').run(id).changes > 0)
+  }
+
+  private insertReport(ticketId: string, report: Report, run?: RunIdentity): void {
+    this.db.prepare('INSERT INTO reports (ticket_id, payload, created_at, run_id, generation) VALUES (?, ?, ?, ?, ?)')
+      .run(ticketId, redactedJson(reportSchema.parse(report)), Date.now(), run?.runId ?? null, run?.generation ?? null)
+  }
+
+  appendReport(ticketId: string, report: Report): void {
+    this.write(() => this.insertReport(ticketId, report))
+  }
+
+  latestReport(ticketId: string): StoredReport | undefined {
+    return this.latestReportView(ticketId)?.report
+  }
+
+  listReports(ticketId: string, limit: number): StoredReport[] {
+    return this.reportViews(ticketId, limit).map(({ report }) => report)
+  }
+
+  latestReportView(ticketId: string): ReportView | undefined {
+    return this.reportViews(ticketId, 1)[0]
+  }
+
+  private reportViews(ticketId: string, limit: number): ReportView[] {
+    const rows = this.db.prepare(`SELECT CAST(id AS TEXT) AS reportId, payload, run_id AS runId, generation
+      FROM reports WHERE ticket_id = ? ORDER BY id DESC LIMIT ?`).all(ticketId, limit) as
+      (Omit<ReportView, 'report'> & { payload: string })[]
+    return rows.map(({ payload, ...identity }) => {
+      const report = reportSchema.parse(JSON.parse(payload))
+      const legacy = report.state === 'blocked' && !report.question?.text.trim()
+      return { ...identity, report: legacy ? { ...report, legacy: true } : report }
+    })
+  }
+
+  markRead(ticketId: string, reportId?: string): 200 | 404 | 409 {
+    return this.write(() => {
+      const { changes } = reportId === undefined
+        ? this.db.prepare(`UPDATE tickets SET last_read_report_id = CAST(${latestReportId} AS TEXT) WHERE id = ?`)
+          .run(ticketId)
+        : this.db.prepare(`UPDATE tickets SET last_read_report_id = ?
+          WHERE id = ? AND CAST(${latestReportId} AS TEXT) = ?`).run(reportId, ticketId, reportId)
+      if (changes) return 200
+      return this.getTicket(ticketId) ? 409 : 404
+    })
+  }
+
+  pendingAttention(ticketId: string): PendingAttention | undefined {
+    const row = this.db.prepare(`SELECT attention_id AS attentionId, question, options FROM attention
+      JOIN tickets ON ${pendingAttention} WHERE tickets.id = ? AND tickets.state = 'blocked'`).get(ticketId)
+    if (!row) return
+    return {
+      attentionId: String(row.attentionId), question: String(row.question),
+      ...(row.options !== null && { options: JSON.parse(String(row.options)) as string[] }),
+    }
+  }
+
+  answer(ticketId: string, { attentionId, requestId, answer }: AnswerRequest): AnswerResult {
+    return this.write(() => {
+      const replay = this.db.prepare('SELECT * FROM attention WHERE request_id = ?').get(requestId)
+      if (replay) {
+        if (replay.ticket_id !== ticketId || replay.attention_id !== attentionId || replay.answer !== answer) return { status: 409 }
+        return { status: 200, result: { ticketId, attentionId, requestId, generation: Number(replay.generation) + 1 } }
+      }
+
+      const attention = this.db.prepare('SELECT * FROM attention WHERE ticket_id = ? AND attention_id = ?').get(ticketId, attentionId)
+      if (!attention) return { status: 404 }
+      const ticket = this.requireTicket(ticketId)
+      if (ticket.state !== 'blocked' || attention.state !== 'pending' || ticket.currentRunId !== attention.run_id ||
+          ticket.generation !== attention.generation || this.hasRunInWorktree(ticket)) return { status: 409 }
+
+      const now = Date.now()
+      const generation = ticket.generation + 1
+      this.db.prepare("UPDATE attention SET state = 'answered', request_id = ?, answer = ?, answered_at = ? WHERE attention_id = ?")
+        .run(requestId, answer, now, attentionId)
+      this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = 0, updated_at = ?
+        WHERE id = ?`).run(generation, now, ticketId)
+      this.insertAudit(ticketId, 'host', 'answer', JSON.stringify({ attentionId, requestId }))
+      return { status: 200, result: { ticketId, attentionId, requestId, generation }, queued: this.requireTicket(ticketId) }
+    })
+  }
+
+  answerForRun(runId: string): { question: string; answer: string } | undefined {
+    // A later answer replaces the input for new runs while older attempts retain theirs.
+    return this.db.prepare(`SELECT question, answer FROM attention JOIN runs ON attention.ticket_id = runs.ticket_id
+      WHERE runs.run_id = ? AND attention.state = 'answered' AND attention.generation < runs.generation
+      ORDER BY attention.generation DESC LIMIT 1`).get(runId) as { question: string; answer: string } | undefined
+  }
+
+  retryTicket(ticketId: string, { requestId }: RetryRequest): ContinuationResult {
+    return this.continueTicket(ticketId, requestId, 'retry')
+  }
+
+  appendInput(ticketId: string, { requestId, text }: AppendInputRequest): ContinuationResult {
+    return this.continueTicket(ticketId, requestId, 'input', text)
+  }
+
+  private continueTicket(ticketId: string, requestId: string, kind: TicketInput['kind'], text?: string): ContinuationResult {
+    return this.write(() => {
+      const ticket = this.getTicket(ticketId)
+      if (!ticket) return { status: 404 }
+      const replay = this.db.prepare('SELECT ticket_id, generation, kind, text FROM inputs WHERE request_id = ?').get(requestId)
+      if (replay) {
+        if (replay.ticket_id !== ticketId || replay.kind !== kind || (kind === 'input' && replay.text !== text)) return { status: 409 }
+        return { status: 200, result: { ticketId, requestId, generation: Number(replay.generation) } }
+      }
+
+      const allowed = kind === 'retry' ? ticket.state === 'failed'
+        : ticket.state === 'waiting' || ticket.state === 'ready' || (ticket.state === 'blocked' && !this.pendingAttention(ticketId))
+      if (!allowed || this.hasRunInWorktree(ticket)) return { status: 409 }
+
+      const generation = ticket.generation + 1
+      const attempts = kind === 'retry' ? 0 : ticket.attempts
+      const now = Date.now()
+      const content = text ?? this.latestReport(ticketId)?.summary ?? '未知原因'
+      this.db.prepare(`INSERT INTO inputs (ticket_id, generation, request_id, kind, text, executor, attempts_before, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(ticketId, generation, requestId, kind, content, ticket.kind, attempts, now)
+      this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = ?, updated_at = ?
+        WHERE id = ?`).run(generation, attempts, now, ticketId)
+      this.insertAudit(ticketId, 'host', kind, JSON.stringify({ requestId, generation }))
+      return { status: 200, result: { ticketId, requestId, generation }, queued: this.requireTicket(ticketId) }
+    })
+  }
+
+  continuationForTicket(ticket: Ticket): TicketInput | undefined {
+    // Keep the continuation on automatic retries, handoffs and recovery. A later answer starts a new turn.
+    return this.db.prepare(`SELECT kind, text, executor, attempts_before AS attemptsBefore FROM inputs
+      WHERE ticket_id = ? AND generation <= ? AND generation > COALESCE((
+        SELECT MAX(generation) FROM attention WHERE ticket_id = ? AND state = 'answered' AND generation < ?
+      ), -1)
+      ORDER BY generation DESC LIMIT 1`).get(ticket.id, ticket.generation, ticket.id, ticket.generation) as TicketInput | undefined
+  }
+
+  listAudit(ticketId: string, limit: number): AuditEntry[] {
+    const rows = this.db.prepare(`SELECT actor, action, detail, created_at AS createdAt,
+      CASE WHEN actor IN ('judge', 'l3') AND json_valid(detail) THEN json_extract(detail, '$.revision') END AS revision
+      FROM audit WHERE ticket_id = ? ORDER BY id DESC LIMIT ?`).all(ticketId, limit) as unknown as AuditEntry[]
+    return rows.map(({ revision, ...entry }) => ({
+      ...entry, ...(['judge', 'l3'].includes(entry.actor) && { revision: typeof revision === 'number' ? revision : 'unknown' }),
+    }))
+  }
+
+  private insertAudit(ticketId: string, actor: string, action: string, detail: string): void {
+    this.db.prepare('INSERT INTO audit (ticket_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(ticketId, redact(actor), redact(action), redactDetail(detail), Date.now())
+  }
+
+  appendAudit(ticketId: string, actor: string, action: string, detail: string): void {
+    this.write(() => this.insertAudit(ticketId, actor, action, detail))
+  }
+
+  private saveResult(id: string, state: RunCompletionState, report: Report, detail: string, run: RunIdentity,
+    queuedGeneration?: number): void {
+    const ticket = this.saveTicket(id, { state })
+    this.insertReport(id, report, run)
+    const withdrawn = this.db.prepare("UPDATE attention SET state = 'withdrawn' WHERE ticket_id = ? AND state = 'pending' RETURNING attention_id")
+      .get(id)
+    if (withdrawn) this.insertAudit(id, 'host', 'withdrawn', JSON.stringify({ attentionId: withdrawn.attention_id }))
+    const question = report.question
+    if (state === 'blocked' && queuedGeneration === undefined && question?.text.trim()) {
+      this.db.prepare(`INSERT INTO attention (attention_id, ticket_id, run_id, generation, question, options, state, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`)
+        .run(randomUUID(), id, run.runId, run.generation, redact(question.text), question.options ? redactedJson(question.options) : null, Date.now())
+    }
+    this.insertAudit(id, 'scheduler', state, ticket.mode === 'plan'
+      ? JSON.stringify({ mode: ticket.mode, summary: detail, plan: report.plan })
+      : detail)
+    this.enqueueResult(ticket, queuedGeneration === undefined ? run.runId : `queued.${id}.${queuedGeneration}`, report)
+  }
+
+  finishRun(runId: string, state: RunCompletionState, report: Report, detail: string): boolean {
+    return this.write(() => {
+      if (!this.isRunCurrent(runId)) return false
+      this.endRun(runId, state, detail)
+      const run = this.getRun(runId)!
+      const { ticketId } = run
+      this.saveResult(ticketId, state, report, detail, run)
+      if (state === 'waiting') this.db.prepare('UPDATE tickets SET current_run_id = NULL WHERE id = ?').run(ticketId)
+      return true
+    })
+  }
+
+  finishQueued(expected: Ticket, hostId: string, state: RunCompletionState, report: Report, detail: string): RunIdentity | undefined {
+    return this.write(() => {
+      const ticket = this.queuedTicket(expected)
+      if (ticket) return this.saveQueuedResult(ticket, hostId, state, report, detail)
+    })
+  }
+
+  private saveQueuedResult(ticket: Ticket, hostId: string, state: RunCompletionState, report: Report, detail: string): RunIdentity {
+    const pending = this.pendingRun(ticket)
+    const generation = pending?.generation ?? this.queuedGeneration(ticket)
+    const runId = pending?.runId ?? this.insertRun(ticket, hostId, null, generation)
+    if (!pending) {
+      this.db.prepare('UPDATE tickets SET current_run_id = NULL, generation = ? WHERE id = ?').run(generation, ticket.id)
+    }
+    this.endRun(runId, state, detail)
+    const run = { runId, generation }
+    this.saveResult(ticket.id, state, report, detail, run, ticket.generation)
+    return run
+  }
+
+  cancelQueued(ticketId: string, hostId: string, reason: string): boolean {
+    return this.write(() => {
+      const ticket = this.getTicket(ticketId)
+      if (ticket?.state !== 'queued' || ticket.currentRunId) return false
+      this.saveQueuedResult(ticket, hostId, 'cancelled', { state: 'dropped', summary: redact(reason).slice(0, 400) }, `cancelled: ${reason}`)
+      return true
+    })
+  }
+
+  wasRecovered(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM audit WHERE ticket_id = ? AND action = 'recovered' LIMIT 1").get(id)
+  }
+
+  recoverRun(runId: string, result: RunProbe): boolean {
+    return this.write(() => {
+      if (!this.isRunCurrent(runId)) return false
+      const run = this.getRun(runId)!
+      this.applyProbe(this.requireTicket(run.ticketId), run, result)
+      return true
+    })
+  }
+
+  listBlockedForRecheck(): Ticket[] {
+    return this.db.prepare(`SELECT ${ticketColumns} FROM tickets WHERE state = 'blocked'
+      AND EXISTS (SELECT 1 FROM runs WHERE run_id = tickets.current_run_id AND finished_at IS NULL AND outcome IN ('alive', 'unknown'))
+      AND NOT EXISTS (SELECT 1 FROM attention WHERE ${pendingAttention})
+      ORDER BY created_at, rowid`).all().map(toTicket)
+  }
+
+  recheckRun(ticketId: string, runId: string, result: RunProbe): { reason: string; queued?: Ticket } | undefined {
+    return this.write(() => {
+      const ticket = this.getTicket(ticketId)
+      if (ticket?.state !== 'blocked' || ticket.currentRunId !== runId || this.pendingAttention(ticketId)) return
+      const run = this.getRun(runId)
+      if (!run || run.ticketId !== ticketId || run.generation !== ticket.generation ||
+          run.finishedAt !== null || (run.outcome !== 'alive' && run.outcome !== 'unknown')) return
+      return this.applyProbe(ticket, run, result)
+    })
+  }
+
+  private applyProbe(ticket: Ticket, run: ExecutionRun, result: RunProbe): { reason: string; queued?: Ticket } {
+    const { id: ticketId } = ticket
+    const { runId, pid } = run
+    const rechecking = ticket.state === 'blocked'
+    if (result === 'gone') {
+      const reason = '已确认上一轮执行结束，安全重排'
+      this.endRun(runId, 'recovered', reason)
+      if (rechecking) {
+        // With no current binding, beginRun uses the reserved generation.
+        this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, updated_at = ?
+          WHERE id = ?`).run(ticket.generation + 1, Date.now(), ticketId)
+      } else {
+        this.saveTicket(ticketId, { state: 'queued' })
+      }
+      this.insertAudit(ticketId, 'host', 'recovered', JSON.stringify({ runId, result, reason }))
+      return { reason, queued: this.requireTicket(ticketId) }
+    }
+    const reason = result === 'alive'
+      ? `上一轮执行进程仍存活${pid === null ? '' : `（pid ${pid}）`}，请核查后再恢复`
+      : '无法确认上一轮是否结束，待核查'
+    this.db.prepare('UPDATE runs SET outcome = ?, reason = ? WHERE run_id = ?').run(result, reason, runId)
+    const blocked = this.saveTicket(ticketId, { state: 'blocked' })
+    const report = { state: 'blocked', summary: reason } as const
+    if (!rechecking || run.reason !== reason) this.insertReport(ticketId, report, run)
+    this.insertAudit(ticketId, 'host', rechecking ? 'recheck_blocked' : 'recovery_blocked',
+      JSON.stringify({ runId, result, reason }))
+    if (!rechecking) this.enqueueResult(blocked, runId, report)
+    return { reason }
+  }
+
+  recoverLegacyRun(ticketId: string): Ticket | undefined {
+    return this.write(() => {
+      const ticket = this.getTicket(ticketId)
+      if (ticket?.state !== 'running' || ticket.currentRunId || ticket.generation !== 0) return
+      const queued = this.saveTicket(ticketId, { state: 'queued' })
+      this.insertAudit(ticketId, 'host', 'recovered', 'legacy: host restarted while running')
+      return queued
+    })
+  }
+}

@@ -1,0 +1,1365 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { projectToolSchema, type PreToolDecision, type ToolDefinition, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { isJsonValue } from '@deepseek-ai/dsh-util-values'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { delimiter, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { expect, it, vi } from 'vitest'
+import { defaultVersions, planTemplateVersion, recoveryNote, reportContract, templateVersion } from '../src/app/prompt.ts'
+import { reviewerSessionId } from '../src/app/reviewer.ts'
+import { FleetRuntime } from '../src/app/runtime.ts'
+import type { CatalogSourceStatus, ModelCatalog } from '../src/model-settings.ts'
+import { Scheduler } from '../src/app/scheduler.ts'
+import { attachTools } from '../src/app/tools.ts'
+import { failure, type RunHandle, type RunProbe, type RunResult, type StartSpec } from '../src/executors/adapter.ts'
+import { AgyAdapter } from '../src/executors/agy.ts'
+import { CodexAdapter } from '../src/executors/codex.ts'
+import { executionHostId, processIdentity } from '../src/executors/process.ts'
+import { apply, Config } from '../src/index.ts'
+import { TicketStore } from '../src/store/db.ts'
+import { git, WorktreeManager } from '../src/worktree/manager.ts'
+import { makeRepo, tempDir } from './support.ts'
+
+function hostAgent(parentSession?: string, id = 'root-session', cwd?: string, origin?: 'subagent') {
+  const tools = new Map<string, ToolDefinition>()
+  type Hook = (exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>
+  const hooks = new Set<Hook>()
+  const session: { header?: { id?: string; parentSession?: string; cwd?: string; origin?: 'subagent' } } = { header: { id, parentSession, cwd, origin } }
+  const agent = {
+    id,
+    session,
+    ctx: {
+      on(_event: 'tools/pre-execute', hook: Hook) {
+        hooks.add(hook)
+        return () => hooks.delete(hook)
+      },
+      tools: {
+        restrict: vi.fn(),
+        register(tool: ToolDefinition) {
+          tools.set(tool.name, tool)
+          return () => tools.delete(tool.name)
+        },
+      },
+    },
+  }
+  const execution = { signal: new AbortController().signal } as ToolRunContext
+  return {
+    agent, tools, hooks,
+    async call(name: string, args: unknown) {
+      const tool = tools.get(name)
+      if (!tool) throw new Error(`Tool ${name} missing`)
+      return tool.execute(args, execution)
+    },
+  }
+}
+
+it('registers six fleet tools with lossless JSON schemas for PTC projection', () => {
+  const { agent, tools } = hostAgent()
+  const detach = attachTools(agent as unknown as Agent, {} as FleetRuntime)
+  try {
+    expect(tools.size).toBe(6)
+    for (const definition of tools.values()) {
+      expect(() => projectToolSchema(definition, true), definition.name).not.toThrow()
+      const { parameters, output } = definition
+      expect(isJsonValue(parameters), definition.name).toBe(true)
+      expect(parameters, definition.name).toStrictEqual(JSON.parse(JSON.stringify(parameters)))
+      expect(isJsonValue(output.schema), definition.name).toBe(true)
+    }
+  } finally {
+    detach()
+  }
+})
+
+it('validates model and effort before creating tickets and traces ignored agy effort', async () => {
+  const stateDir = await tempDir('plugin-model-args')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.mount()
+    runtime.control({ paused: true })
+    const delegate = (override: object) => root.call('fleet_delegate', { kind: 'codex', repo: stateDir, brief: 'Read', ...override })
+    for (const override of [{ model: '' }, { model: ' \t' }, { model: 'x'.repeat(121) }, { effort: 'persistent' }, { kind: 'agy', effort: 'persistent' }]) {
+      await expect(delegate(override)).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+    }
+    expect(runtime.status().total).toBe(0)
+    const { ticketId } = await delegate({ model: 'x'.repeat(120), effort: 'ultra' }) as { ticketId: string }
+    expect(runtime.detail(ticketId)?.ticket).toMatchObject({ mode: 'implement', model: 'x'.repeat(120), effort: 'ultra' })
+    const ds = await delegate({ kind: 'ds', effort: 'max' }) as { ticketId: string }
+    expect(runtime.detail(ds.ticketId)?.ticket).toMatchObject({ effort: 'max' })
+    const agy = await delegate({ kind: 'agy', model: ' agy-model ', effort: 'ultra' }) as { ticketId: string }
+    expect(runtime.detail(agy.ticketId)?.ticket).toMatchObject({ model: 'agy-model', effort: undefined })
+    expect(runtime.trace(agy.ticketId).events).toContainEqual(expect.objectContaining({ event: 'warning', message: 'effort ignored for agy' }))
+  } finally {
+    await close?.()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('accepts optional plan mode only for Codex and collects the audited planning report', async () => {
+  const stateDir = await tempDir('plugin-plan')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const report = {
+    state: 'ready' as const, summary: 'Plan ready',
+    plan: { goal: 'Separate CLI parsing', steps: ['Identify callers'], files: ['src/cli.ts'], risks: [], verification: ['pnpm check'] },
+  }
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockResolvedValue({
+    externalId: 'planning-thread', cancel: async () => {},
+    done: Promise.resolve({ ok: true, finalText: JSON.stringify(report), report }),
+  })
+  try {
+    const repo = await makeRepo(stateDir)
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.mount()
+    const schema = root.tools.get('fleet_delegate')?.parameters
+    expect(schema).toMatchObject({ properties: { mode: { enum: ['plan', 'implement'], default: 'implement' } } })
+    expect(schema?.required).not.toContain('mode')
+    const delegate = (kind: string, mode = 'plan') => root.call('fleet_delegate', { kind, mode, repo, brief: 'Plan a CLI change' })
+    for (const kind of ['agy', 'ds']) {
+      await expect(delegate(kind)).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+      await expect(delegate(kind)).rejects.toThrow(/mode="plan" requires kind="codex"/)
+    }
+    await expect(delegate('codex', 'unknown')).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+    expect(runtime.status().total).toBe(0)
+    const { ticketId } = await delegate('codex') as { ticketId: string }
+    await vi.waitFor(() => expect(runtime.detail(ticketId)?.ticket.state).toBe('ready'))
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'plan', sandbox: 'read-only', autoReview: false }))
+    expect(await root.call('fleet_status', { ticketId })).toMatchObject({ tickets: [{ id: ticketId, mode: 'plan' }] })
+    expect(await root.call('fleet_collect', { ticketId })).toMatchObject({ ...report, mode: 'plan' })
+    const detail = runtime.detail(ticketId)!
+    expect(detail).toMatchObject({ report, promptVersion: planTemplateVersion, promptFragments: ['base', 'plan'] })
+    expect(detail.report?.artifacts).toBeUndefined()
+    expect(JSON.parse(detail.audit.find(({ action }) => action === 'ready')!.detail))
+      .toEqual({ mode: 'plan', summary: report.summary, plan: report.plan })
+    expect(detail.trace).toContainEqual(expect.objectContaining({ event: 'launch', mode: 'plan', promptVersion: planTemplateVersion }))
+    expect(runtime.status().total).toBe(1)
+  } finally {
+    start.mockRestore()
+    await close?.()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('rebinds the policy to a replacement DS agent and releases it on unload', async () => {
+  const dir = await tempDir('plugin-ds-guard')
+  const cwd = join(dir, 'worktree')
+  const worker = hostAgent(undefined, 'fleet-worker', cwd)
+  const replacement = hostAgent(undefined, 'fleet-worker', cwd)
+  const review = hostAgent(undefined, reviewerSessionId, join(dir, 'review'))
+  const headless = hostAgent(undefined, 'headless-child', cwd, 'subagent')
+  const orphan = hostAgent(undefined, 'orphan')
+  orphan.agent.session.header = undefined
+  const nonDsWorker = hostAgent(undefined, 'fleet-other', cwd)
+  const unbound = hostAgent(undefined, 'fleet-worker')
+  const logger = { warn: vi.fn(), error: vi.fn() }
+  const listeners = new Map<string, (payload: { agent: typeof worker.agent }) => void>()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [worker.agent, review.agent, headless.agent, orphan.agent, nonDsWorker.agent, unbound.agent] },
+    on: (name: string, handler: (payload: { agent: typeof worker.agent }) => void) => listeners.set(name, handler),
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger,
+  } as unknown as Context
+  try {
+    const store = new TicketStore(join(dir, 'fleet.sqlite'))
+    store.createTicket({ id: 'worker', kind: 'ds', repo: dir, cwd, branch: 'test', brief: 'Test', title: 'Worker' })
+    store.updateTicket('worker', { state: 'ready' })
+    store.createTicket({ id: 'other', kind: 'agy', repo: dir, cwd, branch: 'test', brief: 'Test', title: 'Other' })
+    store.updateTicket('other', { state: 'ready' })
+    store.close()
+
+    await apply(ctx, Config({ stateDir: dir }))
+    expect(worker.hooks.size).toBe(1)
+    expect(worker.tools.size).toBe(0)
+    expect(review.hooks.size).toBe(1)
+    expect(review.agent.ctx.tools.restrict).toHaveBeenCalledExactlyOnceWith({ allow: [] })
+    expect(review.tools.size).toBe(0)
+    expect(headless.tools.size).toBe(0)
+    expect(orphan.tools.size).toBe(0)
+    expect(nonDsWorker.tools.size).toBe(0)
+    for (const denied of [nonDsWorker, unbound]) {
+      const next = vi.fn()
+      expect(denied.hooks.size).toBe(1)
+      await expect([...denied.hooks][0]({} as ToolExecution, next)).resolves.toMatchObject({ kind: 'deny' })
+      expect(next).not.toHaveBeenCalled()
+    }
+    expect(logger.error).toHaveBeenCalledTimes(2)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('without a session header'), 'orphan')
+    listeners.get('agent/disposed')?.({ agent: worker.agent })
+    expect(worker.hooks.size).toBe(0)
+    listeners.get('agent/created')?.({ agent: replacement.agent })
+    listeners.get('agent/created')?.({ agent: replacement.agent })
+    expect(replacement.hooks.size).toBe(1)
+    expect(replacement.tools.size).toBe(0)
+    orphan.agent.session.header = {}
+    listeners.get('agent/created')?.({ agent: headless.agent })
+    expect(orphan.tools.size).toBe(6)
+  } finally {
+    await close?.()
+    await rm(dir, { recursive: true, force: true })
+  }
+  expect(replacement.hooks.size).toBe(0)
+})
+
+it('applies judge changes to an attached DS worker, persists partial overrides and audits reset', async () => {
+  const dir = await tempDir('plugin-judge-settings')
+  const cwd = join(dir, 'worktree')
+  const worker = hostAgent(undefined, 'fleet-worker', cwd)
+  const stateFile = join(dir, 'fleet.sqlite')
+  const llm = {
+    resolveCallConfig: vi.fn<Context['llm']['resolveCallConfig']>(async (config) => {
+      if (config.model === 'missing') throw new Error('Unknown model')
+      return config
+    }),
+    stream: vi.fn<Context['llm']['stream']>(async function* () {
+      yield { type: 'text-delta', index: 0, text: '{"decision":"allow","reason":"Prints a number"}' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }),
+  }
+  const messages: unknown[] = []
+  const reviewer = {
+    id: reviewerSessionId, status: 'idle',
+    ctx: { tools: { restrict() {} }, on() {} },
+    session: { header: { cwd: join(dir, 'review') }, deriveMessages: () => messages },
+    followup(message: Parameters<Agent['followup']>[0]) {
+      messages.push(message, { role: 'assistant', content: [{ type: 'text', text: '{"decision":"allow","reason":"Safe shell call"}' }] })
+    },
+    async whenIdle() {},
+  }
+  const services = {
+    llm,
+    sessionController: { resolveAgent: vi.fn(async () => ({ agent: reviewer })) },
+    workspaceRegistry: { archivedSessionIds: [], async archiveSession() {} },
+  }
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [worker.agent] }, on() {},
+    get: (service: keyof typeof services) => services[service],
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const call = () => [...worker.hooks][0]({
+    name: 'bash', arguments: { command: 'python3 -c "print(5)"' }, signal: new AbortController().signal,
+  } as ToolExecution, async () => ({ kind: 'allow' }))
+  try {
+    const store = new TicketStore(stateFile)
+    try {
+      store.createTicket({ id: 'worker', kind: 'ds', repo: dir, cwd, branch: 'test', brief: 'Test', title: 'Worker' })
+      store.updateTicket('worker', { state: 'ready' })
+    } finally {
+      store.close()
+    }
+
+    const first = new FleetRuntime(ctx, Config({ stateDir: dir }))
+    first.mount()
+    const { defaults } = first.judgeSettings()
+    expect(first.judgeSettings()).toEqual({ settings: defaults, defaults, from: 'defaults' })
+    expect(first.updateJudgeSettings({})).toEqual(defaults)
+    await expect(call()).resolves.toEqual({ kind: 'allow' })
+    await expect(call()).resolves.toEqual({ kind: 'allow' })
+    expect(llm.stream).toHaveBeenCalledOnce()
+
+    first.updateJudgeSettings({ enabled: false })
+    await expect(call()).resolves.toEqual({ kind: 'deny', reason: 'Model judge disabled' })
+    expect(llm.stream).toHaveBeenCalledOnce()
+    expect(first.detail('worker')?.audit.find(({ actor }) => actor === 'judge')?.detail)
+      .toContain('"decision":"deny"')
+    first.updateJudgeSettings({ enabled: true, provider: 'panel-provider' })
+    await expect(call()).resolves.toEqual({ kind: 'allow' })
+    expect(llm.resolveCallConfig).toHaveBeenLastCalledWith(
+      { provider: 'panel-provider', model: defaults.model, maxTokens: 512 }, expect.any(AbortSignal),
+    )
+    expect(llm.stream).toHaveBeenCalledTimes(2)
+
+    first.updateJudgeSettings({ model: 'missing', onUnavailable: 'escalate', l3Enabled: false })
+    await expect(call()).resolves.toEqual({ kind: 'deny', reason: 'L3 reviewer disabled' })
+    expect(services.sessionController.resolveAgent).not.toHaveBeenCalled()
+    first.updateJudgeSettings({ l3Enabled: true, l3TimeoutMs: 2_000 })
+    await expect(call()).resolves.toEqual({ kind: 'allow' })
+    expect(services.sessionController.resolveAgent).toHaveBeenCalledExactlyOnceWith(reviewerSessionId)
+    const routeAudit = first.detail('worker')!.audit
+    expect(JSON.parse(routeAudit.find(({ actor }) => actor === 'judge')!.detail))
+      .toMatchObject({ decision: 'escalate', error: 'unavailable' })
+    expect(JSON.parse(routeAudit.find(({ actor }) => actor === 'l3')!.detail)).toMatchObject({ decision: 'allow' })
+    const saved = first.judgeSettings().settings
+
+    await close?.()
+    close = undefined
+    const reopened = new FleetRuntime(ctx, Config({ stateDir: dir, judge: { cacheTtlMs: 0 } }))
+    reopened.mount()
+    const newDefaults = { ...defaults, cacheTtlMs: 0 }
+    const reloaded = { ...saved, cacheTtlMs: 0 }
+    expect(reopened.judgeSettings()).toEqual({ settings: reloaded, defaults: newDefaults, from: 'settings' })
+    await expect(call()).resolves.toEqual({ kind: 'allow' })
+    expect(reopened.resetJudgeSettings()).toEqual(newDefaults)
+    expect(reopened.judgeSettings()).toEqual({ settings: newDefaults, defaults: newDefaults, from: 'defaults' })
+    await expect(call()).resolves.toEqual({ kind: 'allow' })
+    expect(llm.resolveCallConfig).toHaveBeenLastCalledWith(
+      { provider: defaults.provider, model: defaults.model, maxTokens: 512 }, expect.any(AbortSignal),
+    )
+
+    const db = new DatabaseSync(stateFile, { readOnly: true })
+    try {
+      expect(db.prepare("SELECT value, revision FROM settings WHERE key = 'fleet.judge'").get())
+        .toMatchObject({ value: '{}', revision: 5 })
+      const audits = db.prepare("SELECT value FROM settings WHERE key LIKE 'fleet.judge.audit.%' ORDER BY rowid").all()
+        .map(({ value }) => JSON.parse(String(value)))
+      expect(audits).toHaveLength(5)
+      expect(audits[0]).toMatchObject({
+        actor: 'panel', action: 'judge.settings', before: defaults, after: { ...defaults, enabled: false },
+      })
+      expect(audits.at(-1)).toMatchObject({ actor: 'panel', action: 'judge.settings', before: reloaded, after: newDefaults })
+    } finally {
+      db.close()
+    }
+  } finally {
+    await close?.()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('validates the required state directory and applies plugin defaults', () => {
+  expect(() => Config({ stateDir: 'relative' })).toThrow()
+  expect(() => Config({})).toThrow()
+  expect(Config({ stateDir: '/fleet' })).toMatchObject({
+    stateDir: '/fleet', maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2 }, timeoutMs: 1_800_000, baseRef: 'HEAD',
+    codex: { effort: 'medium', sandbox: 'workspace-write' },
+    agy: { timeoutMs: 900_000 },
+    ds: { provider: 'deepseek-account', reasoningEffort: 'high' },
+    judge: { enabled: true, provider: 'deepseek-account', model: 'deepseek-flash',
+      timeoutMs: 3_000, cacheTtlMs: 600_000, onUnavailable: 'deny', l3: { enabled: true, timeoutMs: 15_000 } },
+    fallback: { enabled: true, from: 'codex', to: 'agy' },
+  })
+  expect(Config({ stateDir: '/fleet', maxConcurrent: 1, pools: { agy: 1 } })).toMatchObject({
+    maxConcurrent: 1, pools: { codex: 2, agy: 1, ds: 2 },
+  })
+  expect(Config({ stateDir: '/fleet', ds: { model: 'worker-model', reasoningEffort: 'low' } }).ds).toEqual({
+    provider: 'deepseek-account', model: 'worker-model', reasoningEffort: 'low',
+  })
+  expect(Config({ stateDir: '/fleet', fallback: { enabled: false } }).fallback).toEqual({
+    enabled: false, from: 'codex', to: 'agy',
+  })
+  // @ts-expect-error Profile files can contain values outside the typed config.
+  expect(() => Config({ stateDir: '/fleet', ds: { reasoningEffort: 'minimal' } })).toThrow()
+  // @ts-expect-error Antigravity is the only supported fallback target.
+  expect(() => Config({ stateDir: '/fleet', fallback: { to: 'ds' } })).toThrow()
+  // @ts-expect-error Old profiles must select one of the supported policies.
+  expect(() => Config({ stateDir: '/fleet', judge: { onUnavailable: 'allow' } })).toThrow(/onUnavailable.*deny.*escalate/)
+})
+
+it('rejects Codex auto-review with an explicit read-only sandbox on startup', async () => {
+  const config = Config({ stateDir: '/fleet', codex: { autoReview: true, sandbox: 'read-only' } })
+  await expect(apply({} as Context, config)).rejects.toThrow('codex.sandbox=read-only requires codex.autoReview=false')
+})
+
+it('preserves the dispatched read-only ceiling after restart and refuses Antigravity handoff', async () => {
+  const stateDir = await tempDir('plugin-read-only')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  async function shutdown() {
+    const dispose = close
+    close = undefined
+    await dispose?.()
+  }
+  const ctx = {
+    agents: { list: () => [root.agent] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const timeout = failure('timeout', 'Codex stopped after the deadline', 'timeout')
+  timeout.error.processStopped = true
+  const failed = (result: RunResult): RunHandle => ({ externalId: '', async cancel() {}, done: Promise.resolve(result) })
+  const resume = vi.spyOn(CodexAdapter.prototype, 'resume').mockResolvedValue(failed(failure('codex_error', 'Unexpected exit')))
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockResolvedValue(failed(timeout))
+  const agy = vi.spyOn(AgyAdapter.prototype, 'start').mockResolvedValue(failed(timeout))
+  try {
+    const repo = await makeRepo(stateDir)
+    const first = new FleetRuntime(ctx, Config({ stateDir, codex: { autoReview: false, sandbox: 'read-only' } }))
+    first.mount()
+    first.control({ paused: true })
+    const { ticketId } = await root.call('fleet_delegate', { kind: 'codex', repo, brief: 'Read code' }) as { ticketId: string }
+    expect(first.detail(ticketId)?.ticket).toMatchObject({ writeScope: 'read-only', initiatorSession: root.agent.id, policyRevision: 0 })
+    await shutdown()
+    const db = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    try {
+      for (const [id, kind] of [['legacy', 'codex'], ['legacy-agy', 'agy']] as const) {
+        db.createTicket({ id, kind, repo, cwd: repo, branch: 'main', title: id, brief: id })
+      }
+      db.createTicket({ id: 'saved', kind: 'codex', repo, cwd: repo, branch: 'main', title: 'Saved', brief: 'Read', writeScope: 'read-only' })
+      db.updateTicket('saved', { state: 'running', externalId: 'saved-thread', attempts: 1 })
+      const handedOff = db.createTicket({ id: 'handoff', kind: 'codex', repo, cwd: repo, branch: 'main',
+        title: 'Handoff', brief: 'Read', writeScope: 'workspace-write' })
+      const runId = db.beginRun(handedOff, 'test-host')!
+      db.handoffRun(runId, 'test-host', { from: 'codex', to: 'agy', code: 'provider_unavailable' })
+    } finally {
+      db.close()
+    }
+    const stillReadOnly = new FleetRuntime(ctx, Config({ stateDir, codex: { autoReview: false, sandbox: 'read-only' } }))
+    stillReadOnly.mount()
+    await vi.waitFor(() => expect(stillReadOnly.detail('handoff')).toMatchObject({
+      ticket: { state: 'blocked', attempts: 0 }, report: { summary: expect.stringContaining('当前执行器无法保证工单的只读权限') },
+    }))
+    for (const id of ['legacy', 'legacy-agy']) {
+      expect(stillReadOnly.detail(id)).toMatchObject({
+        ticket: { state: 'blocked', attempts: 0 }, report: { summary: expect.stringContaining('旧工单未记录写权限') },
+      })
+    }
+    expect(start).not.toHaveBeenCalled()
+    await shutdown()
+
+    const reopened = new FleetRuntime(ctx, Config({ stateDir }))
+    reopened.mount()
+    reopened.control({ pools: { codex: 1 }, paused: false })
+    await vi.waitFor(() => expect(reopened.detail('saved')?.ticket.state).toBe('failed'))
+    expect(resume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sandbox: 'read-only', autoReview: false }), 'saved-thread')
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId, sandbox: 'read-only', autoReview: false }))
+    expect(reopened.detail(ticketId)).toMatchObject({
+      ticket: { state: 'failed', kind: 'codex', writeScope: 'read-only' },
+      audit: expect.arrayContaining([expect.objectContaining({ action: 'fallback_denied', detail: expect.stringContaining('降级会放宽写权限') })]),
+      trace: expect.arrayContaining([expect.objectContaining({ event: 'fallback_denied', reason: '降级会放宽写权限' })]),
+    })
+    expect(agy).not.toHaveBeenCalled()
+  } finally {
+    await shutdown()
+    resume.mockRestore()
+    start.mockRestore()
+    agy.mockRestore()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('migrates a saved fail-open judge policy once and keeps its other overrides', async () => {
+  const stateDir = await tempDir('plugin-judge-migration')
+  const stateFile = join(stateDir, 'fleet.sqlite')
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const overrides = { enabled: false, provider: 'saved-provider', cacheTtlMs: 0, l3Enabled: false }
+  try {
+    const store = new TicketStore(stateFile)
+    try {
+      store.setSetting('fleet.judge', JSON.stringify({ ...overrides, onUnavailable: 'allow' }))
+    } finally {
+      store.close()
+    }
+    for (let boot = 0; boot < 2; boot++) {
+      const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+      runtime.mount()
+      expect(runtime.judgeSettings()).toMatchObject({ from: 'settings', settings: { ...overrides, onUnavailable: 'deny' } })
+      await close?.()
+      close = undefined
+    }
+    const db = new DatabaseSync(stateFile, { readOnly: true })
+    try {
+      const settings = db.prepare("SELECT value FROM settings WHERE key = 'fleet.judge'").get()
+      expect(JSON.parse(String(settings?.value))).toEqual({ ...overrides, onUnavailable: 'deny' })
+      const audit = db.prepare("SELECT value FROM settings WHERE key LIKE 'fleet.judge.audit.%'").all()
+      expect(audit.map(({ value }) => JSON.parse(String(value)))).toEqual([expect.objectContaining({
+        actor: 'host', action: 'judge.settings.migrate', before: { onUnavailable: 'allow' }, after: { onUnavailable: 'deny' },
+      })])
+    } finally {
+      db.close()
+    }
+  } finally {
+    await close?.()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('attaches to root agents and delegates and collects through the registered tools', async () => {
+  const dir = await tempDir('plugin')
+  const existing = hostAgent()
+  const root = hostAgent()
+  const child = hostAgent('parent')
+  const listeners = new Map<string, (payload: { agent: typeof root.agent }) => void>()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [existing.agent, child.agent] },
+    on: (name: string, handler: (payload: { agent: typeof root.agent }) => void) => listeners.set(name, handler),
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  try {
+    const repo = await makeRepo(dir)
+    const stateDir = join(dir, 'state')
+    await writeFile(join(dir, 'codex'), `#!${process.execPath}
+      import { readFileSync, writeFileSync } from 'node:fs'
+      const args = process.argv.slice(2)
+      const task = readFileSync(0, 'utf8')
+      if (!task.startsWith(${JSON.stringify('[任务]   Create hello.txt\nExactly.\n\n[边界]')})) process.exit(2)
+      process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'local-thread' }) + '\\n')
+      process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { model: 'cli-model' } }) + '\\n')
+      writeFileSync('hello.txt', 'hello\\n')
+      writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify({ state: 'ready', summary: 'Created hello.txt' }))
+    `, { mode: 0o700 })
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
+    await apply(ctx, Config({ stateDir }))
+    expect(existing.tools.size).toBe(6)
+    listeners.get('agent/created')?.({ agent: root.agent })
+    listeners.get('agent/created')?.({ agent: child.agent })
+    expect(child.tools.size).toBe(0)
+    expect(root.tools.get('fleet_delegate')?.parameters).toMatchObject({
+      properties: { kind: { enum: ['codex', 'agy', 'ds'] } },
+    })
+    const { ticketId } = await root.call('fleet_delegate', {
+      kind: 'codex', brief: '  Create hello.txt\nExactly.', repo, note: 'For audit',
+    }) as { ticketId: string }
+    const reader = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    try {
+      expect(reader.getTicket(ticketId)).toMatchObject({
+        writeScope: 'workspace-write', initiatorSession: root.agent.id, policyRevision: 0,
+      })
+    } finally {
+      reader.close()
+    }
+    await vi.waitFor(async () => {
+      const status = await root.call('fleet_status', { ticketId })
+      expect(status, JSON.stringify(status)).toMatchObject({ tickets: [{ id: ticketId, state: 'ready' }] })
+    })
+    const collected = await root.call('fleet_collect', { ticketId }) as { artifacts: [{ path: string }] }
+    expect(collected).toEqual({
+      state: 'ready', mode: 'implement', summary: 'Created hello.txt', usage: { model: 'cli-model' },
+      artifacts: [{ kind: 'diff', path: expect.any(String) }],
+      reportId: expect.any(String), runId: expect.any(String), generation: 1,
+    })
+    expect(collected.artifacts[0].path).toMatch(new RegExp(`/reports/${ticketId}\\.[a-f0-9-]+\\.diff\\.txt$`))
+    expect(await readFile(collected.artifacts[0].path, 'utf8')).toContain('?? hello.txt')
+    const { events } = await root.call('fleet_trace', { ticketId }) as { events: { event: string }[] }
+    expect(events.map(({ event }) => event)).toEqual(['finished', 'report', 'model_reported', 'started', 'launch', 'queued', 'delegate'])
+    expect(events.find(({ event }) => event === 'model_reported')).toMatchObject({ model: 'cli-model', modelSource: 'config' })
+    expect(events.find(({ event }) => event === 'launch')).toMatchObject({
+      promptVersion: templateVersion, promptFragments: ['base'], packageVersion: expect.any(String),
+    })
+    expect(JSON.stringify(events)).not.toMatch(/Create hello\.txt|Created hello\.txt|For audit/)
+    expect(await root.call('fleet_trace', { ticketId: 'unknown' })).toEqual({ events: [] })
+    expect(await root.call('fleet_cancel', { ticketId, reason: 'Done' })).toEqual({ cancelled: false })
+  } finally {
+    await close?.()
+    vi.unstubAllEnvs()
+    await rm(dir, { recursive: true, force: true })
+  }
+  expect(root.tools.size).toBe(0)
+})
+
+const unknownCatalog: CatalogSourceStatus = { state: 'error', updatedAt: null }
+const noCatalog = {
+  current: (): ModelCatalog => ({ codex: [], agy: [], ds: [] }),
+  status: () => ({ codex: unknownCatalog, agy: unknownCatalog, ds: unknownCatalog }),
+  async refresh() {},
+}
+
+it('reads saved overrides on the next launch without changing an active run', async () => {
+  const dir = await tempDir('plugin-prompt')
+  const stateDir = join(dir, 'state')
+  const cleanup: (() => Promise<void>)[] = []
+  const ctx = {
+    agents: { list: () => [] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { cleanup.push(setup()) },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const report = { state: 'ready', summary: 'Fake executor finished' } as const
+  const result: RunResult = { ok: true, finalText: JSON.stringify(report), report }
+    const first = Promise.withResolvers<RunResult>()
+  const start = vi.spyOn(CodexAdapter.prototype, 'start')
+    .mockResolvedValue({ externalId: 'next', done: Promise.resolve(result), async cancel() {} })
+    .mockResolvedValueOnce({ externalId: 'first', done: first.promise, async cancel() { first.resolve(result) } })
+  try {
+    const repo = await makeRepo(dir)
+    const config = Config({ stateDir, maxConcurrent: 1, deliver: { enabled: false }, codex: { model: 'profile-model', effort: 'medium' } })
+    const panel = new FleetRuntime(ctx, config, undefined, noCatalog)
+    const execution = new FleetRuntime(ctx, config, undefined, noCatalog)
+    panel.mount()
+    execution.mount()
+    const signal = new AbortController().signal
+    const active = execution.delegate({ brief: 'Original', kind: 'codex', repo }, signal, 'root').ticketId
+    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce())
+    expect(execution.detail(active)).toMatchObject({ promptVersion: templateVersion, promptRevision: 0, overrides: [] })
+    const originalConfig = { model: 'profile-model', effort: 'medium', modelSource: 'config', effortSource: 'config' }
+    expect(execution.detail(active)?.executionConfig).toEqual(originalConfig)
+
+    const update = panel.updatePromptSettings({
+      boundary: { text: 'Only edit {cwd}.', baseVersion: defaultVersions.boundary },
+      verification: { text: 'Use pnpm check.', baseVersion: defaultVersions.verification },
+      teamNotes: 'Record the test result.', expectedRevision: 0,
+    })
+    expect(update.status).toBe(200)
+    expect(panel.updateModelSettings({ codex: { model: 'panel-model', effort: 'low' }, expectedRevision: 0 }).status).toBe(200)
+    const next = execution.delegate({ brief: 'Next', kind: 'codex', repo, model: 'ticket-model' }, signal, 'root').ticketId
+    expect(start).toHaveBeenCalledOnce()
+    expect(execution.detail(active)).toMatchObject({ ticket: { state: 'running' }, promptVersion: templateVersion, promptRevision: 0 })
+    expect(execution.detail(active)?.executionConfig).toEqual(originalConfig)
+    expect(start.mock.calls[0][0].prompt).not.toContain('[团队约定]')
+
+    first.resolve(result)
+    await vi.waitFor(() => expect(execution.detail(next)?.ticket.state).toBe('ready'))
+    const { cwd, prompt } = start.mock.calls[1][0]
+    expect(start.mock.calls[1][0]).toMatchObject({ model: 'ticket-model', effort: 'low' })
+    expect(prompt).toBe(`[任务] Next\n\n[边界] Only edit ${cwd}.\n[验证] Use pnpm check.\n[团队约定] Record the test result.\n\n${reportContract}`)
+    const metadata = { promptVersion: expect.not.stringMatching(templateVersion), promptRevision: 1, overrides: ['boundary', 'verification', 'team'] }
+    expect(execution.detail(next)).toMatchObject(metadata)
+    const resolved = { model: 'ticket-model', effort: 'low', modelSource: 'ticket', effortSource: 'panel' }
+    expect(execution.detail(next)?.executionConfig).toEqual(resolved)
+    expect(execution.trace(next).events.find(({ event }) => event === 'launch')).toMatchObject({ ...metadata, ...resolved })
+    expect(execution.detail(active)).toMatchObject({ promptVersion: templateVersion, promptRevision: 0, overrides: [] })
+  } finally {
+    first.resolve(result)
+    for (const close of cleanup.reverse()) await close()
+    start.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('dispatches with the initiating session settings at launch and keeps earlier run sources', async () => {
+  const dir = await tempDir('plugin-session-models')
+  const root = hostAgent()
+  const other = hostAgent(undefined, 'other-session')
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent, other.agent] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const report = { state: 'ready', summary: 'Test completed' } as const
+  const result: RunResult = { ok: true, finalText: JSON.stringify(report), report }
+  const start = vi.spyOn(CodexAdapter.prototype, 'start')
+    .mockResolvedValue({ externalId: 'test-thread', done: Promise.resolve(result), async cancel() {} })
+  try {
+    const repo = await makeRepo(dir)
+    const config = Config({ stateDir: join(dir, 'state'), maxConcurrent: 1, deliver: { enabled: false } })
+    const catalog: ModelCatalog = { codex: [{ id: 'low-only', name: 'Low only', efforts: ['low'] }], agy: [], ds: [] }
+    const runtime = new FleetRuntime(ctx, config, undefined, { ...noCatalog, current: () => catalog })
+    runtime.mount()
+    runtime.control({ paused: true })
+    runtime.updateModelSettings({ codex: { model: 'panel-model', effort: 'low' } })
+    runtime.updateSessionModelSettings(root.agent.id, { codex: { model: 'before', effort: 'high' } })
+    const delegate = async (agent: typeof root, brief: string, model?: string) => (await agent.call('fleet_delegate', {
+      kind: 'codex', brief, repo, ...(model && { model }),
+    }) as { ticketId: string }).ticketId
+    const first = await delegate(root, 'Session defaults')
+    const explicit = await delegate(root, 'Ticket override', 'ticket-model')
+    const unrelated = await delegate(other, 'Other session')
+    const incompatible = await delegate(root, 'Incompatible override', 'low-only')
+    expect(runtime.detail(first)?.ticket).toMatchObject({ initiatorSession: root.agent.id, model: undefined, effort: undefined })
+    runtime.updateSessionModelSettings(root.agent.id, { codex: { model: 'session-model' } })
+    runtime.control({ paused: false })
+
+    await vi.waitFor(() => {
+      for (const id of [first, explicit, unrelated]) expect(runtime.detail(id)?.ticket.state).toBe('ready')
+      expect(runtime.detail(incompatible)).toMatchObject({ ticket: { state: 'failed', attempts: 0, currentRunId: undefined },
+        report: { summary: expect.stringMatching(/low-only（来源 工单）.*high（来源 会话）.*可用档位 low/) } })
+    })
+    expect(start.mock.calls.map(([spec]) => [spec.model, spec.effort])).toEqual([
+      ['session-model', 'high'], ['ticket-model', 'high'], ['panel-model', 'low'],
+    ])
+    const session = { model: 'session-model', effort: 'high', modelSource: 'session', effortSource: 'session' }
+    expect(runtime.detail(first)?.executionConfig).toEqual(session)
+    expect(runtime.detail(explicit)?.executionConfig).toEqual({ ...session, model: 'ticket-model', modelSource: 'ticket' })
+    expect(runtime.detail(unrelated)?.executionConfig).toMatchObject({ modelSource: 'panel', effortSource: 'panel' })
+    expect(runtime.trace(first).events.find(({ event }) => event === 'launch')).toMatchObject(session)
+    expect(runtime.trace(incompatible).events.some(({ event }) => event === 'launch')).toBe(false)
+    runtime.updateSessionModelSettings(root.agent.id, {}, true)
+    expect(runtime.detail(first)?.executionConfig).toEqual(session)
+  } finally {
+    await close?.()
+    start.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it.each(['failed', 'blocked', 'waiting', 'ready'] as const)('continues a %s ticket once after a paused host restarts', async (state) => {
+  const dir = await tempDir('plugin-continuation')
+  const stateDir = join(dir, 'state')
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [] },
+    on: () => () => {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const report = { state, summary: 'Previous turn summary' } as const
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation(async (spec) => {
+    spec.onEvent({ type: 'started', externalId: 'original-thread' })
+    await writeFile(join(spec.cwd, 'partial.txt'), 'existing edit')
+    return { externalId: 'original-thread', done: Promise.resolve({ ok: true, finalText: '{}', report }), async cancel() {} }
+  })
+  const resume = vi.spyOn(CodexAdapter.prototype, 'resume').mockImplementation(async (spec, externalId) => {
+    expect(await readFile(join(spec.cwd, 'partial.txt'), 'utf8')).toBe('existing edit')
+    const report = { state: 'ready', summary: 'Finished on the original branch' } as const
+    return { externalId, done: Promise.resolve({ ok: true, finalText: '{}', report }), async cancel() {} }
+  })
+  try {
+    const repo = await makeRepo(dir)
+    const config = Config({ stateDir })
+    const first = new FleetRuntime(ctx, config, undefined, noCatalog)
+    first.mount()
+    const brief = '  Original brief.\nKeep its formatting.  '
+    const selection = { model: 'persisted-model', effort: 'xhigh' } as const
+    const { ticketId } = first.delegate({ kind: 'codex', repo, brief, ...selection }, new AbortController().signal, 'root-session')
+    await vi.waitFor(() => expect(first.detail(ticketId)?.ticket.state).toBe(state))
+    const { ticket: before } = first.detail(ticketId)!
+    first.control({ paused: true })
+    const requestId = 'same-request'
+    const text = '  Finish the fixture.\nKeep its formatting.  '
+    const submit = (runtime: FleetRuntime) => state === 'failed'
+      ? runtime.retry(ticketId, requestId) : runtime.appendInput(ticketId, { requestId, text })
+    const generation = before.generation + 1
+    const accepted = { status: 200, result: { ticketId, requestId, generation } }
+    expect(submit(first)).toEqual(accepted)
+    expect(submit(first)).toEqual(accepted)
+    expect(first.control().load.queued).toBe(1)
+    expect(resume).not.toHaveBeenCalled()
+    await close?.()
+    close = undefined
+
+    const restarted = new FleetRuntime(ctx, config, undefined, noCatalog)
+    restarted.mount()
+    restarted.updateModelSettings({ codex: { model: 'new-panel-model', effort: 'low' } })
+    expect(submit(restarted)).toEqual(accepted)
+    expect(restarted.control().load.queued).toBe(1)
+    restarted.control({ paused: false })
+    const fragment = state === 'failed' ? 'retry' : 'input'
+    await vi.waitFor(() => expect(restarted.detail(ticketId)).toMatchObject({
+      ticket: { state: 'ready', generation, cwd: before.cwd, branch: before.branch, externalId: 'original-thread', brief },
+      report: { summary: 'Finished on the original branch' },
+      promptFragments: ['base', 'recovery', fragment],
+      executionConfig: { ...selection, modelSource: 'ticket', effortSource: 'ticket' },
+    }))
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(resume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId, cwd: before.cwd, ...selection }), 'original-thread')
+    const prompt = resume.mock.calls[0][0].prompt
+    expect(prompt).toContain(state === 'failed' ? `[重试] 上一次失败：${report.summary}` : `[补充] ${text}\n`)
+    expect(prompt).toContain(`[任务] ${brief}\n\n[边界]`)
+    expect(submit(restarted)).toEqual(accepted)
+    expect(restarted.trace(ticketId).events.filter(({ event }) => event === fragment))
+      .toMatchObject([{ event: fragment, generation }])
+  } finally {
+    await close?.()
+    start.mockRestore()
+    resume.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('answers once, restarts a paused runtime and resumes the same ticket for the root session', async () => {
+  const dir = await tempDir('plugin-answer')
+  const stateDir = join(dir, 'state')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent] },
+    on: () => () => {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const delivery = Promise.withResolvers<RunResult>()
+  const question = { text: 'Keep the existing edit?', options: ['Yes', 'No'] }
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation(async (spec) => {
+    spec.onEvent({ type: 'started', externalId: 'original-thread' })
+    await writeFile(join(spec.cwd, 'partial.txt'), 'existing edit')
+    const report = { state: 'blocked', summary: 'Waiting for a decision', question } as const
+    return { externalId: 'original-thread', done: Promise.resolve({ ok: true, finalText: '{}', report }), async cancel() {} }
+  })
+  const resume = vi.spyOn(CodexAdapter.prototype, 'resume').mockImplementation(async (_spec, externalId) => ({
+    externalId, done: delivery.promise, async cancel() { delivery.resolve(failure('cancelled', 'Test cleanup')) },
+  }))
+  try {
+    const repo = await makeRepo(dir)
+    const config = Config({ stateDir })
+    const first = new FleetRuntime(ctx, config)
+    first.mount()
+    const brief = '  Original brief.\nKeep its formatting.  '
+    const { ticketId } = first.delegate({ kind: 'codex', repo, brief }, new AbortController().signal, root.agent.id)
+    await vi.waitFor(() => expect(first.detail(ticketId)?.ticket.state).toBe('blocked'))
+    const blocked = first.detail(ticketId)!
+    expect(blocked).toMatchObject({ promptVersion: templateVersion, promptFragments: ['base'], packageVersion: expect.any(String) })
+    const attentionId = blocked.attention!.attentionId
+    expect(blocked.attention).toMatchObject({ question: question.text, options: question.options })
+    expect(await root.call('fleet_status', { needs: true })).toMatchObject({
+      total: 1, tickets: [{ id: ticketId, stage: 'attention', initiatorSession: root.agent.id }],
+    })
+    expect(first.status({ initiatorSession: 'another-session', needs: true })).toEqual({ total: 0, running: 0, tickets: [] })
+    expect(first.answer(ticketId, { attentionId: 'unknown', requestId: 'unknown', answer: 'Yes' })).toEqual({ status: 404 })
+
+    first.control({ paused: true })
+    const body = { attentionId, requestId: 'same-request', answer: '  Yes.\nKeep the edit.  ' }
+    const accepted = first.answer(ticketId, body)
+    const generation = blocked.ticket.generation + 1
+    expect(accepted).toEqual({ status: 200, result: { ticketId, attentionId, requestId: body.requestId, generation } })
+    expect(first.answer(ticketId, body)).toEqual(accepted)
+    expect(first.answer(ticketId, { ...body, answer: 'No' })).toEqual({ status: 409 })
+    expect(first.answer(ticketId, { ...body, requestId: 'another-request' })).toEqual({ status: 409 })
+    expect(first.status({ needs: true })).toEqual({ total: 0, tickets: [] })
+    expect(first.detail(ticketId)?.ticket).toMatchObject({
+      id: ticketId, state: 'queued', generation, currentRunId: undefined, attempts: 0,
+      kind: 'codex', repo, brief, cwd: blocked.ticket.cwd, branch: blocked.ticket.branch, externalId: 'original-thread',
+    })
+    expect(resume).not.toHaveBeenCalled()
+    await close?.()
+    close = undefined
+
+    const restarted = new FleetRuntime(ctx, config)
+    restarted.mount()
+    expect(restarted.answer(ticketId, body)).toEqual(accepted)
+    expect(restarted.control().load.queued).toBe(1)
+    restarted.control({ paused: false })
+    await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(1))
+    expect(resume).toHaveBeenCalledWith(expect.objectContaining({ ticketId, cwd: blocked.ticket.cwd }), 'original-thread')
+    expect(resume.mock.calls[0][0].prompt).toContain(
+      `[补充] 上一轮的问题：${question.text}\n[补充] 用户回答：${body.answer}\n[任务] ${brief}\n\n[边界]`,
+    )
+    expect(restarted.detail(ticketId)?.ticket).toMatchObject({
+      state: 'running', generation, attempts: 1, currentRunId: expect.any(String),
+    })
+    expect(restarted.detail(ticketId)).toMatchObject({ promptVersion: templateVersion, promptFragments: ['base', 'recovery', 'answer'] })
+    const trace = JSON.stringify(restarted.trace(ticketId).events)
+    for (const text of [brief, question.text, body.answer]) expect(trace).not.toContain(JSON.stringify(text).slice(1, -1))
+    expect(restarted.detail(ticketId)?.ticket.currentRunId).not.toBe(blocked.ticket.currentRunId)
+    expect(restarted.answer(ticketId, { ...body, requestId: 'while-running' })).toEqual({ status: 409 })
+    expect(restarted.answer(ticketId, body)).toEqual(accepted)
+    const report = { state: 'ready', summary: 'Finished on the original branch' } as const
+    delivery.resolve({ ok: true, finalText: '{}', report })
+    await vi.waitFor(() => expect(restarted.detail(ticketId)?.ticket.state).toBe('ready'))
+    expect(await root.call('fleet_collect', { ticketId })).toMatchObject(report)
+    expect(await root.call('fleet_status', { ticketId })).toMatchObject({
+      tickets: [{ id: ticketId, stage: 'readyUnreviewed' }],
+    })
+    expect(restarted.markRead(ticketId, restarted.detail(ticketId)!.reportId!)).toBe(200)
+    expect(restarted.status({ needs: true })).toEqual({ total: 0, tickets: [] })
+    expect(restarted.detail(ticketId)?.audit.filter(({ action }) => action === 'answer')).toEqual([
+      expect.objectContaining({ actor: 'host', detail: JSON.stringify({ attentionId, requestId: body.requestId }) }),
+    ])
+    expect(await readFile(join(blocked.ticket.cwd, 'partial.txt'), 'utf8')).toBe('existing edit')
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(resume).toHaveBeenCalledTimes(1)
+  } finally {
+    await close?.()
+    start.mockRestore()
+    resume.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('hands the same worktree to Antigravity and exposes the fallback in Fleet status, detail and trace', async () => {
+  const dir = await tempDir('plugin-fallback')
+  const stateDir = join(dir, 'state')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent] }, on: () => {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  try {
+    const repo = await makeRepo(dir)
+    await writeFile(join(dir, 'codex'), `#!${process.execPath}
+      import { writeFileSync } from 'node:fs';
+      if (process.argv[2] === 'debug') process.exit(1);
+      writeFileSync('partial.txt', process.cwd());
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread' }));
+      console.error('HTTP 401: authentication failed');
+      process.exitCode = 1;
+    `, { mode: 0o700 })
+    await writeFile(join(dir, 'agy'), `#!${process.execPath}
+      import { readFileSync } from 'node:fs';
+      import { createInterface } from 'node:readline';
+      if (process.argv[2] === 'models') process.exit(1);
+      const send = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
+      createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method, params } = JSON.parse(line);
+        let result;
+        if (method === 'initialize') result = { agentInfo: { name: 'Antigravity ACP Server' } };
+        else if (method === 'session/new' && params.cwd === process.cwd()) result = { sessionId: 'agy-session' };
+        else if (method === 'session/set_model' && params.modelId === 'panel-agy') result = {};
+        else if (method === 'session/set_model') process.exit(2);
+        else if (method === 'session/prompt' && readFileSync('partial.txt', 'utf8') === process.cwd() &&
+          params.prompt[0].text.startsWith('[降级] 上一个执行器（codex）以 provider_unavailable 失败。')) {
+          const report = JSON.stringify({ state: 'ready', summary: 'Continued existing work' });
+          send({ method: 'session/update', params: { sessionId: 'agy-session', update: {
+            sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: report },
+          } } });
+          result = { stopReason: 'end_turn' };
+        } else process.exit(2);
+        send({ id, result });
+      });
+    `, { mode: 0o700 })
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.mount()
+    runtime.updateModelSettings({ agy: { model: 'panel-agy' } })
+    const { ticketId } = await root.call('fleet_delegate', {
+      kind: 'codex', repo, brief: 'Continue here', model: 'codex-only', effort: 'xhigh',
+    }) as { ticketId: string }
+    const display = { kind: 'agy', fallbackFrom: 'codex', kindLabel: 'agy（from codex）' }
+    await vi.waitFor(async () => expect(await root.call('fleet_status', { ticketId })).toMatchObject({
+      tickets: [{ id: ticketId, ...display, state: 'ready', summary: 'Continued existing work' }],
+    }))
+    const { dir: cwd, branch } = new WorktreeManager(stateDir).location({ ticketId, slug: 'continue-here' })
+    expect(runtime.detail(ticketId)).toMatchObject({ kindLabel: display.kindLabel, ticket: {
+      cwd, branch, kind: 'agy', fallbackFrom: 'codex', externalId: 'agy-session', attempts: 1, model: 'codex-only', effort: 'xhigh',
+    }, executionConfig: { model: 'panel-agy', effort: null, modelSource: 'panel', effortSource: null } })
+    expect((await git(repo, ['branch', '--list', '--format=%(refname:short)', 'fleet/*'])).trim()).toBe(branch)
+    expect(await root.call('fleet_trace', { ticketId })).toMatchObject({ events: expect.arrayContaining([
+      expect.objectContaining({ event: 'fallback', from: 'codex', to: 'agy', code: 'provider_unavailable', category: 'provider',
+        message: 'model dropped on fallback' }),
+    ]) })
+  } finally {
+    await close?.()
+    vi.unstubAllEnvs()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('restores paused dispatch and limits before requeuing tickets, then dispatches serially on resume', async () => {
+  const dir = await tempDir('plugin-control')
+  const stateDir = join(dir, 'state')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent] }, on: () => {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const complete = new Map<string, () => void>()
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation(async ({ ticketId }) => {
+    const { promise, resolve } = Promise.withResolvers<RunResult>()
+    complete.set(ticketId, () => resolve({ ok: true, finalText: '{}', report: { state: 'ready', summary: ticketId } }))
+    return {
+      externalId: ticketId, done: promise,
+      async cancel(reason) { resolve(failure('cancelled', reason)) },
+    }
+  })
+  try {
+    const repo = await makeRepo(dir)
+    await apply(ctx, Config({ stateDir }))
+    expect(await root.call('fleet_control', {})).toMatchObject({
+      paused: false, limits: { maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2 } },
+    })
+    const limits = { maxConcurrent: 1, pools: { codex: 2, agy: 3, ds: 2 } }
+    expect(await root.call('fleet_control', { paused: true, maxConcurrent: 1, pools: { agy: 3 } }))
+      .toMatchObject({ paused: true, limits })
+    const { ticketId: first } = await root.call('fleet_delegate', { brief: 'First', kind: 'codex', repo }) as { ticketId: string }
+    const { ticketId: second } = await root.call('fleet_delegate', { brief: 'Second', kind: 'codex', repo }) as { ticketId: string }
+    expect(await root.call('fleet_status', {})).toMatchObject({ total: 2, tickets: [
+      { id: second, state: 'queued' }, { id: first, state: 'queued' },
+    ] })
+    expect(start).not.toHaveBeenCalled()
+
+    const shutdown = close
+    close = undefined
+    await shutdown?.()
+    await apply(ctx, Config({ stateDir, maxConcurrent: 5 }))
+    expect(await root.call('fleet_control', {})).toEqual({
+      paused: true, limits, load: { active: 0, byKind: { codex: 0, agy: 0, ds: 0 }, queued: 2 },
+    })
+    expect(start).not.toHaveBeenCalled()
+    expect(await root.call('fleet_control', { paused: false })).toEqual({
+      paused: false, limits, load: { active: 1, byKind: { codex: 1, agy: 0, ds: 0 }, queued: 1 },
+    })
+    await vi.waitFor(() => expect([...complete.keys()]).toEqual([first]))
+    expect(await root.call('fleet_control', { paused: true, maxConcurrent: 2 })).toMatchObject({
+      paused: true, limits: { maxConcurrent: 2 }, load: { active: 1, queued: 1 },
+    })
+    expect(await root.call('fleet_control', { paused: false, maxConcurrent: 1 })).toMatchObject({
+      paused: false, limits, load: { active: 1, queued: 1 },
+    })
+    expect(await root.call('fleet_status', { ticketId: second })).toMatchObject({ tickets: [{ state: 'queued' }] })
+    complete.get(first)?.()
+    await vi.waitFor(() => expect([...complete.keys()]).toEqual([first, second]))
+    complete.get(second)?.()
+    await vi.waitFor(async () => {
+      expect(await root.call('fleet_status', {})).toMatchObject({ tickets: [
+        { id: second, state: 'ready' }, { id: first, state: 'ready' },
+      ] })
+    })
+  } finally {
+    await close?.()
+    start.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('dispatches preserved queued and newly verified blocked tickets once after an unpaused restart', async () => {
+  const dir = await tempDir('plugin-recheck')
+  const stateDir = join(dir, 'state')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent] }, on: () => {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const order: string[] = []
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation(async ({ ticketId }) => {
+    order.push(ticketId)
+    const { promise, resolve } = Promise.withResolvers<RunResult>()
+    return {
+      externalId: ticketId,
+      done: order.length === 1 ? promise : Promise.resolve({
+        ok: true, finalText: '{}', report: { state: 'ready', summary: ticketId },
+      }),
+      async cancel(reason) { resolve(failure('cancelled', reason)) },
+    }
+  })
+  try {
+    const repo = await makeRepo(dir)
+    const config = Config({ stateDir, maxConcurrent: 1 })
+    await apply(ctx, config)
+    const { ticketId: running } = await root.call('fleet_delegate', { brief: 'Running', kind: 'codex', repo }) as { ticketId: string }
+    await vi.waitFor(() => expect(order).toEqual([running]))
+    const { ticketId: queued } = await root.call('fleet_delegate', { brief: 'Queued', kind: 'codex', repo }) as { ticketId: string }
+    expect(await root.call('fleet_control', {})).toMatchObject({ paused: false, load: { active: 1, queued: 1 } })
+    const shutdown = close
+    close = undefined
+    await shutdown?.()
+
+    const blocked = 'blocked-on-restart'
+    const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    try {
+      expect(store.getTicket(running)?.state).toBe('cancelled')
+      expect(store.getTicket(queued)).toMatchObject({ state: 'queued', attempts: 0, generation: 0 })
+      const manager = new WorktreeManager(stateDir)
+      const { dir: cwd, branch } = manager.location({ ticketId: blocked, slug: blocked })
+      const target = store.createTicket({ id: blocked, repo, cwd, branch, kind: 'codex', title: blocked, brief: blocked })
+      const oldRun = store.beginRun(target, executionHostId)!
+      const { pid, pidStart } = processIdentity(process.pid)!
+      expect(store.updateRun(oldRun, { pid, pidStart: String(BigInt(pidStart) + 1n) })).toBe(true)
+      expect(store.recoverRun(oldRun, 'unknown')).toBe(true)
+      expect(store.listTickets({ state: 'running' })).toEqual([])
+
+      await apply(ctx, config)
+      await vi.waitFor(() => {
+        expect(store.getTicket(queued)).toMatchObject({ state: 'ready', attempts: 1, generation: 1 })
+        expect(store.getTicket(blocked)).toMatchObject({ state: 'ready', attempts: 2, generation: 2 })
+      })
+      expect(store.getRun(oldRun)).toMatchObject({ outcome: 'recovered' })
+      expect(order).toEqual([running, queued, blocked])
+    } finally {
+      store.close()
+    }
+  } finally {
+    await close?.()
+    start.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('isolates recovery write and audit failures and cancels persisted queued work before startup dispatch', async () => {
+  const dir = await tempDir('plugin-isolated-recovery')
+  const stateDir = join(dir, 'state')
+  const path = join(stateDir, 'fleet.sqlite')
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [] }, on: () => {}, logger,
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+  } as unknown as Context
+  const firstProbe = Promise.withResolvers<RunProbe>()
+  const probe = vi.spyOn(await import('../src/executors/process.ts'), 'probeProcess')
+    .mockReturnValueOnce(firstProbe.promise).mockResolvedValue('gone')
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation(async ({ ticketId }) => ({
+    externalId: ticketId, async cancel() {},
+    done: Promise.resolve({ ok: true, finalText: '{}', report: { state: 'ready', summary: ticketId } }),
+  }))
+  try {
+    const repo = await makeRepo(dir)
+    const manager = new WorktreeManager(stateDir)
+    await mkdir(stateDir)
+    const store = new TicketStore(path)
+    try {
+      function seed(id: string) {
+        const { dir: cwd, branch } = manager.location({ ticketId: id, slug: id })
+        return store.createTicket({ id, repo, cwd, branch, kind: 'codex', title: id, brief: id })
+      }
+      const badRun = store.beginRun(seed('bad-running'), 'old-host')!
+      store.updateTicket(seed('bad-legacy').id, { state: 'running' })
+      store.updateTicket(seed('good-legacy').id, { state: 'running' })
+      const goodRun = store.beginRun(seed('good-running'), 'old-host')!
+      const badBlocked = store.beginRun(seed('bad-blocked'), 'old-host')!
+      const goodBlocked = store.beginRun(seed('good-blocked'), 'old-host')!
+      const recovered = store.beginRun(seed('queued-with-run'), 'old-host')!
+      expect(store.recoverRun(badBlocked, 'alive')).toBe(true)
+      expect(store.recoverRun(goodBlocked, 'unknown')).toBe(true)
+      expect(store.recoverRun(recovered, 'gone')).toBe(true)
+      seed('queued-survivor')
+      seed('queued-cancel')
+
+      const db = new DatabaseSync(path)
+      try {
+        db.exec(`CREATE TRIGGER fail_recovery_write BEFORE UPDATE ON tickets
+          WHEN OLD.id = 'bad-running' AND NEW.state = 'queued'
+          BEGIN SELECT RAISE(ABORT, 'injected recovery write failure'); END;
+          CREATE TRIGGER fail_recovery_audit BEFORE INSERT ON audit
+          WHEN (NEW.ticket_id = 'bad-legacy' AND NEW.action = 'recovered')
+            OR (NEW.ticket_id = 'bad-blocked' AND NEW.action IN ('recovered', 'recovery_error'))
+          BEGIN SELECT RAISE(ABORT, 'injected recovery audit failure'); END;`)
+      } finally {
+        db.close()
+      }
+
+      const runtime = new FleetRuntime(ctx, Config({ stateDir, maxConcurrent: 1 }))
+      runtime.mount()
+      expect(probe).toHaveBeenCalledOnce()
+      expect(runtime.control().load.queued).toBe(0)
+      expect(start).not.toHaveBeenCalled()
+      await expect(runtime.cancel('queued-cancel', 'Cancelled before dispatch')).resolves.toEqual({ cancelled: true })
+      await expect(runtime.cancel('queued-cancel', 'Already cancelled')).resolves.toEqual({ cancelled: false })
+      for (const id of ['bad-running', 'bad-blocked', 'queued-with-run']) {
+        await expect(runtime.cancel(id, 'Keep the run binding')).resolves.toEqual({ cancelled: false })
+      }
+      expect(store.getTicket('queued-cancel')).toMatchObject({ state: 'cancelled', attempts: 0, currentRunId: undefined })
+      expect(store.listAudit('queued-cancel', 1)[0]).toMatchObject({ action: 'cancelled', detail: 'cancelled: Cancelled before dispatch' })
+
+      firstProbe.resolve('gone')
+      const dispatched = ['good-legacy', 'good-running', 'good-blocked', 'queued-with-run', 'queued-survivor']
+      await vi.waitFor(() => {
+        for (const id of dispatched) expect(store.getTicket(id)?.state).toBe('ready')
+      })
+      expect(start.mock.calls.map(([spec]) => spec.ticketId)).toEqual(dispatched)
+      for (const runId of [goodRun, goodBlocked]) expect(store.getRun(runId)?.outcome).toBe('recovered')
+      expect(store.getTicket('bad-running')?.state).toBe('running')
+      expect(store.getRun(badRun)?.finishedAt).toBeNull()
+      expect(store.getTicket('bad-legacy')?.state).toBe('running')
+      expect(store.getRun(badBlocked)).toMatchObject({ outcome: 'alive', finishedAt: null })
+      expect(store.getTicket('bad-blocked')?.state).toBe('blocked')
+      expect(store.listAudit('bad-running', 1)[0]).toMatchObject({
+        action: 'recovery_error', detail: expect.stringContaining('injected recovery write failure'),
+      })
+      expect(logger.error).toHaveBeenCalledWith(expect.any(String), 'record recovery error', 'bad-blocked',
+        expect.stringContaining('injected recovery audit failure'))
+    } finally {
+      store.close()
+    }
+  } finally {
+    firstProbe.resolve('gone')
+    await close?.()
+    probe.mockRestore()
+    start.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('loads the persisted queue when the startup recovery pass rejects', async () => {
+  const stateDir = await tempDir('plugin-recovery-error')
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [] }, on: () => {}, logger,
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+  } as unknown as Context
+  const recover = vi.spyOn(Scheduler.prototype, 'recover').mockRejectedValueOnce(new Error('injected recovery pass failure'))
+  try {
+    const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    try {
+      for (const id of ['running', 'queued']) {
+        store.createTicket({ id, repo: stateDir, cwd: join(stateDir, id), branch: id, kind: 'codex', title: id, brief: id })
+      }
+      store.updateTicket('running', { state: 'running' })
+    } finally {
+      store.close()
+    }
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.control({ paused: true })
+    runtime.mount()
+    await vi.waitFor(() => expect(runtime.control().load.queued).toBe(1))
+    expect(logger.error).toHaveBeenCalledWith('Could not recover Fleet tickets: %s', expect.stringContaining('injected recovery pass failure'))
+  } finally {
+    await close?.()
+    recover.mockRestore()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('mounts recovered tickets on their saved worktrees and fails tickets at the attempt limit', async () => {
+  const dir = await tempDir('plugin-recovery')
+  const stateDir = join(dir, 'state')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const unregister = vi.fn()
+  const register = vi.fn(() => unregister)
+  const ctx = {
+    agents: { list: () => [root.agent] }, on: () => {},
+    get: (name: string) => name === 'webServer' ? { register } : undefined,
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const complete = async (spec: StartSpec, externalId: string): Promise<RunHandle> => {
+    spec.onEvent({ type: 'started', externalId })
+    return {
+      externalId, done: Promise.resolve({ ok: true, finalText: '{}', report: { state: 'ready', summary: spec.ticketId } }),
+      async cancel() {},
+    }
+  }
+  const resume = vi.spyOn(CodexAdapter.prototype, 'resume').mockImplementation(complete)
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation((spec) => complete(spec, 'new-thread'))
+  try {
+    const repo = await makeRepo(dir)
+    const manager = new WorktreeManager(stateDir)
+    const { dir: cwd } = await manager.create({ repo, ticketId: 'interrupted', slug: 'interrupted' })
+    await writeFile(join(cwd, 'partial.txt'), 'keep this edit')
+    const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    try {
+      function seed(id: string) {
+        const { dir: cwd, branch } = manager.location({ ticketId: id, slug: id })
+        store.createTicket({ id, repo, cwd, branch, kind: 'codex', title: id, brief: `Original ${id}\nBrief.` })
+      }
+      seed('already-requeued')
+      store.updateTicket('already-requeued', { state: 'running' })
+      store.recoverLegacyRun('already-requeued')
+      seed('interrupted')
+      const previous = store.beginRun(store.getTicket('interrupted')!, executionHostId)!
+      const { pid, pidStart } = processIdentity(process.pid)!
+      store.updateRun(previous, { pid, pidStart: String(BigInt(pidStart) + 1n), externalId: 'old-thread' })
+      seed('exhausted')
+      store.updateTicket('exhausted', { state: 'running', attempts: 3, externalId: 'last-thread' })
+      seed('unverified')
+      store.beginRun(store.getTicket('unverified')!, executionHostId)
+    } finally {
+      store.close()
+    }
+
+    await apply(ctx, Config({ stateDir }))
+    expect(register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: 'prefix', path: '/fleet' }))
+    await vi.waitFor(async () => {
+      expect(await root.call('fleet_status', {})).toMatchObject({ tickets: [
+        { id: 'unverified', state: 'blocked' }, { id: 'exhausted', state: 'failed' },
+        { id: 'interrupted', state: 'ready' }, { id: 'already-requeued', state: 'ready' },
+      ] })
+    })
+    expect(await root.call('fleet_collect', { ticketId: 'unverified' })).toMatchObject({
+      state: 'blocked', summary: expect.stringContaining('待核查'),
+    })
+    expect(resume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId: 'interrupted', cwd }), 'old-thread')
+    expect(resume.mock.calls[0][0].prompt).toContain('[任务] Original interrupted\nBrief.')
+    expect(resume.mock.calls[0][0].prompt.endsWith(recoveryNote)).toBe(true)
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId: 'already-requeued' }))
+    expect(start.mock.calls[0][0].prompt.endsWith(recoveryNote)).toBe(true)
+    expect(await readFile(join(cwd, 'partial.txt'), 'utf8')).toBe('keep this edit')
+    expect(await root.call('fleet_collect', { ticketId: 'exhausted' })).toMatchObject({
+      state: 'failed', summary: expect.stringContaining('恢复次数上限'),
+    })
+    const reopened = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    try {
+      expect(reopened.getTicket('interrupted')?.writeScope).toBe('workspace-write')
+      expect(reopened.listAudit('interrupted', 10).filter(({ action }) => action === 'write_scope')).toEqual([
+        expect.objectContaining({ detail: '旧工单未记录写权限，按 workspace-write 恢复' }),
+      ])
+    } finally {
+      reopened.close()
+    }
+  } finally {
+    await close?.()
+    resume.mockRestore()
+    start.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+  expect(unregister).toHaveBeenCalledOnce()
+})
+
+it.each(['L2', 'L3'] as const)('refuses to call DS next after settings change during %s', async (tier) => {
+  const dir = await tempDir('plugin-judge-race')
+  const path = join(dir, 'fleet.sqlite')
+  const cwd = join(dir, 'worktree')
+  const worker = hostAgent(undefined, 'fleet-worker', cwd)
+  const waiting = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const messages: unknown[] = []
+  const allow = '{"decision":"allow","reason":"Reviewed"}'
+  const reviewer = {
+    id: reviewerSessionId, status: 'idle',
+    ctx: { tools: { restrict() {} }, on() {} },
+    session: { header: { cwd: join(dir, 'review') }, deriveMessages: () => messages },
+    followup(message: Parameters<Agent['followup']>[0]) {
+      messages.push(message, { role: 'assistant', content: [{ type: 'text', text: allow }] })
+    },
+    async whenIdle() {
+      waiting.resolve()
+      await release.promise
+    },
+  }
+  const services = {
+    llm: {
+      resolveCallConfig: vi.fn<Context['llm']['resolveCallConfig']>(async config => config),
+      stream: vi.fn<Context['llm']['stream']>(async function* () {
+        if (tier === 'L2') {
+          waiting.resolve()
+          await release.promise
+        }
+        const text = tier === 'L2' ? allow : '{"decision":"escalate","reason":"Needs L3"}'
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }),
+    },
+    sessionController: { resolveAgent: async () => ({ agent: reviewer }) },
+    workspaceRegistry: { archivedSessionIds: [], async archiveSession() {} },
+  }
+  const shutdown: (() => Promise<void>)[] = []
+  function context(agents: unknown[]): Context {
+    return {
+      agents: { list: () => agents }, on() {},
+      get: (name: keyof typeof services) => services[name],
+      effect: (setup: () => () => Promise<void>) => { shutdown.push(setup()) },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as Context
+  }
+  try {
+    const store = new TicketStore(path)
+    try {
+      store.createTicket({ id: 'worker', kind: 'ds', repo: dir, cwd, branch: 'test', brief: 'Test', title: 'Worker' })
+      store.updateTicket('worker', { state: 'ready' })
+      store.appendAudit('worker', 'judge', 'tool_call', '{"decision":"allow"}')
+    } finally {
+      store.close()
+    }
+    const config = Config({ stateDir: dir, judge: { l3: { enabled: true, timeoutMs: 2_000 } } })
+    const execution = new FleetRuntime(context([worker.agent]), config)
+    const panel = new FleetRuntime(context([]), config)
+    execution.mount()
+    panel.mount()
+    const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'allow' }))
+    const call = () => [...worker.hooks][0]({
+      name: 'bash', arguments: { command: 'python3 -c "print(5)"' }, signal: new AbortController().signal,
+    } as ToolExecution, next)
+    const pending = call()
+    await waiting.promise
+    expect(next).not.toHaveBeenCalled()
+    panel.updateJudgeSettings({ enabled: false })
+    release.resolve()
+    await expect(pending).resolves.toEqual({ kind: 'deny', reason: 'Judge settings changed during review' })
+    expect(next).not.toHaveBeenCalled()
+    await expect(call()).resolves.toEqual({ kind: 'deny', reason: 'Model judge disabled' })
+    expect(services.llm.stream).toHaveBeenCalledOnce()
+    expect(next).not.toHaveBeenCalled()
+    const audit = execution.detail('worker')!.audit
+    expect(audit).toContainEqual(expect.objectContaining({ actor: 'judge', revision: 'unknown' }))
+    expect(JSON.parse(audit.find(({ action }) => action === 'stale_verdict')!.detail)).toMatchObject({
+      revision: 0, currentRevision: 1, tier, reasonCode: 'stale_verdict',
+    })
+    execution.updateJudgeSettings({ cacheTtlMs: 0 })
+    expect(panel.judgeSettings().settings).toMatchObject({ enabled: false, cacheTtlMs: 0 })
+    const verify = new TicketStore(path)
+    try {
+      expect(verify.getVersionedSetting('fleet.judge')).toMatchObject({ revision: 2 })
+    } finally {
+      verify.close()
+    }
+  } finally {
+    release.resolve()
+    await Promise.all(shutdown.map(close => close()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})

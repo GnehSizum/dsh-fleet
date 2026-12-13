@@ -1,0 +1,30 @@
+import { expect, it } from 'vitest'
+import { clusterConfig, clusterElapsed, clusterHue, clusterStatus } from '../src/client/fleet-pulse-state.ts'
+
+it('produces stable ticket hues with at least six distinct shades for six instances', () => {
+  const ids = Array.from({ length: 6 }, (_, index) => `ee8f31a3-49c9-9ef0-00000000000${index}`)
+  const hues = ids.map(clusterHue)
+  expect(new Set(hues).size).toBe(6)
+  expect(hues.every(hue => Number.isInteger(hue) && hue >= 0 && hue < 360)).toBe(true)
+  expect([...ids].reverse().map(clusterHue)).toEqual([...hues].reverse())
+})
+
+it('falls back independently for an absent model or reasoning effort', () => {
+  expect(clusterConfig({ model: 'deepseek-flash', effort: 'high' }, '继承')).toBe('deepseek-flash · high')
+  expect(clusterConfig({ model: 'gemini', effort: null }, '继承')).toBe('gemini · 继承')
+  expect(clusterConfig({ model: ' ', effort: 'low' }, '继承')).toBe('继承 · low')
+  expect(clusterConfig(undefined, '继承')).toBe('继承')
+})
+
+it.each([
+  ['running', null, 'running'], ['queued', null, 'queued'], ['waiting', null, 'waitingInput'],
+  ['blocked', 'attention', 'waitingInput'], ['blocked', 'blockedLegacy', 'blocked'],
+  ['failed', 'failedUnreviewed', 'failed'], ['ready', 'readyUnreviewed', 'ready'],
+  ['ready', null, 'ready'], ['done', null, 'done'], ['cancelled', null, 'cancelled'],
+] as const)('maps status %s with stage %s to %s', (state, stage, expected) => {
+  expect(clusterStatus({ state, stage })).toBe(expected)
+})
+
+it('formats compact elapsed time', () => {
+  expect([-1, 0, 59_999, 120_000, 3_600_000].map(clusterElapsed)).toEqual(['0s', '0s', '59s', '2m', '1h'])
+})

@@ -1,0 +1,617 @@
+import { rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { Worker } from 'node:worker_threads'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { TicketStore, type Ticket } from '../src/store/db.ts'
+import { tempDir } from './support.ts'
+
+let dir: string
+let dbPath: string
+let store: TicketStore
+
+beforeEach(async () => {
+  dir = await tempDir('store')
+  dbPath = join(dir, 'fleet.sqlite')
+  store = new TicketStore(dbPath)
+})
+
+afterEach(async () => {
+  store.close()
+  await rm(dir, { recursive: true, force: true })
+})
+
+function insert(id: string, fields: Partial<Pick<Ticket, 'title' | 'kind' | 'mode' | 'writeScope' | 'initiatorSession'>> = {}) {
+  return store.createTicket({
+    id, title: 'Example', brief: '\n 原始需求\n', kind: 'codex', repo: dir, cwd: join(dir, id), branch: `fleet/test-${id}`,
+    ...fields,
+  }, 'audit note')
+}
+
+it('lists only recorded PIDs for unfinished execution runs', () => {
+  const completed = store.beginRun(insert('completed'), 'test-host')!
+  store.updateRun(completed, { pid: 123 })
+  store.finishRun(completed, 'ready', { state: 'ready', summary: 'Finished' }, 'Finished')
+  store.beginRun(insert('starting'), 'test-host')
+  const live = store.beginRun(insert('live'), 'test-host')!
+  store.updateRun(live, { pid: 456, pidStart: '789' })
+  expect(store.activeRunProcesses()).toEqual([{ hostId: 'test-host', pid: 456, pidStart: '789' }])
+})
+
+it('associates a queued settlement with the run prebound by a handoff', () => {
+  const first = store.beginRun(insert('handoff'), 'first-host')!
+  const queued = store.handoffRun(first, 'handoff-host', { from: 'codex', to: 'agy', code: 'provider_unavailable' })!
+  const report = { state: 'failed', summary: 'Could not start the handoff' } as const
+  const identity = { runId: queued.currentRunId, generation: 2 }
+  expect(store.finishQueued(queued, 'settling-host', 'failed', report, report.summary)).toEqual(identity)
+  expect(store.latestReportView(queued.id)).toMatchObject({ ...identity, report })
+  expect(store.getRun(queued.currentRunId!)).toMatchObject({ hostId: 'handoff-host', startedAt: null, outcome: 'failed' })
+  expect(store.finishQueued(queued, 'settling-host', 'failed', report, report.summary)).toBeUndefined()
+})
+
+it('reads the oldest current queue entry and latest failed ticket by failure time', () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    expect(store.queuedHealth()).toEqual({ queued: 0, oldestQueuedAt: null })
+    expect(store.lastFailure()).toBeUndefined()
+    vi.setSystemTime(100)
+    const early = insert('early')
+    vi.setSystemTime(200)
+    const late = insert('late')
+    expect(store.queuedHealth()).toEqual({ queued: 2, oldestQueuedAt: 100 })
+    vi.setSystemTime(300)
+    store.finishQueued(late, 'test-host', 'failed', { state: 'failed', summary: 'Older failure' }, 'failed')
+    vi.setSystemTime(400)
+    store.finishQueued(early, 'test-host', 'failed', { state: 'failed', summary: 'Latest failure' }, 'failed')
+    expect(store.lastFailure()).toEqual({ ticketId: 'early', title: 'Example', summary: 'Latest failure', at: 400 })
+    vi.setSystemTime(500)
+    expect(store.retryTicket('early', { requestId: 'retry' }).status).toBe(200)
+    expect(store.queuedHealth()).toEqual({ queued: 1, oldestQueuedAt: 500 })
+    expect(store.lastFailure()).toMatchObject({ ticketId: 'late', at: 300 })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('reads and replaces settings across SQLite connections and restarts', () => {
+  expect(store.getSetting('fleet.control')).toBeUndefined()
+  store.setSetting('fleet.control', '{"paused":true}')
+  const second = new TicketStore(dbPath)
+  try {
+    expect(second.getSetting('fleet.control')).toBe('{"paused":true}')
+    second.setSetting('fleet.control', '{"paused":false,"maxConcurrent":1}')
+    second.setSetting('another', 'value')
+  } finally {
+    second.close()
+  }
+  store.close()
+  store = new TicketStore(dbPath)
+  expect(store.getSetting('fleet.control')).toBe('{"paused":false,"maxConcurrent":1}')
+  expect(store.getSetting('another')).toBe('value')
+})
+
+it('creates, filters, updates and deletes a ticket with its reports', () => {
+  const queued = insert('a')
+  expect(store.getTicket('a')).toEqual(queued)
+  expect(queued).toMatchObject({ brief: '\n 原始需求\n', state: 'queued', attempts: 0 })
+  expect(store.listTickets({ state: 'running' })).toEqual([])
+  const running = store.updateTicket('a', { state: 'running', attempts: 1, externalId: 'thread-a' })
+  expect(store.listTickets({ state: 'running', kind: 'codex', repo: dir })).toEqual([running])
+  store.appendReport('a', { state: 'progress', summary: 'First' })
+  store.appendReport('a', { state: 'ready', summary: 'Latest' })
+  store.appendAudit('a', 'main', 'checked', '')
+  expect(store.latestReport('a')).toEqual({ state: 'ready', summary: 'Latest' })
+  expect(store.listReports('a', 2).map(({ summary }) => summary)).toEqual(['Latest', 'First'])
+  expect(store.listAudit('a', 1)).toEqual([{ actor: 'main', action: 'checked', detail: '', createdAt: expect.any(Number) }])
+  expect(store.deleteTicket('a')).toBe(true)
+  expect(store.getTicket('a')).toBeUndefined()
+  expect(store.latestReport('a')).toBeUndefined()
+  expect(store.listAudit('a', 1)).toEqual([])
+  expect(store.deleteTicket('a')).toBe(false)
+})
+
+it('filters tickets by state groups, exact state and executor', () => {
+  for (const state of ['queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done'] as const) {
+    insert(state, { kind: state === 'running' || state === 'ready' ? 'ds' : 'agy' })
+    store.updateTicket(state, { state })
+  }
+
+  expect(store.queryTickets({ state: 'open' })).toMatchObject({
+    total: 3, items: [{ id: 'waiting' }, { id: 'running' }, { id: 'queued' }],
+  })
+  expect(store.queryTickets({ state: 'ended' })).toMatchObject({
+    total: 4, items: [{ id: 'done' }, { id: 'cancelled' }, { id: 'failed' }, { id: 'ready' }],
+  })
+  expect(store.queryTickets({ state: 'blocked' })).toMatchObject({ total: 1, items: [{ id: 'blocked' }] })
+  expect(store.queryTickets({ kind: 'ds' })).toMatchObject({
+    total: 2, items: [{ id: 'ready' }, { id: 'running' }],
+  })
+  expect(store.queryTickets({ state: 'open', kind: 'ds' })).toMatchObject({ total: 1, items: [{ id: 'running' }] })
+})
+
+it.each([false, true])('keeps waiting open after restart and releases its lease (legacy=%s)', (legacy) => {
+  const ticket = insert('idle')
+  const runId = store.beginRun(ticket, 'test-host')!
+  const report = { state: 'waiting', summary: 'Waiting for an upstream export' } as const
+  expect(store.updateRun(runId, { externalId: 'idle-thread' })).toBe(true)
+  expect(store.finishRun(runId, 'waiting', report, report.summary)).toBe(true)
+  store.close()
+  if (legacy) {
+    const previous = new DatabaseSync(dbPath)
+    try {
+      previous.exec('PRAGMA user_version = 0; ALTER TABLE runs DROP COLUMN progress_summary')
+      previous.prepare('UPDATE tickets SET current_run_id = ? WHERE id = ?').run(runId, ticket.id)
+    } finally {
+      previous.close()
+    }
+  }
+  store = new TicketStore(dbPath)
+
+  expect(store.recoverLegacyRun(ticket.id)).toBeUndefined()
+  expect(store.getTicket(ticket.id)).toMatchObject({ state: 'waiting', currentRunId: undefined, generation: 1,
+    cwd: ticket.cwd, branch: ticket.branch, externalId: 'idle-thread' })
+  expect(store.runForTicket(store.getTicket(ticket.id)!)).toMatchObject({ runId, outcome: 'waiting', finishedAt: expect.any(Number) })
+  expect(store.latestReport(ticket.id)).toEqual(report)
+  expect(store.pendingAttention(ticket.id)).toBeUndefined()
+  expect(store.queryTickets({ needs: true }).total).toBe(0)
+  expect(store.queryTickets({ state: 'ended' }).total).toBe(0)
+  expect(store.queryTickets({ state: 'open' }).items).toMatchObject([{ id: ticket.id, stage: null, summary: report.summary }])
+  const next = store.updateTicket(insert('next').id, { cwd: ticket.cwd })
+  expect(store.beginRun(next, 'test-host')).toMatch(/^[0-9a-f-]{36}$/)
+})
+
+it('searches titles and latest report summaries using literal case-insensitive substrings', () => {
+  insert('title', { title: 'ÉCHANTILLON 100%' })
+  insert('report', { kind: 'ds' })
+  insert('unrelated', { title: 'ÉCHANTILLON 1000' })
+  store.appendReport('report', { state: 'progress', summary: 'Old match' })
+  store.appendReport('report', { state: 'ready', summary: 'New échantillon 100% complete' })
+
+  expect(store.queryTickets({ q: 'Échantillon 100%' })).toMatchObject({
+    total: 2, items: [{ id: 'report' }, { id: 'title' }],
+  })
+  expect(store.queryTickets({ q: '%', kind: 'ds' })).toMatchObject({ total: 1, items: [{ id: 'report' }] })
+  expect(store.queryTickets({ q: 'old match' })).toEqual({ items: [], total: 0, running: 0 })
+})
+
+it('paginates by creation time and keeps a stable order for tickets created together', () => {
+  const now = vi.spyOn(Date, 'now')
+  try {
+    for (let i = 0; i < 205; i++) {
+      now.mockReturnValue(i < 2 ? 2 : 1)
+      insert(String(i))
+    }
+  } finally {
+    now.mockRestore()
+  }
+  const { items, total } = store.queryTickets()
+  expect(total).toBe(205)
+  expect(items).toHaveLength(50)
+  expect(items.slice(0, 3).map(({ id }) => id)).toEqual(['1', '0', '204'])
+  expect(store.queryTickets({ offset: 1, limit: 2 })).toMatchObject({
+    total: 205, items: [{ id: '0' }, { id: '204' }],
+  })
+  expect(store.queryTickets({ offset: 204, limit: 10 })).toMatchObject({ total: 205, items: [{ id: '2' }] })
+  expect(store.queryTickets({ offset: 205, limit: 10 })).toEqual({ total: 205, running: 0, items: [] })
+  expect(store.queryTickets({ offset: -1, limit: 999 }).items).toHaveLength(200)
+})
+
+function block(ticket: Ticket, question: string): string {
+  const runId = store.beginRun(ticket, 'test-host')!
+  expect(store.finishRun(runId, 'blocked', { state: 'blocked', summary: 'Waiting for a decision',
+    question: { text: question, options: ['Yes', 'No'] } }, 'Waiting for a decision')).toBe(true)
+  return runId
+}
+
+it.each(['failed', 'waiting', 'blocked', 'ready'] as const)('reserves one durable continuation generation from %s', (state) => {
+  const ticket = insert(state)
+  const runId = store.beginRun(ticket, 'old-host')!
+  expect(store.updateRun(runId, { externalId: 'saved-thread' })).toBe(true)
+  expect(store.finishRun(runId, state, { state, summary: 'Previous result' }, 'Previous result')).toBe(true)
+  const requestId = 'same-request'
+  const text = '  new instructions\nsecond line  '
+  const submit = (id = requestId) => state === 'failed'
+    ? store.retryTicket(ticket.id, { requestId: id })
+    : store.appendInput(ticket.id, { requestId: id, text })
+  const action = state === 'failed' ? 'retry' : 'input'
+  const attempts = state === 'failed' ? 0 : 1
+  const result = { ticketId: ticket.id, requestId, generation: 2 }
+  expect(submit()).toMatchObject({ status: 200, result, queued: {
+    state: 'queued', generation: 2, attempts, cwd: ticket.cwd, branch: ticket.branch,
+    currentRunId: undefined, externalId: 'saved-thread', brief: ticket.brief,
+  } })
+  expect(submit()).toEqual({ status: 200, result })
+  expect(submit('different-request')).toEqual({ status: 409 })
+  expect(store.appendInput(ticket.id, { requestId, text: 'different text' })).toEqual({ status: 409 })
+  expect(store.appendInput(insert('other').id, { requestId, text })).toEqual({ status: 409 })
+  expect(store.getRun(runId)).toMatchObject({ generation: 1, outcome: state })
+  const previousReport = store.latestReportView(ticket.id)
+  expect(previousReport).toMatchObject({ runId, generation: 1 })
+
+  store.close()
+  store = new TicketStore(dbPath)
+  expect(submit()).toEqual({ status: 200, result })
+  const queued = store.getTicket(ticket.id)!
+  expect(store.continuationForTicket(queued)).toMatchObject({ kind: action, text: state === 'failed' ? 'Previous result' : text })
+  const nextRun = store.beginRun(queued, 'new-host')!
+  expect(store.getRun(nextRun)).toMatchObject({ generation: 2, externalId: 'saved-thread' })
+  expect(store.beginRun(queued, 'new-host')).toBeUndefined()
+  expect(store.finishRun(runId, 'ready', { state: 'ready', summary: 'Stale' }, 'Stale')).toBe(false)
+  expect(store.latestReportView(ticket.id)).toEqual(previousReport)
+  expect(store.finishRun(nextRun, 'ready', { state: 'ready', summary: 'Continued' }, 'Continued')).toBe(true)
+  expect(store.latestReportView(ticket.id)).toMatchObject({ runId: nextRun, generation: 2, report: { summary: 'Continued' } })
+  expect(store.latestReportView(ticket.id)?.reportId).not.toBe(previousReport?.reportId)
+  expect(submit()).toEqual({ status: 200, result })
+  expect(store.listAudit(ticket.id, 20).filter((entry) => entry.action === action)).toHaveLength(1)
+  const reader = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    expect(reader.prepare('SELECT count(*) AS total FROM inputs').get()?.total).toBe(1)
+  } finally {
+    reader.close()
+  }
+})
+
+it('rejects ineligible continuations and preserves pending answers and unverified execution leases', () => {
+  const body = { requestId: 'request', text: 'Continue' }
+  expect(store.appendInput('unknown', body)).toEqual({ status: 404 })
+  expect(store.retryTicket('unknown', body)).toEqual({ status: 404 })
+  const failed = store.updateTicket(insert('failed').id, { state: 'failed' })
+  expect(store.appendInput(failed.id, body)).toEqual({ status: 409 })
+  const cancelled = store.updateTicket(insert('cancelled').id, { state: 'cancelled' })
+  expect(store.appendInput(cancelled.id, body)).toEqual({ status: 409 })
+  expect(store.retryTicket(cancelled.id, body)).toEqual({ status: 409 })
+  const questioned = insert('questioned')
+  block(questioned, 'Proceed?')
+  expect(store.appendInput(questioned.id, body)).toEqual({ status: 409 })
+  expect(store.pendingAttention(questioned.id)).toMatchObject({ question: 'Proceed?' })
+  const running = insert('unknown-run')
+  const runId = store.beginRun(running, 'old-host')!
+  expect(store.recoverRun(runId, 'unknown')).toBe(true)
+  expect(store.appendInput(running.id, body)).toEqual({ status: 409 })
+  expect(store.getTicket(running.id)).toMatchObject({ generation: 1, currentRunId: runId, state: 'blocked' })
+})
+
+it('filters by exact initiating session before combining needs, state, kind and pagination', () => {
+  const initiatorSession = 'session-a'
+  insert('own-queued', { kind: 'ds', initiatorSession })
+  insert('own-legacy-blocked', { kind: 'ds', initiatorSession })
+  store.updateTicket('own-legacy-blocked', { state: 'blocked' })
+  block(insert('own-question', { kind: 'ds', initiatorSession }), 'Proceed?')
+  block(insert('own-codex-question', { initiatorSession }), 'Continue?')
+  insert('own-failed', { kind: 'ds', initiatorSession })
+  store.updateTicket('own-failed', { state: 'failed' })
+  block(insert('other-question', { kind: 'ds', initiatorSession: 'session-a-suffix' }), 'Proceed?')
+  block(insert('legacy-no-session', { kind: 'ds' }), 'Proceed?')
+
+  const own = store.queryTickets({ initiatorSession })
+  expect(own.total).toBe(5)
+  expect(own.items.every((ticket) => ticket.initiatorSession === initiatorSession)).toBe(true)
+  expect(store.queryTickets({ initiatorSession, needs: true, state: 'blocked', kind: 'ds', limit: 1 })).toMatchObject({
+    total: 2, items: [{ id: 'own-question', initiatorSession, stage: 'attention' }],
+  })
+  expect(store.queryTickets({ initiatorSession, needs: true, state: 'blocked', kind: 'ds', offset: 1 })).toMatchObject({
+    total: 2, items: [{ id: 'own-legacy-blocked', initiatorSession, stage: 'blockedLegacy' }],
+  })
+  expect(store.queryTickets({ initiatorSession: 'missing-session' })).toEqual({ total: 0, running: 0, items: [] })
+  expect(store.queryTickets().total).toBe(7)
+})
+
+it('returns the most recently updated session tickets before paginating', () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    const initiatorSession = 'session-a'
+    vi.setSystemTime(100)
+    insert('first', { initiatorSession })
+    vi.setSystemTime(200)
+    insert('second', { initiatorSession })
+    vi.setSystemTime(300)
+    store.updateTicket('first', { state: 'running' })
+    expect(store.queryTickets({ initiatorSession, limit: 1 })).toMatchObject({ total: 2, items: [{ id: 'first' }] })
+    expect(store.queryTickets({ initiatorSession, limit: 1, offset: 1 })).toMatchObject({ total: 2, running: 1, items: [{ id: 'second' }] })
+    expect(store.queryTickets({}).items.map(({ id }) => id)).toEqual(['second', 'first'])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('selects active and pending session tickets before limiting the cluster preview', () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    const initiatorSession = 'preview'
+    for (const [id, state] of [
+      ['running-old', 'running'], ['waiting', 'waiting'], ['blocked', 'blocked'],
+      ['running-new', 'running'], ['queued', 'queued'], ['failed', 'failed'],
+    ] as const) {
+      vi.setSystemTime(100 + store.queryTickets().total)
+      insert(id, { initiatorSession })
+      store.updateTicket(id, { state })
+    }
+    vi.setSystemTime(1_000)
+    for (let i = 0; i < 67; i++) {
+      insert(`idle-${i}`, { initiatorSession })
+      store.updateTicket(`idle-${i}`, { state: 'done' })
+    }
+    insert('outside-session', { initiatorSession: 'elsewhere' })
+    const query = { initiatorSession, limit: 50 }
+    expect(store.queryTickets(query).items.every(row => row.state === 'done')).toBe(true)
+    const preview = store.queryTickets({ ...query, cluster: true })
+    expect(preview).toMatchObject({ total: 73, running: 2 })
+    expect(preview.items).toHaveLength(50)
+    expect(preview.items.slice(0, 7).map(row => row.id)).toEqual([
+      'running-new', 'running-old', 'blocked', 'waiting', 'queued', 'failed', 'idle-66',
+    ])
+    expect(store.queryTickets({ ...query, cluster: true, offset: 50 })).toMatchObject({
+      total: 73, running: 2, items: Array.from({ length: 23 }, (_, i) => ({ id: `idle-${22 - i}` })),
+    })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('reads current or most recent run settings for the ticket page', () => {
+  const initiatorSession = 'session-models'
+  const ticket = insert('configured', { initiatorSession })
+  const empty = insert('no-run', { initiatorSession })
+  const rows = () => Object.fromEntries(store.queryTickets({ initiatorSession }).items.map(row => [row.id, row]))
+
+  const runId = store.beginRun(ticket, 'test-host')!
+  expect(store.updateRun(runId, { model: 'first-model', effort: 'max' })).toBe(true)
+  expect(rows()[ticket.id]).toMatchObject({ runModel: 'first-model', runEffort: 'max' })
+  expect(rows()[empty.id]).toMatchObject({ runModel: null, runEffort: null })
+
+  expect(store.finishRun(runId, 'waiting', { state: 'waiting', summary: 'Waiting for input' }, 'waiting')).toBe(true)
+  expect(store.getTicket(ticket.id)?.currentRunId).toBeUndefined()
+  expect(rows()[ticket.id]).toMatchObject({ runModel: 'first-model', runEffort: 'max' })
+
+  const continuation = store.appendInput(ticket.id, { requestId: 'follow-up', text: 'Continue' })
+  if (continuation.status !== 200 || !continuation.queued) throw new Error('Expected a queued continuation')
+  const nextRunId = store.beginRun(continuation.queued, 'test-host')!
+  expect(store.updateRun(nextRunId, { model: 'next-model', effort: null })).toBe(true)
+  expect(rows()[ticket.id]).toMatchObject({ runModel: 'next-model', runEffort: null })
+})
+
+it('derives and prioritizes needs before pagination and tracks the report that was read', () => {
+  insert('old-blocked', { kind: 'ds' })
+  store.updateTicket('old-blocked', { state: 'blocked' })
+  store.appendReport('old-blocked', { state: 'blocked', summary: 'Historical block' })
+  insert('failed')
+  store.updateTicket('failed', { state: 'failed' })
+  const originalRun = block(insert('question', { kind: 'ds' }), 'Proceed?')
+  insert('ready')
+  store.updateTicket('ready', { state: 'ready' })
+  store.appendReport('ready', { state: 'ready', summary: 'First delivery' })
+  for (let i = 0; i < 45; i++) insert(`healthy-${i}`)
+
+  expect(store.queryTickets({ limit: 20 }).items.every(({ stage }) => stage === null)).toBe(true)
+  expect(store.queryTickets({ needs: true, limit: 20 })).toMatchObject({ total: 4, items: [
+    { id: 'question', stage: 'attention' }, { id: 'failed', stage: 'failedUnreviewed' },
+    { id: 'ready', stage: 'readyUnreviewed' }, { id: 'old-blocked', stage: 'blockedLegacy' },
+  ] })
+  expect(store.queryTickets({ needs: true, kind: 'ds', offset: 1, limit: 1 })).toMatchObject({
+    total: 2, items: [{ id: 'old-blocked', stage: 'blockedLegacy' }],
+  })
+  expect(store.queryTickets({ needs: true, state: 'blocked', q: 'historical' })).toMatchObject({
+    total: 1, items: [{ id: 'old-blocked', stage: 'blockedLegacy' }],
+  })
+  expect(store.latestReport('old-blocked')).toEqual({ state: 'blocked', summary: 'Historical block', legacy: true })
+  expect(store.pendingAttention('old-blocked')).toBeUndefined()
+  expect(store.answer('old-blocked', { attentionId: 'missing', requestId: 'legacy', answer: 'Yes' })).toEqual({ status: 404 })
+
+  const { attentionId } = store.pendingAttention('question')!
+  const answer = { attentionId, requestId: 'request', answer: 'Yes' }
+  expect(store.answer('question', answer)).toMatchObject({ status: 200, queued: { generation: 2, currentRunId: undefined } })
+  const { reportId } = store.latestReportView('ready')!
+  expect(store.markRead('ready', reportId)).toBe(200)
+  expect(store.markRead('ready', reportId)).toBe(200)
+  expect(store.queryTickets({ needs: true })).toMatchObject({ total: 2, items: [{ id: 'failed' }, { id: 'old-blocked' }] })
+  expect(store.queryTickets({ state: 'ready' })).toMatchObject({ total: 1, items: [{ id: 'ready', stage: null }] })
+
+  store.close()
+  store = new TicketStore(dbPath)
+  expect(store.queryTickets({ needs: true }).total).toBe(2)
+  store.appendReport('ready', { state: 'ready', summary: 'First delivery' })
+  expect(store.latestReportView('ready')?.reportId).not.toBe(reportId)
+  expect(store.markRead('ready', reportId)).toBe(409)
+  expect(store.queryTickets({ needs: true })).toMatchObject({
+    total: 3, items: [{ id: 'failed' }, { id: 'ready', stage: 'readyUnreviewed' }, { id: 'old-blocked' }],
+  })
+  expect(store.getRun(originalRun)?.outcome).toBe('blocked')
+})
+
+it('withdraws an older pending question and retains the answer attached to each run', () => {
+  const ticket = insert('repeat')
+  block(ticket, 'First question')
+  const first = store.pendingAttention(ticket.id)!
+  const nextQueued = store.updateTicket(ticket.id, { state: 'queued' })
+  block(nextQueued, 'Replacement question')
+  const second = store.pendingAttention(ticket.id)!
+  expect(second).toMatchObject({ question: 'Replacement question', options: ['Yes', 'No'] })
+  expect(store.answer(ticket.id, { attentionId: first.attentionId, requestId: 'old', answer: 'Yes' })).toEqual({ status: 409 })
+  expect(store.listAudit(ticket.id, 10)).toContainEqual(expect.objectContaining({
+    actor: 'host', action: 'withdrawn', detail: JSON.stringify({ attentionId: first.attentionId }),
+  }))
+  const firstAnswer = store.answer(ticket.id, { attentionId: second.attentionId, requestId: 'answer-1', answer: 'Yes' })
+  expect(firstAnswer.status).toBe(200)
+
+  const continuedRun = block(store.getTicket(ticket.id)!, 'Follow-up question')
+  expect(store.getRun(continuedRun)?.generation).toBe(3)
+  expect(store.answerForRun(continuedRun)).toEqual({ question: 'Replacement question', answer: 'Yes' })
+  const followUp = store.pendingAttention(ticket.id)!
+  store.answer(ticket.id, { attentionId: followUp.attentionId, requestId: 'answer-2', answer: 'No' })
+  const followUpRun = store.beginRun(store.getTicket(ticket.id)!, 'test-host')!
+  expect(store.getRun(followUpRun)?.generation).toBe(4)
+  expect(store.answerForRun(followUpRun)).toEqual({ question: 'Follow-up question', answer: 'No' })
+  expect(store.answerForRun(continuedRun)).toEqual({ question: 'Replacement question', answer: 'Yes' })
+})
+
+it.each(['cancelled', 'failed'] as const)('cannot revive a %s ticket with a known question', (state) => {
+  const ticket = insert('terminal')
+  block(ticket, 'Proceed?')
+  const pending = store.pendingAttention(ticket.id)!
+  store.updateTicket(ticket.id, { state })
+  expect(store.answer(ticket.id, { attentionId: pending.attentionId, requestId: 'terminal', answer: 'Yes' })).toEqual({ status: 409 })
+  expect(store.getTicket(ticket.id)).toMatchObject({ state, generation: 1 })
+})
+
+it('uses WAL and recovers running tickets once, preserving the external ID and recording an audit row', () => {
+  insert('running')
+  insert('queued')
+  store.updateTicket('running', { state: 'running', attempts: 1, externalId: 'previous-thread' })
+  expect(store.recoverLegacyRun('running')).toMatchObject({ id: 'running', state: 'queued', attempts: 1, externalId: 'previous-thread' })
+  expect(store.recoverLegacyRun('running')).toBeUndefined()
+  expect(store.getTicket('running')).toMatchObject({ state: 'queued', attempts: 1, externalId: 'previous-thread' })
+  expect(store.getTicket('queued')?.state).toBe('queued')
+  expect(store.latestReport('running')).toBeUndefined()
+  const reader = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    expect(reader.prepare('PRAGMA journal_mode').get()).toMatchObject({ journal_mode: 'wal' })
+    expect(reader.prepare("SELECT action, detail FROM audit WHERE action = 'recovered'").all())
+      .toEqual([{ action: 'recovered', detail: 'legacy: host restarted while running' }])
+  } finally {
+    reader.close()
+  }
+})
+
+it('adds execution and permission metadata to a legacy database and preserves existing data', () => {
+  insert('legacy')
+  store.updateTicket('legacy', { state: 'running', externalId: 'old-thread', attempts: 2 })
+  store.appendReport('legacy', { state: 'progress', summary: 'Preserved report' })
+  store.close()
+  const legacy = new DatabaseSync(dbPath)
+  try {
+    legacy.exec(`PRAGMA user_version = 0; ALTER TABLE reports DROP COLUMN run_id; ALTER TABLE reports DROP COLUMN generation;
+      DROP INDEX tickets_current_run; DROP TABLE attention; DROP TABLE runs; ALTER TABLE settings DROP COLUMN revision`)
+    for (const column of ['mode', 'fallback_from', 'write_scope', 'initiator_session', 'policy_revision', 'current_run_id', 'generation', 'last_read_report_id']) {
+      legacy.exec(`ALTER TABLE tickets DROP COLUMN ${column}`)
+    }
+  } finally {
+    legacy.close()
+  }
+
+  store = new TicketStore(dbPath)
+  expect(store.getTicket('legacy')).toMatchObject({ kind: 'codex', mode: 'implement', externalId: 'old-thread', fallbackFrom: undefined,
+    writeScope: undefined, initiatorSession: undefined, policyRevision: undefined, generation: 0, currentRunId: undefined })
+  expect(store.latestReportView('legacy')).toMatchObject({ runId: null, generation: null, report: { summary: 'Preserved report' } })
+  expect(store.listAudit('legacy', 1)[0].action).toBe('delegate')
+  const queued = store.recoverLegacyRun('legacy')!
+  const runId = store.beginRun(queued, 'test-host')!
+  expect(store.handoffRun(runId, 'test-host', { from: 'codex', to: 'agy', code: 'codex_error' }))
+    .toMatchObject({ generation: 2 })
+  store.close()
+
+  store = new TicketStore(dbPath)
+  expect(store.queryTickets({ kind: 'codex' }).total).toBe(0)
+  expect(store.queryTickets({ kind: 'agy' }).items).toMatchObject([{
+    id: 'legacy', kind: 'agy', fallbackFrom: 'codex', state: 'queued', attempts: 0, externalId: undefined,
+  }])
+  expect(store.fallbackCode('legacy')).toBe('codex_error')
+  expect(store.getTicket('legacy')?.mode).toBe('implement')
+})
+
+it('persists plan mode and read-only scope through retry, append and DB reopen', () => {
+  expect(() => insert('invalid', { kind: 'ds', mode: 'plan' })).toThrow('requires kind="codex"')
+  expect(store.getTicket('invalid')).toBeUndefined()
+  const scope = { kind: 'codex', mode: 'plan', writeScope: 'read-only' }
+  const ticket = insert('plan', { mode: 'plan', writeScope: 'workspace-write' })
+  expect(ticket).toMatchObject(scope)
+  const runId = store.beginRun(ticket, 'host')!
+  for (const to of ['agy', 'ds'] as const) {
+    expect(() => store.handoffRun(runId, 'host', { from: 'codex', to, code: 'timeout' }))
+      .toThrow('降级会放宽写权限')
+  }
+  expect(store.finishRun(runId, 'failed', { state: 'failed', summary: 'Timed out' }, 'Timed out')).toBe(true)
+  store.close()
+  store = new TicketStore(dbPath)
+  const retry = store.retryTicket(ticket.id, { requestId: 'retry-plan' })
+  expect(retry).toMatchObject({ status: 200, queued: scope })
+  if (retry.status !== 200 || !retry.queued) throw new Error('Missing queued retry')
+  const report = {
+    state: 'ready' as const, summary: 'Planned', plan: { goal: 'Goal', steps: ['Inspect'], files: [], risks: [], verification: [] },
+  }
+  expect(store.finishRun(store.beginRun(retry.queued, 'host')!, 'ready', report, report.summary)).toBe(true)
+  expect(store.latestReport(ticket.id)).toEqual(report)
+  expect(store.appendInput(ticket.id, { requestId: 'append-plan', text: 'Add verification' }))
+    .toMatchObject({ status: 200, queued: scope })
+})
+
+it('refuses a persisted read-only handoff in the store', () => {
+  const id = 'read-only'
+  store.createTicket({ id, kind: 'codex', title: id, brief: id, repo: dir, cwd: dir, branch: id, writeScope: 'read-only' })
+  const runId = store.beginRun(store.getTicket(id)!, 'test-host')!
+  store.updateRun(runId, { externalId: 'codex-thread' })
+  expect(() => store.handoffRun(runId, 'test-host', { from: 'codex', to: 'agy', code: 'provider_unavailable' }))
+    .toThrow('降级会放宽写权限')
+  expect(store.getTicket(id)).toMatchObject({ kind: 'codex', state: 'running', attempts: 1, externalId: 'codex-thread' })
+})
+
+it('migrates existing runs with unknown prompt and execution metadata and persists new metadata', () => {
+  const oldRunId = store.beginRun(insert('old'), 'test-host')!
+  const legacy = new DatabaseSync(dbPath)
+  try {
+    for (const column of ['prompt_version', 'prompt_fragments', 'package_version', 'prompt_revision', 'prompt_overrides',
+      'progress_summary', 'model', 'effort', 'model_source', 'effort_source']) {
+      legacy.exec(`ALTER TABLE runs DROP COLUMN ${column}`)
+    }
+    legacy.exec('PRAGMA user_version = 0; ALTER TABLE tickets DROP COLUMN model; ALTER TABLE tickets DROP COLUMN effort')
+  } finally {
+    legacy.close()
+  }
+  store.close()
+  store = new TicketStore(dbPath)
+  const unknown = { promptVersion: null, promptFragments: null, packageVersion: null, promptRevision: null, overrides: null,
+    model: null, effort: null, modelSource: null, effortSource: null }
+  expect(store.getRun(oldRunId)).toMatchObject({ ...unknown, ticketId: 'old' })
+  expect(store.getTicket('old')).toMatchObject({ model: undefined, effort: undefined })
+
+  const runId = store.beginRun(insert('new'), 'test-host')!
+  const metadata = {
+    promptVersion: '0123456789abcdef', promptFragments: ['base', 'recovery'], packageVersion: '0.2.6',
+    promptRevision: 2, overrides: ['boundary', 'team'] as ['boundary', 'team'],
+    model: 'new-model', effort: 'low' as const, modelSource: 'ticket' as const, effortSource: 'panel' as const,
+  }
+  expect(store.updateRun(runId, metadata)).toBe(true)
+  expect(store.updateRun(runId, { externalId: 'thread-new' })).toBe(true)
+  store.close()
+  store = new TicketStore(dbPath)
+  expect(store.getRun(runId)).toMatchObject({ ...metadata, externalId: 'thread-new' })
+  expect(store.getRun(oldRunId)).toMatchObject(unknown)
+})
+
+it('keeps existing prompt versions when adding override metadata to an older database', () => {
+  const runId = store.beginRun(insert('pre-overrides'), 'test-host')!
+  const metadata = { promptVersion: '0123456789abcdef', promptFragments: ['base'], packageVersion: '0.2.5' }
+  expect(store.updateRun(runId, metadata)).toBe(true)
+  store.close()
+  const legacy = new DatabaseSync(dbPath)
+  try {
+    legacy.exec('PRAGMA user_version = 0; ALTER TABLE runs DROP COLUMN prompt_revision; ALTER TABLE runs DROP COLUMN prompt_overrides')
+  } finally {
+    legacy.close()
+  }
+  store = new TicketStore(dbPath)
+  expect(store.getRun(runId)).toMatchObject({ ...metadata, promptRevision: null, overrides: null })
+})
+
+it('commits twenty writes across concurrent SQLite connections', async () => {
+  const url = new URL('../src/store/db.ts', import.meta.url).href
+  const writers = Array.from({ length: 4 }, (_, worker) => new Promise<void>((resolve, reject) => {
+    const writer = new Worker(`
+      const { workerData } = require('node:worker_threads')
+      void (async () => {
+        const { TicketStore } = await import(workerData.url)
+        const store = new TicketStore(workerData.dbPath)
+        try {
+          for (let i = 0; i < 5; i++) {
+            const id = workerData.worker + '-' + i
+            store.createTicket({ id, title: id, brief: id, kind: 'codex', repo: '/', cwd: '/', branch: id })
+          }
+        } finally { store.close() }
+      })().catch(error => { throw error })
+    `, { eval: true, workerData: { url, dbPath, worker } })
+    writer.once('error', reject)
+    writer.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`Writer exited with ${code}`)))
+  }))
+  const results = await Promise.allSettled(writers)
+  expect(results).toEqual(Array.from({ length: 4 }, () => ({ status: 'fulfilled', value: undefined })))
+  expect(store.listTickets()).toHaveLength(20)
+})

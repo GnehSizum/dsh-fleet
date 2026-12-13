@@ -1,0 +1,280 @@
+import { readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { delimiter, join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import type { AgentEvent, StartSpec } from '../src/executors/adapter.ts'
+import { CodexAdapter, codexResult, parseCodexLine } from '../src/executors/codex.ts'
+import { parseFinalReport } from '../src/reports/parse.ts'
+import { tempDir } from './support.ts'
+
+const ready = await readFile(new URL('./fixtures/codex/ready.jsonl', import.meta.url), 'utf8')
+const error = await readFile(new URL('./fixtures/codex/error.jsonl', import.meta.url), 'utf8')
+const planningReport = {
+  state: 'ready', summary: 'Plan ready',
+  plan: { goal: 'Improve dispatch', steps: ['List callers'], files: ['src/index.ts'], risks: [], verification: ['pnpm check'] },
+  question: null, next: null,
+}
+
+afterEach(() => vi.unstubAllEnvs())
+
+it('normalizes recorded JSONL messages and parses the full ready report', () => {
+  const events = ready.trimEnd().split('\n').map(parseCodexLine).filter((event) => event !== undefined)
+  expect(events.map(({ type }) => type)).toEqual(['started', 'message', 'usage'])
+  expect(events[0]).toEqual({ type: 'started', externalId: '019ab834-2299-7862-89a6-949a2b6da68a' })
+  expect(events[2]).toMatchObject({ type: 'usage', inputTokens: 29486, outputTokens: 95 })
+  if (events[1].type !== 'message') throw new Error('Missing agent message')
+  expect(codexResult(events[1].text)).toMatchObject({
+    ok: true,
+    report: { state: 'ready', summary: 'Created hello.txt', tests: [{ command: 'test -f hello.txt', exitCode: 0 }] },
+  })
+  expect(error.trimEnd().split('\n').map(parseCodexLine).filter(Boolean).at(-1))
+    .toEqual({ type: 'error', code: 'codex_error', message: 'Request failed', retryable: false })
+  expect(parseCodexLine('not a JSONL event')).toBeUndefined()
+})
+
+it('accepts a final fenced JSON report and describes invalid output without its contents', () => {
+  expect(codexResult('Done.\n```json\n{"state":"blocked","summary":"Need a decision","question":{"text":"Which option?","options":null}}\n```'))
+    .toMatchObject({ ok: true, report: { state: 'blocked', summary: 'Need a decision', question: { text: 'Which option?' } } })
+  expect(codexResult('a'.repeat(4_001))).toEqual({
+    ok: false, error: { code: 'invalid_report', message: 'Invalid Codex report: {"hasJson":false,"keys":[],"state":null,"length":4001}', retryable: false, category: 'task' },
+  })
+  expect(codexResult(JSON.stringify({ state: 'ready', summary: '长'.repeat(401) }))).toMatchObject({ ok: false })
+})
+
+it('accepts a waiting report without a question and rejects progress as a final Codex report', () => {
+  const waiting = { state: 'waiting', summary: 'Awaiting an external export' }
+  expect(parseFinalReport(`Checkpoint saved.\n${JSON.stringify({ ...waiting, question: null })}`)).toEqual(waiting)
+  expect(codexResult(JSON.stringify({ ...waiting, question: { text: 'Proceed?' } }))).toMatchObject({ ok: false })
+  expect(codexResult(JSON.stringify({ state: 'progress', summary: 'Working' })))
+    .toMatchObject({ ok: false, error: { code: 'invalid_report' } })
+})
+
+it.each([undefined, null, { text: '' }, { text: ' \t\n' }])('rejects a new blocked report with question %j', (question) => {
+  expect(codexResult(JSON.stringify({ state: 'blocked', summary: 'Need a decision', question })))
+    .toMatchObject({ ok: false, error: { code: 'invalid_report', category: 'task' } })
+})
+
+it('validates the complete planning contract and normalizes nullable fields', () => {
+  const { question, next, ...normalized } = planningReport
+  expect(codexResult(JSON.stringify(planningReport), undefined, 'plan'))
+    .toMatchObject({ ok: true, report: normalized })
+  const blocked = { ...planningReport, state: 'blocked', question: { text: 'Which API?', options: null } }
+  expect(codexResult(JSON.stringify(blocked), undefined, 'plan'))
+    .toMatchObject({ ok: true, report: { state: 'blocked', question: { text: 'Which API?' } } })
+  expect(codexResult(JSON.stringify({ ...planningReport, state: 'failed' }), undefined, 'plan'))
+    .toMatchObject({ ok: true, report: { state: 'failed' } })
+  for (const invalid of [
+    { ...planningReport, state: 'waiting' },
+    { ...planningReport, state: 'blocked' },
+    { ...planningReport, plan: undefined },
+    { ...planningReport, plan: { ...planningReport.plan, risks: undefined } },
+    { ...planningReport, plan: { ...planningReport.plan, extra: true } },
+    { ...planningReport, tests: null },
+    { ...planningReport, next: undefined },
+  ]) {
+    expect(codexResult(JSON.stringify(invalid), undefined, 'plan'))
+      .toMatchObject({ ok: false, error: { code: 'invalid_report' } })
+  }
+})
+
+async function fakeCodex(dir: string, source: string): Promise<void> {
+  await writeFile(join(dir, 'codex'), `#!${process.execPath}\n${source}`, { mode: 0o700 })
+  vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
+}
+
+function spec(cwd: string, onEvent: (event: AgentEvent) => void, timeoutMs = 5_000): StartSpec {
+  return { ticketId: 'id', mode: 'implement', cwd, prompt: 'Keep this\nexactly.', sandbox: 'workspace-write',
+    timeoutMs, signal: new AbortController().signal, onEvent }
+}
+
+it.each([false, true])('enforces read-only and writes the strict plan schema (resume=%s)', async (resume) => {
+  const dir = await tempDir('codex-plan')
+  try {
+    await fakeCodex(dir, `
+      import assert from 'node:assert/strict'
+      import fs from 'node:fs'
+      const args = process.argv.slice(2)
+      const option = (name) => args[args.indexOf(name) + 1]
+      assert.ok(!args.includes('--approve-for-me'))
+      assert.ok(args.includes('approval_policy="never"'))
+      if (${resume}) {
+        assert.deepEqual(args.slice(0, 3), ['exec', 'resume', 'plan-thread'])
+        assert.ok(args.includes('sandbox_mode="read-only"'))
+      } else {
+        assert.equal(option('-s'), 'read-only')
+      }
+      const schema = JSON.parse(fs.readFileSync(option('--output-schema')))
+      assert.equal(schema.additionalProperties, false)
+      assert.deepEqual(schema.properties.state.enum, ['ready', 'blocked', 'failed'])
+      assert.deepEqual(schema.required.sort(), ['next', 'plan', 'question', 'state', 'summary'])
+      assert.equal(schema.properties.plan.additionalProperties, false)
+      assert.deepEqual(schema.properties.plan.required.sort(), ['files', 'goal', 'risks', 'steps', 'verification'])
+      const question = schema.properties.question.anyOf.find((entry) => entry.type === 'object')
+      assert.equal(question.additionalProperties, false)
+      assert.deepEqual(question.required.sort(), ['options', 'text'])
+      assert.ok(question.properties.options.anyOf.some((entry) => entry.type === 'null'))
+      assert.ok(schema.properties.question.anyOf.some((entry) => entry.type === 'null'))
+      assert.ok(schema.properties.next.type.includes('null'))
+      fs.readFileSync(0, 'utf8')
+      fs.writeFileSync(option('-o'), ${JSON.stringify(JSON.stringify(planningReport))})
+    `)
+    const adapter = new CodexAdapter(join(dir, 'runs'))
+    const planSpec = { ...spec(dir, () => {}), mode: 'plan' as const, autoReview: true }
+    const handle = resume ? await adapter.resume(planSpec, 'plan-thread') : await adapter.start(planSpec)
+    const result = await handle.done
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, report: { plan: planningReport.plan } })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('passes the prompt on stdin, prefers the final-message file and removes run files', async () => {
+  const dir = await tempDir('codex')
+  try {
+    await fakeCodex(dir, `
+      import fs from 'node:fs'
+      const args = process.argv.slice(2)
+      const schema = JSON.parse(fs.readFileSync(args[args.indexOf('--output-schema') + 1]))
+      if (args.at(-1) !== '-' || schema.additionalProperties !== false || process.env.DSH_FLEET_TEST_SECRET) process.exit(2)
+      const input = fs.readFileSync(0, 'utf8')
+      process.stdout.write(${JSON.stringify(ready)})
+      fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify({ state: 'ready', summary: input }))
+    `)
+    vi.stubEnv('DSH_FLEET_TEST_SECRET', 'fake-secret')
+    const events: AgentEvent[] = []
+    const adapter = new CodexAdapter(join(dir, 'runs'))
+    const handle = await adapter.start(spec(dir, (event) => events.push(event)))
+    const result = await handle.done
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, report: { summary: 'Keep this\nexactly.' } })
+    expect(handle.externalId).toBe('019ab834-2299-7862-89a6-949a2b6da68a')
+    expect(events.map(({ type }) => type)).toEqual(['spawned', 'started', 'message', 'usage'])
+    expect(events[0]).toMatchObject({ pid: expect.any(Number), pidStart: expect.stringMatching(/^\d+$/) })
+    expect(await readdir(join(dir, 'runs'))).toEqual([])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('emits progress from intermediate JSONL messages and returns waiting from the final-message file', async () => {
+  const dir = await tempDir('codex-progress')
+  try {
+    await fakeCodex(dir, `
+      import assert from 'node:assert/strict'
+      import fs from 'node:fs'
+      const args = process.argv.slice(2)
+      const schema = JSON.parse(fs.readFileSync(args[args.indexOf('--output-schema') + 1]))
+      assert.ok(schema.properties.state.enum.includes('waiting'))
+      assert.ok(!schema.properties.state.enum.includes('progress'))
+      fs.readFileSync(0, 'utf8')
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-progress' }))
+      for (const text of [JSON.stringify({ state: 'progress', summary: 'Checkpoint saved' }), '{"state":"progress"}',
+        JSON.stringify({ state: 'ready', summary: 'Ignore this stream result' })]) {
+        console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }))
+      }
+      fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify({ state: 'waiting', summary: 'Awaiting export', question: null }))
+    `)
+    const events: AgentEvent[] = []
+    const handle = await new CodexAdapter(join(dir, 'runs')).start(spec(dir, (event) => events.push(event)))
+    expect(await handle.done).toMatchObject({ ok: true, report: { state: 'waiting', summary: 'Awaiting export' } })
+    expect(events.filter(({ type }) => type === 'progress')).toEqual([
+      { type: 'progress', report: { state: 'progress', summary: 'Checkpoint saved' } },
+    ])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  { type: 'turn.failed', error: { message: "The 'fleet-fixture' model is not supported." } },
+  { type: 'turn.failed', error: { code: 'unsupported_model', message: 'Request rejected' } },
+  { type: 'error', code: 'model_not_found', message: 'Request rejected' },
+])('classifies Codex model diagnostics as configuration errors (%j)', async (frame) => {
+  const dir = await tempDir('codex-model')
+  try {
+    await fakeCodex(dir, `
+      console.log(${JSON.stringify(JSON.stringify(frame))})
+      process.exitCode = 1
+    `)
+    const handle = await new CodexAdapter(join(dir, 'runs')).start(spec(dir, () => {}))
+    expect(await handle.done).toEqual({ ok: false, error: {
+      code: 'model_unavailable', category: 'config', retryable: false,
+      message: 'Codex 模型不可用，请检查 Fleet 的 Codex 模型配置及账号权限。',
+    } })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('resumes the saved thread in the supplied cwd and recognizes a missing thread', async () => {
+  const dir = await tempDir('codex-resume')
+  const threadId = '019ab834-2299-7862-89a6-949a2b6da68a'
+  try {
+    await fakeCodex(dir, `
+      import assert from 'node:assert/strict'
+      import fs from 'node:fs'
+      const args = process.argv.slice(2)
+      if (args[2] === ${JSON.stringify(threadId)}) {
+        assert.deepEqual(args.splice(9, 4), ['-c', 'model_reasoning_effort=ultra', '--model', 'ticket-codex'])
+      }
+      const [exec, resume, id, json, skip, sandboxFlag, sandbox, approvalFlag, approval,
+        outputFlag, last, schemaFlag, schema, stdin] = args
+      assert.deepEqual([exec, resume, json, skip, sandboxFlag, sandbox, approvalFlag, approval,
+        outputFlag, schemaFlag, stdin, args.length],
+        ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', 'sandbox_mode="workspace-write"',
+          '-c', 'approval_policy="never"', '-o', '--output-schema', '-', 14])
+      assert.equal(process.cwd(), ${JSON.stringify(dir)})
+      assert.equal(JSON.parse(fs.readFileSync(schema)).additionalProperties, false)
+      const input = fs.readFileSync(0, 'utf8')
+      if (id === 'list-turns') {
+        console.error('list_turns is not supported yet (-32601)')
+        process.exit(1)
+      }
+      if (id === 'broken-config') {
+        console.error('Session storage not found: invalid configuration')
+        process.exit(1)
+      }
+      if (id !== ${JSON.stringify(threadId)}) {
+        console.error('No saved session found with ID ' + id)
+        process.exit(1)
+      }
+      process.stdout.write(${JSON.stringify(ready)})
+      fs.writeFileSync(last, JSON.stringify({ state: 'ready', summary: input }))
+    `)
+    const adapter = new CodexAdapter(join(dir, 'runs'))
+    const handle = await adapter.resume({ ...spec(dir, () => {}), model: 'ticket-codex', effort: 'ultra' }, threadId)
+    expect(await handle.done).toMatchObject({ ok: true, report: { summary: 'Keep this\nexactly.' } })
+    expect(handle.externalId).toBe(threadId)
+    const missing = await adapter.resume(spec(dir, () => {}), 'missing-id')
+    expect(await missing.done).toMatchObject({ ok: false, error: { code: 'resume_unavailable', category: 'resume-unavailable', retryable: false } })
+    const unsupported = await adapter.resume(spec(dir, () => {}), 'list-turns')
+    expect(await unsupported.done).toMatchObject({ ok: false, error: { code: 'resume_unavailable', category: 'resume-unavailable', retryable: false } })
+    const broken = await adapter.resume(spec(dir, () => {}), 'broken-config')
+    expect(await broken.done).toEqual({ ok: false, error: {
+      code: 'codex_error', message: 'Session storage not found: invalid configuration', retryable: false,
+    } })
+    expect(await readdir(join(dir, 'runs'))).toEqual([])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('cancels and times out a local stand-in process', async () => {
+  const dir = await tempDir('codex-stop')
+  try {
+    await fakeCodex(dir, `
+      process.on('SIGTERM', () => process.exit(0))
+      process.stdout.write(${JSON.stringify(ready.split('\n')[0] + '\n')})
+      setInterval(() => {}, 1000)
+    `)
+    const adapter = new CodexAdapter(join(dir, 'runs'))
+    const started = Promise.withResolvers<void>()
+    const handle = await adapter.start(spec(dir, () => started.resolve()))
+    await Promise.race([started.promise, handle.done])
+    await handle.cancel('test cancelled')
+    expect(await handle.done).toEqual({ ok: false, error: { code: 'cancelled', message: 'test cancelled', retryable: false, category: 'cancelled' } })
+    const timed = await adapter.start(spec(dir, () => {}, 100))
+    expect(await timed.done).toMatchObject({ ok: false, error: { code: 'timeout', retryable: false, category: 'timeout', processStopped: true } })
+    expect(await readdir(join(dir, 'runs'))).toEqual([])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 10_000)

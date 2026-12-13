@@ -1,0 +1,667 @@
+import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
+import { builtInModels, type DeploymentConfig } from '../deployment.ts'
+import type { AgentAdapter, AgentKind } from '../executors/adapter.ts'
+import { AgyAdapter } from '../executors/agy.ts'
+import { CodexAdapter } from '../executors/codex.ts'
+import { DsAdapter, DsBindingError } from '../executors/ds.ts'
+import type { FleetHealth } from '../health.ts'
+import type { JudgeSettings, JudgeSettingsUpdate, JudgeSettingsView } from '../judge-settings.ts'
+import type {
+  ModelDefaults, ModelOverrides, ModelSettings, ModelSettingsUpdate, ModelSettingsView, SessionModelSettingsView,
+} from '../model-settings.ts'
+import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
+import { TicketStore, type AnswerRequest, type ContinuationResult, type Ticket, type TicketQuery } from '../store/db.ts'
+import type { AppendInputRequest } from '../ticket-input.ts'
+import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
+import { savedControlSchema, type FleetControlUpdate, type FleetLimits } from './control.ts'
+import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
+import { DshHost, type AgentPresets, type SessionController, type SessionQuery } from './ds-host.ts'
+import { createExternalRuns } from './external-runs.ts'
+import { assessHealth, probeExecutors } from './health.ts'
+import { fleetRoute } from './http.ts'
+import { Judge, type ToolJudge } from './judge.ts'
+import { judgeSettingsUpdateSchema } from './judge-settings.ts'
+import { createModelCatalog } from './model-catalog.ts'
+import { collectModelSuggestions, resolveExecutionConfig, savedModelOverridesSchema, savedModelsSchema, updateModelGroups } from './model-settings.ts'
+import { defaultSections, defaultVersions } from './prompt.ts'
+import { savedPromptSchema } from './prompt-settings.ts'
+import { createQuotaService } from './quota.ts'
+import { redact } from './redact.ts'
+import { Reviewer, reviewerSessionId } from './reviewer.ts'
+import { Scheduler, type AdapterDefaults } from './scheduler.ts'
+import { service } from './service.ts'
+import { attachTools, type Delegation } from './tools.ts'
+import { TraceStore, type TraceEntry } from './trace.ts'
+
+const controlKey = 'fleet.control'
+const judgeKey = 'fleet.judge'
+const promptKey = 'fleet.prompt'
+const modelsKey = 'fleet.models'
+const recentModelRunLimit = 100
+
+function promptView(settings: PromptSettings): PromptSettingsView {
+  return {
+    settings, defaults: { ...defaultSections, teamNotes: '' }, defaultVersions,
+    from: settings.boundary || settings.verification || settings.teamNotes?.trim() ? 'settings' : 'defaults',
+  }
+}
+
+function fallbackLabel(kind: AgentKind, from: AgentKind): string {
+  return `${kind}（from ${from}）`
+}
+
+export class FleetRuntime {
+  readonly quota = createQuotaService()
+  readonly externalRuns = createExternalRuns(() => this.store.activeRunProcesses())
+  private readonly store: TicketStore
+  private readonly worktrees: WorktreeManager
+  private readonly scheduler: Scheduler
+  private readonly traces: TraceStore
+  private readonly dsHost: DshHost
+  private readonly reviewer: Reviewer
+  private readonly cleanup = new AbortController()
+  private readonly deliveries?: ResultDeliveryQueue
+  private readonly configuredModels: ModelOverrides
+  private readonly modelDefaults: ModelDefaults
+  private judge: Judge
+  private judgeRevision: number
+  private readonly judgeDefaults: JudgeSettings
+  private judgeOverrides: JudgeSettingsUpdate = {}
+  private activeJudgeSettings: JudgeSettings
+
+  constructor(private readonly ctx: Context, config: DeploymentConfig, private readonly probe = probeExecutors(),
+    readonly modelCatalog = createModelCatalog(ctx, config.ds.provider)) {
+    const { stateDir, maxConcurrent, pools, timeoutMs, baseRef, fallback, deliver, codex, agy, ds } = config
+    this.configuredModels = { codex: { model: codex.model }, agy: { model: agy.model }, ds: { model: ds.model } }
+    const agyModel = agy.model ?? builtInModels.agy
+    const dsModel = ds.model ?? builtInModels.ds
+    this.modelDefaults = {
+      codex: { model: codex.model ?? builtInModels.codex, effort: codex.effort },
+      agy: { model: agyModel },
+      ds: { model: dsModel, effort: ds.reasoningEffort },
+    }
+    if (codex.autoReview && codex.sandbox === 'read-only') {
+      throw new Error('codex.sandbox=read-only requires codex.autoReview=false')
+    }
+    this.worktrees = new WorktreeManager(stateDir, baseRef)
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+    const notify = deliver.enabled && deliver.mode !== 'panel'
+    this.store = new TicketStore(join(stateDir, 'fleet.sqlite'), notify
+      ? (ticket, runKey, report) => deliveryForResult(ticket, runKey, report, deliver.mode) : undefined)
+    if (notify) this.deliveries = new ResultDeliveryQueue(ctx, this.store, this.cleanup.signal, deliver.mode)
+    this.traces = new TraceStore(stateDir)
+    const audit = this.store.appendAudit.bind(this.store)
+    const { l3, ...l2 } = config.judge
+    this.judgeDefaults = { ...l2, l3Enabled: l3.enabled, l3TimeoutMs: l3.timeoutMs }
+    this.migrateJudgeSettings()
+    const saved = this.store.getVersionedSetting(judgeKey)
+    this.judgeRevision = saved.revision
+    this.judgeOverrides = this.readJudgeOverrides(saved.value)
+    this.activeJudgeSettings = { ...this.judgeDefaults, ...this.judgeOverrides }
+    this.judge = new Judge(ctx, this.activeJudgeSettings, audit, saved.revision)
+    this.reviewer = new Reviewer(ctx, stateDir, {
+      enabled: this.activeJudgeSettings.l3Enabled, timeoutMs: this.activeJudgeSettings.l3TimeoutMs,
+    }, audit)
+    const judge: ToolJudge = {
+      review: (...args) => {
+        this.refreshJudge()
+        return this.judge.review(...args)
+      },
+      currentRevision: () => this.store.getVersionedSetting(judgeKey).revision,
+    }
+    this.dsHost = new DshHost(ctx, { ...ds, model: dsModel }, audit, judge, this.reviewer, (runId) => {
+      const run = this.store.getRun(runId)
+      return !!run && run.finishedAt === null
+    })
+    const adapters = new Map<AgentKind, AgentAdapter>([
+      ['codex', new CodexAdapter(join(stateDir, 'tmp'))],
+      ['agy', new AgyAdapter(this.store, undefined, judge, this.reviewer)],
+      ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
+    ])
+    this.scheduler = new Scheduler(this.store, adapters, {
+      maxConcurrent, pools, fallback, modelCatalog: this.modelCatalog,
+      promptSettings: () => this.readPromptSettings(this.store.getVersionedSetting(promptKey)),
+      modelSettings: () => this.readModelSettings(this.store.getVersionedSetting(modelsKey)),
+      sessionModelSettings: (id) => this.readSessionModelOverrides(this.store.getSessionModels(id).value),
+      trace: (id, entry) => this.recordTrace(id, entry),
+      flushDeliveries: this.deliveries && (() => { void this.deliveries?.flushDeliveries() }),
+      onTicketError: (id, operation, error) => this.ctx.logger.error('Could not %s fleet ticket %s: %s', operation, id, redact(String(error))),
+      defaults: new Map<AgentKind, AdapterDefaults>([
+        ['codex', { timeoutMs, ...codex }],
+        ['agy', { ...agy, model: agyModel, sandbox: 'workspace-write' }],
+        ['ds', { model: dsModel, effort: ds.reasoningEffort, timeoutMs, sandbox: 'workspace-write' }],
+      ]),
+      prepare: async (ticket, signal) => {
+        const { dir, branch } = await this.worktrees.create({
+          repo: ticket.repo, ticketId: ticket.id, slug: ticketSlug(ticket.title),
+        }, signal)
+        return { cwd: dir, branch }
+      },
+      artifacts: async ({ id, cwd }, signal, runId) => {
+        try {
+          const { status, stat } = await this.worktrees.diff({ dir: cwd }, signal)
+          const dir = join(stateDir, 'reports')
+          await mkdir(dir, { recursive: true, mode: 0o700 })
+          const path = join(dir, `${id}.${runId}.diff.txt`)
+          await writeFile(path, `git status --porcelain\n${status}\ngit diff --stat\n${stat}`, { signal, mode: 0o600 })
+          return [{ path, kind: 'diff' }]
+        } catch (error) {
+          signal.throwIfAborted()
+          this.ctx.logger.warn('Failed to collect Git diff for ticket %s: %s', id, redact(String(error)))
+        }
+      },
+    })
+    const savedControl = this.store.getSetting(controlKey)
+    if (savedControl !== undefined) {
+      try {
+        this.applyControl(savedControlSchema.parse(JSON.parse(savedControl)))
+      } catch {
+        this.ctx.logger.warn('Invalid saved Fleet control settings; using profile defaults')
+      }
+    }
+  }
+
+  mount(): void {
+    const attached = new Map<Agent, () => void>()
+    const pending = new Set<Agent>()
+    const { cleanup, deliveries } = this
+    const deliveryTimer = deliveries && setInterval(() => { void deliveries.flushDeliveries() }, 5_000).unref()
+    let recovery: Promise<void> | undefined
+    let unregisterHttp: (() => void) | undefined
+    const attach = (agent: Agent) => {
+      const header = agent.session?.header
+      if (header) pending.delete(agent)
+      else if (!pending.has(agent)) {
+        this.ctx.logger.warn('Skipping Fleet tool registration for agent %s without a session header', agent.id)
+        pending.add(agent)
+      }
+      if (agent.id === reviewerSessionId) {
+        this.reviewer.restrict(agent)
+        return
+      }
+      if (agent.id.startsWith('fleet-') || header?.id?.startsWith('fleet-')) {
+        // DSH can replace an agent when it compacts or reloads the same session.
+        try {
+          const ticket = this.store.getTicket(agent.id.slice('fleet-'.length))
+          if (ticket?.kind !== 'ds') throw new DsBindingError()
+          this.dsHost.guardWorker(agent, ticket.cwd, `fleet-${ticket.id}`)
+        } catch {
+          this.dsHost.denyWorker(agent)
+          this.ctx.logger.error('DS worker binding failed for %s; all tools denied', agent.id)
+        }
+        return
+      }
+      if (!header) return
+      if (header.parentSession || header.origin === 'subagent') return
+      if (!attached.has(agent)) attached.set(agent, attachTools(agent, this))
+    }
+    const attachExisting = () => {
+      for (const agent of this.ctx.agents.list?.() ?? []) {
+        try {
+          attach(agent)
+        } catch (error) {
+          this.ctx.logger.warn('Could not attach fleet tools to an existing agent: %s', redact(String(error)))
+        }
+      }
+    }
+    this.ctx.effect(() => async () => {
+      cleanup.abort()
+      clearInterval(deliveryTimer)
+      try {
+        unregisterHttp?.()
+        for (const detach of attached.values()) detach()
+      } finally {
+        try {
+          await recovery
+          await this.scheduler.close()
+        } finally {
+          this.dsHost.dispose()
+          this.store.close()
+        }
+      }
+    })
+
+    try {
+      this.ctx.on('agent/created', ({ agent }) => {
+        attach(agent)
+        for (const candidate of pending) {
+          if (candidate.session?.header) attach(candidate)
+        }
+        return undefined
+      })
+      this.ctx.on('agent/disposed', ({ agent }) => {
+        pending.delete(agent)
+        this.dsHost.detachGuard(agent)
+        attached.get(agent)?.()
+        attached.delete(agent)
+      })
+    } catch (error) {
+      this.ctx.logger.warn('Fleet agent hooks unavailable; trying existing agents: %s', redact(String(error)))
+    }
+    attachExisting()
+    if (typeof this.ctx.inject === 'function') {
+      this.ctx.inject(['sessionQuery'], (child) => {
+        this.dsHost.setRecoveryQuery(service<SessionQuery>(child, 'sessionQuery'))
+        child.effect(() => () => this.dsHost.setRecoveryQuery(undefined))
+      })
+      this.ctx.inject(['agentPresets'], (child) => {
+        this.dsHost.setAgentPresets(service<AgentPresets>(child, 'agentPresets'))
+        child.effect(() => () => this.dsHost.setAgentPresets(undefined))
+      })
+    }
+    const cleanWorkers = () => {
+      if (cleanup.signal.aborted) return
+      void this.dsHost.cleanupLegacy(this.store.listTickets({ kind: 'ds' }), cleanup.signal).catch((error) => {
+        if (!cleanup.signal.aborted) this.ctx.logger.warn('Could not clean up legacy DS sessions: %s', redact(String(error)))
+      })
+    }
+    const dispatch = () => {
+      if (cleanup.signal.aborted) return
+      for (const ticket of this.store.listTickets({ state: 'queued' })) this.enqueue(ticket)
+      if (typeof this.ctx.inject === 'function') this.ctx.inject(['workspaceRegistry', 'sessionQuery'], cleanWorkers)
+      else cleanWorkers()
+    }
+    if (this.store.listTickets({ state: 'running' }).length || this.store.listBlockedForRecheck().length) {
+      recovery = this.scheduler.recover(cleanup.signal).then((count) => {
+        if (count) this.ctx.logger.info('Reconciled %d interrupted fleet ticket(s)', count)
+      }).catch((error) => this.ctx.logger.error('Could not recover Fleet tickets: %s', redact(String(error))))
+        .finally(dispatch)
+        .catch((error) => this.ctx.logger.error('Could not load Fleet queue: %s', redact(String(error))))
+    } else dispatch()
+    try {
+      // Scoped optional inject: `ctx.get` cannot see a service the plugin did not inject, and a hard
+      // inject would leave the whole plugin pending on profiles without a Web server (headless).
+      const inject = (this.ctx as unknown as { inject?: (deps: string[], setup: (child: unknown) => void) => unknown }).inject
+      if (typeof inject === 'function') {
+        this.ctx.inject(['webServer'], (child) => {
+          const webServer = (child as unknown as { webServer: WebServer }).webServer
+          unregisterHttp = webServer.register(fleetRoute(webServer, this))
+          child.effect(() => () => { unregisterHttp?.(); unregisterHttp = undefined })
+        })
+      } else {
+        // Test hosts and minimal embeddings without `inject` still expose the service directly.
+        const webServer = service<WebServer>(this.ctx, 'webServer')
+        if (webServer) unregisterHttp = webServer.register(fleetRoute(webServer, this))
+      }
+    } catch (error) {
+      this.ctx.logger.warn('Could not register Fleet panel routes: %s', redact(String(error)))
+    }
+    void deliveries?.flushDeliveries()
+  }
+
+  private enqueue(ticket: Ticket): void {
+    const logError = (error: unknown) => {
+      this.ctx.logger.error('Could not persist fleet ticket %s result: %s', ticket.id, redact(String(error)))
+    }
+    try {
+      void this.scheduler.enqueue(ticket).catch(logError)
+    } catch (error) {
+      logError(error)
+    }
+  }
+
+  private recordTrace(ticketId: string, entry: TraceEntry): void {
+    try {
+      this.traces.append(ticketId, entry)
+    } catch (error) {
+      this.ctx.logger.warn('Could not append fleet trace for %s: %s', ticketId, redact(String(error)))
+    }
+  }
+
+  delegate({ brief, kind, mode = 'implement', repo, title, note, model, effort }: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } {
+    signal.throwIfAborted()
+    const id = randomUUID()
+    title ??= brief.trim().split(/\r?\n/, 1)[0].slice(0, 80)
+    const { dir, branch } = this.worktrees.location({ ticketId: id, slug: ticketSlug(title) })
+    const ticket = this.store.createTicket({
+      id, title, brief, kind, mode, repo, cwd: dir, branch,
+      model: model?.trim(), effort: kind === 'agy' ? undefined : effort,
+      writeScope: this.scheduler.writeScope(kind, mode), initiatorSession, policyRevision: 0,
+    }, note)
+    this.recordTrace(id, { event: 'delegate', kind, mode, attempt: ticket.attempts })
+    if (kind === 'agy' && effort) {
+      this.recordTrace(id, { event: 'warning', message: 'effort ignored for agy', kind, attempt: ticket.attempts })
+    }
+    this.enqueue(ticket)
+    return { ticketId: id }
+  }
+
+  status({ ticketId, ...query }: TicketQuery & { ticketId?: string } = {}) {
+    const { items, total, running } = this.store.queryTickets(ticketId ? {} : query, ticketId)
+    return {
+      total,
+      ...(query.initiatorSession !== undefined && !ticketId && { running }),
+      tickets: items.map(({
+        id, title, kind, mode, fallbackFrom, state, stage, initiatorSession, createdAt, updatedAt, summary, runModel, runEffort,
+      }) => ({
+        id, title, kind, mode, state, stage, initiatorSession,
+        ...(fallbackFrom && { fallbackFrom, kindLabel: fallbackLabel(kind, fallbackFrom) }),
+        elapsedMs: (state === 'queued' || state === 'running' ? Date.now() : updatedAt) - createdAt,
+        summary, model: runModel, effort: runEffort,
+      })),
+    }
+  }
+
+  control(update: FleetControlUpdate = {}) {
+    const { codex, agy, ds } = update.pools ?? {}
+    if ([update.paused, update.maxConcurrent, codex, agy, ds].some((value) => value !== undefined)) {
+      const current = this.scheduler.load()
+      const settings = savedControlSchema.parse({
+        paused: update.paused ?? current.paused,
+        maxConcurrent: update.maxConcurrent ?? current.limits.maxConcurrent,
+        pools: {
+          codex: codex ?? current.limits.pools.codex,
+          agy: agy ?? current.limits.pools.agy,
+          ds: ds ?? current.limits.pools.ds,
+        },
+      })
+      this.store.setSetting(controlKey, JSON.stringify(settings))
+      this.applyControl(settings)
+    }
+    const { paused, limits, ...load } = this.scheduler.load()
+    return { paused, limits, load }
+  }
+
+  async health(): Promise<FleetHealth> {
+    const executors = await this.probe(() => !!service<SessionController>(this.ctx, 'sessionController'))
+    const checkedAt = Date.now()
+    return {
+      ...assessHealth(checkedAt, executors, this.scheduler.circuitState(checkedAt),
+        this.store.queuedHealth(), this.store.lastFailure(), this.store.deliveryHealth()),
+    }
+  }
+
+  private applyControl(settings: FleetLimits & { paused: boolean }): void {
+    // A combined pause and limit increase must not dispatch queued work.
+    if (settings.paused) this.scheduler.setPaused(true)
+    this.scheduler.setLimits(settings)
+    if (!settings.paused) this.scheduler.setPaused(false)
+  }
+
+  judgeSettings(): JudgeSettingsView {
+    this.refreshJudge()
+    return {
+      settings: this.activeJudgeSettings,
+      defaults: this.judgeDefaults,
+      from: Object.keys(this.judgeOverrides).length ? 'settings' : 'defaults',
+    }
+  }
+
+  updateJudgeSettings(update: JudgeSettingsUpdate): JudgeSettings {
+    const changes = Object.entries(judgeSettingsUpdateSchema.parse(update)).filter(([, value]) => value !== undefined)
+    if (!changes.length) {
+      this.refreshJudge()
+      return this.activeJudgeSettings
+    }
+    return this.applyJudgeSettings(Object.fromEntries(changes))
+  }
+
+  resetJudgeSettings(): JudgeSettings {
+    return this.applyJudgeSettings()
+  }
+
+  private readJudgeOverrides(value: string | undefined): JudgeSettingsUpdate {
+    if (value === undefined) return {}
+    try {
+      return judgeSettingsUpdateSchema.parse(JSON.parse(value))
+    } catch {
+      this.ctx.logger.warn('Invalid saved Fleet judge settings; using profile defaults')
+      return {}
+    }
+  }
+
+  private migrateJudgeSettings(): void {
+    this.store.updateVersionedSetting(judgeKey, (value) => {
+      if (value === undefined) return
+      let overrides
+      try { overrides = JSON.parse(value) } catch { return }
+      if (overrides?.onUnavailable !== 'allow') return
+      return {
+        value: JSON.stringify({ ...overrides, onUnavailable: 'deny' }),
+        actor: 'host', action: 'judge.settings.migrate',
+        before: { onUnavailable: 'allow' }, after: { onUnavailable: 'deny' },
+      }
+    })
+  }
+
+  private applyJudgeSettings(changes?: JudgeSettingsUpdate): JudgeSettings {
+    this.store.updateVersionedSetting(judgeKey, (value) => {
+      const current = this.readJudgeOverrides(value)
+      if (!changes && !Object.keys(current).length) return
+      const overrides = changes ? { ...current, ...changes } : {}
+      return {
+        value: JSON.stringify(overrides), actor: 'panel', action: 'judge.settings',
+        before: { ...this.judgeDefaults, ...current }, after: { ...this.judgeDefaults, ...overrides },
+      }
+    })
+    this.refreshJudge()
+    return this.activeJudgeSettings
+  }
+
+  private refreshJudge(): void {
+    const { value, revision } = this.store.getVersionedSetting(judgeKey)
+    if (revision === this.judgeRevision) return
+    this.judgeRevision = revision
+    this.judgeOverrides = this.readJudgeOverrides(value)
+    this.activeJudgeSettings = { ...this.judgeDefaults, ...this.judgeOverrides }
+    const settings = this.activeJudgeSettings
+    this.judge = new Judge(this.ctx, settings, this.store.appendAudit.bind(this.store), revision)
+    this.reviewer.setConfig({ enabled: settings.l3Enabled, timeoutMs: settings.l3TimeoutMs })
+  }
+
+  private readPromptSettings({ value, revision }: { value?: string; revision: number }): PromptSettings {
+    if (value === undefined) return { revision }
+    try {
+      return { ...savedPromptSchema.parse(JSON.parse(value)), revision }
+    } catch {
+      this.ctx.logger.warn('Invalid saved Fleet prompt settings; using defaults')
+      return { revision }
+    }
+  }
+
+  promptSettings(): PromptSettingsView {
+    return promptView(this.readPromptSettings(this.store.getVersionedSetting(promptKey)))
+  }
+
+  private readModelSettings({ value, revision }: { value?: string; revision: number }): ModelSettings {
+    if (value !== undefined) {
+      try {
+        return { ...savedModelsSchema.parse(JSON.parse(value)), revision }
+      } catch {
+        this.ctx.logger.warn('Invalid saved Fleet model settings; using profile defaults')
+      }
+    }
+    return { revision }
+  }
+
+  private readSessionModelOverrides(value: string | undefined): ModelOverrides {
+    if (value !== undefined) {
+      try {
+        return savedModelOverridesSchema.parse(JSON.parse(value))
+      } catch {
+        this.ctx.logger.warn('Invalid saved Fleet session model settings; using inherited defaults')
+      }
+    }
+    return {}
+  }
+
+  private effectiveModels(panel: ModelOverrides, session?: ModelOverrides): ModelSettingsView['effective'] {
+    const defaults = this.modelDefaults
+    return {
+      codex: resolveExecutionConfig('codex', defaults.codex, panel.codex, session?.codex),
+      agy: resolveExecutionConfig('agy', defaults.agy, panel.agy, session?.agy),
+      ds: resolveExecutionConfig('ds', defaults.ds, panel.ds, session?.ds),
+    }
+  }
+
+  private *savedSessionModels(): Iterable<ModelOverrides> {
+    for (const value of this.store.listSessionModelSettings()) yield this.readSessionModelOverrides(value)
+  }
+
+  private modelSuggestions(panel: ModelOverrides): ModelSettingsView['suggestions'] {
+    return collectModelSuggestions(this.configuredModels, panel, this.savedSessionModels(),
+      this.store.recentRunModels(recentModelRunLimit))
+  }
+
+  private modelSettingsView(settings: ModelSettings): ModelSettingsView {
+    return {
+      settings, defaults: this.modelDefaults, revision: settings.revision, effective: this.effectiveModels(settings),
+      suggestions: this.modelSuggestions(settings), catalog: this.modelCatalog.current(), catalogStatus: this.modelCatalog.status(),
+    }
+  }
+
+  private sessionModelsView({ value, revision }: { value?: string; revision: number }): SessionModelSettingsView {
+    const { revision: _panelRevision, ...panel } = this.readModelSettings(this.store.getVersionedSetting(modelsKey))
+    const settings = this.readSessionModelOverrides(value)
+    return {
+      settings, revision, panel, defaults: this.modelDefaults, effective: this.effectiveModels(panel, settings),
+      suggestions: this.modelSuggestions(panel), catalog: this.modelCatalog.current(), catalogStatus: this.modelCatalog.status(),
+    }
+  }
+
+  sessionModelSettings(sessionId: string): SessionModelSettingsView {
+    return this.sessionModelsView(this.store.getSessionModels(sessionId))
+  }
+
+  updateSessionModelSettings(sessionId: string, { expectedRevision, ...changes }: ModelSettingsUpdate, reset = false) {
+    const saved = this.store.updateSessionModels(sessionId, (value, revision) => {
+      if (expectedRevision !== undefined && expectedRevision !== revision) return
+      return JSON.stringify(reset ? {} : updateModelGroups(this.readSessionModelOverrides(value), changes))
+    })
+    return saved.value !== undefined
+      ? { status: 200 as const, body: this.sessionModelsView(saved) }
+      : { status: 409 as const, body: { error: 'revision_conflict', revision: saved.revision } }
+  }
+
+  modelSettings(): ModelSettingsView {
+    return this.modelSettingsView(this.readModelSettings(this.store.getVersionedSetting(modelsKey)))
+  }
+
+  updateModelSettings({ expectedRevision, ...changes }: ModelSettingsUpdate) {
+    let revision = 0
+    const saved = this.store.updateVersionedSetting(modelsKey, (value, currentRevision) => {
+      revision = currentRevision
+      if (expectedRevision !== undefined && expectedRevision !== revision) return
+      const before = this.readModelSettings({ value, revision })
+      const after = { ...updateModelGroups(before, changes), revision: revision + 1 }
+      return { value: JSON.stringify(after), actor: 'panel', action: 'models.settings', before, after }
+    })
+    return saved
+      ? { status: 200 as const, body: this.modelSettingsView(this.readModelSettings(saved)) }
+      : { status: 409 as const, body: { error: 'revision_conflict', revision } }
+  }
+
+  updatePromptSettings({ expectedRevision, ...changes }: PromptSettingsUpdate, reset = false) {
+    let conflict: PromptSettingsConflict | undefined
+    const saved = this.store.updateVersionedSetting(promptKey, (value, revision) => {
+      if (expectedRevision !== undefined && expectedRevision !== revision) {
+        conflict = { error: 'revision_conflict', revision }
+        return
+      }
+      for (const section of promptSections) {
+        const override = changes[section]
+        if (override && override.baseVersion !== defaultVersions[section]) {
+          conflict = { error: 'stale_base', defaultVersion: defaultVersions[section] }
+          return
+        }
+      }
+      const before = this.readPromptSettings({ value, revision })
+      const after: PromptSettings = { ...(reset ? {} : before), revision: revision + 1 }
+      if (!reset) {
+        for (const section of promptSections) {
+          const override = changes[section]
+          if (override === null) delete after[section]
+          else if (override !== undefined) after[section] = override
+        }
+        if (changes.teamNotes !== undefined) {
+          if (changes.teamNotes?.trim()) after.teamNotes = changes.teamNotes
+          else delete after.teamNotes
+        }
+      }
+      return { value: JSON.stringify(after), actor: 'panel', action: 'prompt.settings', before, after }
+    })
+    if (conflict) return { status: 409 as const, body: conflict }
+    return { status: 200 as const, body: promptView(this.readPromptSettings(saved!)) }
+  }
+
+  collect(ticketId: string) {
+    const ticket = this.store.getTicket(ticketId)
+    const view = this.store.latestReportView(ticketId)
+    if (!ticket || !view) throw new Error(`No report for ticket ${ticketId}`)
+    return { ...view.report, mode: ticket.mode, reportId: view.reportId,
+      runId: view.runId, generation: view.generation }
+  }
+
+  trace(ticketId: string, limit?: number) {
+    return { events: this.store.getTicket(ticketId) ? this.traces.read(ticketId, limit) : [] }
+  }
+
+  detail(ticketId: string) {
+    const ticket = this.store.getTicket(ticketId)
+    if (!ticket) return
+    const attention = this.store.pendingAttention(ticketId)
+    const run = this.store.runForTicket(ticket)
+    const reportView = this.store.latestReportView(ticketId)
+    return {
+      ticket,
+      ...(run && {
+        promptVersion: run.promptVersion, promptFragments: run.promptFragments, packageVersion: run.packageVersion,
+        promptRevision: run.promptRevision, overrides: run.overrides,
+      }),
+      ...(run?.modelSource && { executionConfig: {
+        model: run.model, effort: run.effort, modelSource: run.modelSource, effortSource: run.effortSource,
+      } }),
+      ...(ticket.fallbackFrom && { kindLabel: fallbackLabel(ticket.kind, ticket.fallbackFrom) }),
+      report: reportView ? { ...reportView.report, runId: reportView.runId, generation: reportView.generation } : null,
+      reportId: reportView?.reportId ?? null,
+      delivery: this.store.latestDelivery(ticketId),
+      ...(ticket.state === 'running' && run?.progressSummary != null && { progressSummary: run.progressSummary }),
+      ...(attention && { attention }),
+      audit: this.store.listAudit(ticketId, 100),
+      trace: this.traces.read(ticketId),
+    }
+  }
+
+  answer(ticketId: string, body: AnswerRequest) {
+    const answer = this.store.answer(ticketId, body)
+    if (answer.status !== 200) return answer
+    if (answer.queued) this.enqueue(answer.queued)
+    return { status: 200 as const, result: answer.result }
+  }
+
+  retry(ticketId: string, requestId: string) {
+    return this.scheduleContinuation('retry', this.store.retryTicket(ticketId, { requestId }))
+  }
+
+  appendInput(ticketId: string, body: AppendInputRequest) {
+    return this.scheduleContinuation('input', this.store.appendInput(ticketId, body))
+  }
+
+  recheck(ticketId: string) {
+    return this.scheduler.recheck(ticketId)
+  }
+
+  private scheduleContinuation(event: 'retry' | 'input', continuation: ContinuationResult) {
+    if (continuation.status !== 200) return continuation
+    const { queued, result } = continuation
+    if (queued) {
+      this.recordTrace(queued.id, { event, kind: queued.kind, attempt: queued.attempts, generation: result.generation })
+      this.enqueue(queued)
+    }
+    return { status: 200 as const, result }
+  }
+
+  markRead(ticketId: string, reportId?: string) {
+    return this.store.markRead(ticketId, reportId)
+  }
+
+  async cancel(ticketId: string, reason: string): Promise<{ cancelled: boolean }> {
+    return { cancelled: await this.scheduler.cancel(ticketId, reason) }
+  }
+}
