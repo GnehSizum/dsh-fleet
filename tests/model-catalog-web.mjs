@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -63,6 +64,7 @@ const child = spawn(dsh, ['--profile', 'web', '--host', '127.0.0.1', '--port', '
 const exited = new Promise(resolve => child.once('close', resolve))
 const redact = value => String(value).replace(/([?&]token=)[^\s&"'<>]+/gi, '$1[redacted]')
 const diagnostics = []
+let browserTmp
 let context, page
 let phase = 'isolated DSH startup'
 
@@ -95,10 +97,11 @@ try {
   })
   const origin = new URL(url).origin
   phase = 'browser startup'
+  browserTmp = await mkdtemp(join(tmpdir(), 'fleet-'))
   context = await chromium.launchPersistentContext(join(run, 'browser'), {
     executablePath: process.env.FLEET_BROWSER, chromiumSandbox: false, headless: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai',
     viewport: { width: 1500, height: 1560 }, colorScheme: 'light', reducedMotion: 'reduce',
-    env: { ...env, NODE_OPTIONS: '', TMPDIR: '/proc/self/cwd/' + dirs.tmp.slice(root.length) },
+    env: { ...env, NODE_OPTIONS: '', TMPDIR: browserTmp },
     args: ['--disable-crash-reporter', '--disable-breakpad', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-sync', '--no-first-run'],
   })
   await context.route(url => url.origin !== origin, route => route.abort())
@@ -119,7 +122,8 @@ try {
   const panel = page.locator('main.fleet-panel')
   await panel.getByRole('tab', { name: '设置' }).click()
   const settings = panel.getByRole('region', { name: '模型默认值' })
-  const group = (editor, name) => editor.getByRole('group', { name, exact: true })
+  const names = { codex: 'Codex', agy: 'Antigravity', ds: 'DeepSeek' }
+  const group = (editor, name) => editor.getByRole('group', { name: names[name], exact: true })
   const model = (editor, kind) => group(editor, kind).getByRole('combobox', { name: '模型', exact: true })
   const efforts = (editor, kind) => group(editor, kind).getByLabel('推理强度', { exact: true })
   const effortValues = input => input.locator('option:not([hidden])').evaluateAll(options => options.map(option => option.value))
@@ -374,9 +378,13 @@ try {
   await page?.screenshot({ path: join(testRoot, 'debug.png'), timeout: 3_000 }).catch(() => {})
   process.exitCode = 1
 } finally {
-  await context?.close()
-  kill('SIGTERM')
-  if (await Promise.race([exited.then(() => false), delay(2_000, true, { ref: false })])) kill('SIGKILL')
-  await exited
-  await rm(run, { recursive: true, force: true })
+  try {
+    await context?.close()
+  } finally {
+    kill('SIGTERM')
+    if (await Promise.race([exited.then(() => false), delay(2_000, true, { ref: false })])) kill('SIGKILL')
+    await exited
+    if (browserTmp) await rm(browserTmp, { recursive: true, force: true })
+    await rm(run, { recursive: true, force: true })
+  }
 }

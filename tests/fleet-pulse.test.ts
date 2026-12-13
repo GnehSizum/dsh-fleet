@@ -1,5 +1,18 @@
 import { expect, it } from 'vitest'
-import { clusterConfig, clusterElapsed, clusterHue, clusterStatus, historicalReport } from '../src/client/fleet-pulse-state.ts'
+import { clusterConfig, clusterElapsed, clusterHue, clusterStatus, clusterVisibility, historicalReport } from '../src/client/fleet-pulse-state.ts'
+
+it('suppresses unsupported scans and keeps transient failures visible for retry', () => {
+  const scan = { state: 'unsupported', count: 0, checkedAt: 0, byKind: { codex: 0, agy: 0 } } as const
+  expect(clusterVisibility(0, scan, false)).toEqual({ visible: false, showExternal: false, unavailable: false })
+  expect(clusterVisibility(1, scan, false)).toEqual({ visible: true, showExternal: false, unavailable: false })
+  expect(clusterVisibility(0, { ...scan, state: 'ok' }, false).visible).toBe(false)
+  const live = { ...scan, state: 'ok', count: 1 } as const
+  expect(clusterVisibility(0, live, false)).toEqual({ visible: true, showExternal: true, unavailable: false })
+  const retry = { visible: true, showExternal: false, unavailable: true }
+  expect(clusterVisibility(0, { ...scan, state: 'unavailable' }, false)).toEqual(retry)
+  expect(clusterVisibility(0, live, true)).toEqual(retry)
+  expect(clusterVisibility(0, undefined, true)).toEqual(retry)
+})
 
 it('produces stable ticket hues with at least six distinct shades for six instances', () => {
   const ids = Array.from({ length: 6 }, (_, index) => `ee8f31a3-49c9-9ef0-00000000000${index}`)

@@ -21,7 +21,7 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-function insert(id: string, fields: Partial<Pick<Ticket, 'title' | 'kind' | 'mode' | 'writeScope' | 'initiatorSession'>> = {}) {
+function insert(id: string, fields: Partial<Pick<Ticket, 'title' | 'kind' | 'repo' | 'mode' | 'writeScope' | 'initiatorSession'>> = {}) {
   return store.createTicket({
     id, title: 'Example', brief: '\n 原始需求\n', kind: 'codex', repo: dir, cwd: join(dir, id), branch: `fleet/test-${id}`,
     ...fields,
@@ -108,6 +108,25 @@ it('creates, filters, updates and deletes a ticket with its reports', () => {
   expect(store.latestReport('a')).toBeUndefined()
   expect(store.listAudit('a', 1)).toEqual([])
   expect(store.deleteTicket('a')).toBe(false)
+})
+
+it('lists distinct repositories independently of filters and matches exact paths before pagination', () => {
+  expect(store.listRepos()).toEqual([])
+  const repo = '/work/代码 + 100%'
+  insert('first', { repo, initiatorSession: 'one' })
+  insert('second', { repo })
+  insert('nested', { repo: repo + '/nested', initiatorSession: 'two' })
+  insert('other', { repo: '/other' })
+  insert('executor', { repo, kind: 'ds' })
+  insert('title', { repo, title: 'Different' })
+  insert('state', { repo })
+  store.updateTicket('state', { state: 'done' })
+  expect(store.listRepos()).toEqual(['/other', repo, repo + '/nested'])
+  expect(store.listRepos('one')).toEqual([repo])
+  const query = { repo, state: 'open', kind: 'codex', q: 'example', limit: 1 } as const
+  expect(store.queryTickets(query)).toMatchObject({ total: 2, items: [{ id: 'second', repo }] })
+  expect(store.queryTickets({ ...query, offset: 1 })).toMatchObject({ total: 2, items: [{ id: 'first', repo }] })
+  expect(store.queryTickets({ ...query, repo: '/work' })).toMatchObject({ total: 0, items: [] })
 })
 
 it('filters tickets by state groups, exact state and executor', () => {

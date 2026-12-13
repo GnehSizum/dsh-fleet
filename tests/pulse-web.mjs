@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -108,6 +109,7 @@ const externalRequests = []
 const detailRequests = []
 const modelRequests = []
 const pageErrors = []
+let browserTmp
 let context, page
 let phase = 'isolated DSH startup'
 
@@ -116,10 +118,11 @@ try {
   await fixtureOperation('create-sessions', 'sessions-created')
   const origin = new URL(url).origin
   phase = 'isolated browser startup'
+  browserTmp = await mkdtemp(join(tmpdir(), 'fleet-'))
   context = await chromium.launchPersistentContext(join(run, 'browser'), {
     executablePath: process.env.FLEET_BROWSER, chromiumSandbox: false, headless: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai',
     viewport: { width: 1440, height: 900 }, colorScheme: 'light', reducedMotion: 'no-preference',
-    env: { ...env, NODE_OPTIONS: '', TMPDIR: '/proc/self/cwd/' + dirs.tmp.slice(root.length + 1) },
+    env: { ...env, NODE_OPTIONS: '', TMPDIR: browserTmp },
     args: ['--disable-crash-reporter', '--disable-breakpad', '--disable-dev-shm-usage', '--disable-sync', '--no-first-run'],
   })
   await context.route(url => url.origin !== origin, route => route.abort())
@@ -294,7 +297,7 @@ try {
   assert.equal(await external.getAttribute('title'), '直接调用 CLI 的运行，不在派工记录中')
   await cluster.getByText('工作中 0', { exact: true }).waitFor()
   assert.equal(await list.count(), 0)
-  await externalSummary.getByText('外部运行 1（Codex 1 · Agy 0）', { exact: true }).waitFor()
+  await externalSummary.getByText('外部运行 1（Codex 1 · Antigravity 0）', { exact: true }).waitFor()
   await toggle.click()
   const response = await context.request.get(origin + '/fleet/api/external', { headers: { 'x-fleet-request': '1' } })
   assert.equal(response.status(), 200)
@@ -330,7 +333,7 @@ try {
   await cluster.getByText('预览 50 / 共 73 张工单', { exact: true }).waitFor()
   assert.equal(await toggle.locator('.fleet-cluster-count').count(), 0)
   assert.ok(await list.evaluate(el => el.clientHeight < el.scrollHeight))
-  await externalSummary.getByText('外部运行 2（Codex 1 · Agy 1）', { exact: true }).waitFor()
+  await externalSummary.getByText('外部运行 2（Codex 1 · Antigravity 1）', { exact: true }).waitFor()
   await row('3f2a').getByText('gpt-5.4 · high', { exact: true }).waitFor()
   await row('817b').getByText('gemini-3.1-pro · 继承', { exact: true }).waitFor()
   await row('11ca').getByText('继承', { exact: true }).waitFor()
@@ -414,14 +417,17 @@ try {
 
   phase = 'desktop/mobile breakpoint and 390px reduced-motion single column'
   await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark', contrast: 'more' })
-  await page.setViewportSize({ width: 720, height: 844 })
+  await page.setViewportSize({ width: 1440, height: 844 })
   await toggle.click()
   await detail.getByRole('heading', { name: active.title }).waitFor()
   await columns()
   await fillsHeader()
-  await page.setViewportSize({ width: 719, height: 844 })
+  // Shrink just the component, leaving the browser at desktop width.
+  await cluster.evaluate(el => { el.style.inlineSize = '700px' })
   await detail.waitFor({ state: 'hidden' })
   await list.waitFor()
+  assert.equal(await cluster.evaluate(el => el.hasAttribute('data-narrow') && el.scrollWidth <= el.clientWidth), true)
+  await cluster.evaluate(el => { el.style.removeProperty('inline-size') })
   await cluster.getByRole('button', { name: '收起 Agent 集群' }).click()
   await page.setViewportSize({ width: 390, height: 844 })
   await clearsConversation()
@@ -471,6 +477,8 @@ try {
   assert.equal(await external.getAttribute('title'), '暂时无法检查外部运行')
   await row('3f2a').waitFor()
   failExternal = false
+  await cluster.getByRole('button', { name: '重试', exact: true }).click()
+  await external.getByText('外部 2', { exact: true }).waitFor()
 
   phase = 'external counts across sessions and back to zero'
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -501,6 +509,14 @@ try {
   await panel.waitFor()
   await panel.getByRole('region', { name: '工单详情' }).getByRole('heading', { name: active.title }).waitFor()
   assert.equal(await panel.getByRole('option', { name: /时间戳一致性/ }).count(), 0)
+  await page.waitForFunction(() => document.activeElement?.matches('.fleet-detail'))
+  await panel.evaluate(el => { el.style.inlineSize = '660px' })
+  const directBack = panel.getByRole('button', { name: '返回工单列表' })
+  await directBack.waitFor()
+  assert.equal(await panel.evaluate(el => el.scrollWidth <= el.clientWidth), true)
+  await directBack.click()
+  await page.waitForFunction(() => document.activeElement?.matches('.fleet-list [role="listbox"], .fleet-list'))
+  await panel.evaluate(el => { el.style.removeProperty('inline-size') })
   outsideCurrentPage = false
   await toggle.waitFor({ state: 'hidden' })
 
@@ -546,7 +562,14 @@ try {
   await page.waitForFunction(() => document.activeElement?.matches('.fleet-detail-back'))
   await firstScreen(back)
   await firstScreen(answer)
-  await detailView.getByRole('textbox', { name: '你的回答' }).fill('使用传感器时钟。')
+  const field = detailView.getByRole('textbox', { name: '你的回答' })
+  await detailView.getByRole('button', { name: '传感器时钟' }).press('Enter')
+  assert.equal(await field.evaluate(el => el === document.activeElement), true)
+  assert.equal(await field.inputValue(), '传感器时钟')
+  await field.press('End')
+  await field.press('Shift+Enter')
+  await field.pressSequentially('UTC')
+  assert.equal(await field.inputValue(), '传感器时钟\nUTC')
   assert.equal(await answer.isEnabled(), true)
   await back.click()
   assert.equal(await filter.inputValue(), '回放')
@@ -588,13 +611,17 @@ try {
   console.error(diagnostics, pageErrors)
   process.exitCode = 1
 } finally {
-  await context?.close()
-  function stop(signal) {
-    if (!child.pid) return
-    try { process.kill(-child.pid, signal) } catch (error) { if (error.code !== 'ESRCH') throw error }
+  try {
+    await context?.close()
+  } finally {
+    function stop(signal) {
+      if (!child.pid) return
+      try { process.kill(-child.pid, signal) } catch (error) { if (error.code !== 'ESRCH') throw error }
+    }
+    stop('SIGTERM')
+    if (await Promise.race([exited.then(() => false), delay(2_000, true, { ref: false })])) stop('SIGKILL')
+    await exited
+    if (browserTmp) await rm(browserTmp, { recursive: true, force: true })
+    await rm(run, { recursive: true, force: true })
   }
-  stop('SIGTERM')
-  if (await Promise.race([exited.then(() => false), delay(2_000, true, { ref: false })])) stop('SIGKILL')
-  await exited
-  await rm(run, { recursive: true, force: true })
 }

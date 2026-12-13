@@ -138,7 +138,8 @@ export class FleetRuntime {
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.scheduler = new Scheduler(this.store, adapters, {
-      maxConcurrent, pools, fallback, budget: config.budget, quota: this.quota, modelCatalog: this.modelCatalog,
+      maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency,
+      fallback, budget: config.budget, quota: this.quota, modelCatalog: this.modelCatalog,
       judgeRevision: () => this.store.getVersionedSetting(judgeKey).revision,
       promptSettings: () => this.readPromptSettings(this.store.getVersionedSetting(promptKey)),
       modelSettings: () => this.readModelSettings(this.store.getVersionedSetting(modelsKey)),
@@ -398,17 +399,18 @@ export class FleetRuntime {
     return ticket
   }
 
-  status({ ticketId, ...query }: TicketQuery & { ticketId?: string } = {}) {
+  status({ ticketId, includeRepos, ...query }: TicketQuery & { ticketId?: string; includeRepos?: true } = {}) {
     if (ticketId && query.initiatorSession !== undefined) this.scopedTicket(ticketId, query.initiatorSession)
     const { items, total, running } = this.store.queryTickets(query, ticketId)
     return {
       total,
+      ...(includeRepos && { repos: this.store.listRepos(query.initiatorSession) }),
       ...(query.initiatorSession !== undefined && !ticketId && { running }),
       tickets: items.map(({
-        id, title, kind, mode, fallbackFrom, state, stage, generation, currentRunId, initiatorSession, createdAt, updatedAt,
+        id, title, repo, kind, mode, fallbackFrom, state, stage, generation, currentRunId, initiatorSession, createdAt, updatedAt,
         startedAt, finishedAt, summary, runModel, runEffort, usage,
       }) => ({
-        id, title, kind, mode, state, stage, generation, currentRunId, initiatorSession,
+        id, title, repo, kind, mode, state, stage, generation, currentRunId, initiatorSession,
         ...(fallbackFrom && { fallbackFrom, kindLabel: fallbackLabel(kind, fallbackFrom) }),
         ...ticketTimes({ state, createdAt, updatedAt }, { startedAt, finishedAt }),
         summary, model: runModel, effort: runEffort, usage,

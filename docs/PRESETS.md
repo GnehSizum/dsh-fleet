@@ -1,12 +1,14 @@
 # Web 预设验收
 
-适用于 dsh-fleet `0.21.1`、DSH `0.3.0-rc.1` 和 Node.js 24。根会话决定 Fleet 工具的调用方式，worker 使用自己绑定的预设。下表列出验收条件。
+适用于 dsh-fleet `0.23.0`、DSH `0.3.0-rc.1` 和 Node.js 24。根会话决定 Fleet 工具的调用方式，worker 使用自己绑定的预设。下表汇总已有验收记录。fixture 在独立 DSH Web 宿主上模拟模型响应，live 使用真实 DeepSeek 模型执行 worker。两者均不覆盖浏览器界面。
 
-| 根会话预设 | 首轮请求与工具回传 | 新建 DS worker |
+| 根会话预设 | fixture 根会话验收（模拟） | live DS worker 验收（真实模型） |
 | --- | --- | --- |
-| `standard` | 六个 Fleet 原生工具可用，直接调用 `fleet_status` | 优先使用具备读写能力的 `standard` |
-| `ptc` | 六个 Fleet SDK 绑定可用，通过 `run_code` 调用 `fleet_status` | 同样优先使用 `standard`，不要求出现 `run_code` |
-| `minimal` | 六个 Fleet 原生工具可用，文件工具 `read`、`write`、`edit` 关闭 | 跳过缺少读写能力的预设 |
+| `standard` | 通过。六个 Fleet 原生工具可用，直接调用 `fleet_status` | 未验证 |
+| `ptc` | 通过。六个 Fleet SDK 绑定可用，通过 `run_code` 调用 `fleet_status` | 通过。fixture 根会话派工，真实 DS worker 执行 |
+| `minimal` | 通过。六个 Fleet 原生工具可用，文件工具 `read`、`write`、`edit` 关闭 | 未验证 |
+
+live PTC worker 验收中的 `ptc` 指根会话预设。该结果只覆盖这次派工时 worker 实际绑定的预设，其他 live 组合均未验证。浏览器矩阵（Pulse、模型目录、额度）未运行。
 
 每次新建 worker 都重新读取可用预设和插件组合。文档读取失败记为 `unknown`。优先选启用了 `tool-fs` 读写能力的 `standard`，其次选其他符合条件的原生预设。只有 PTC 可用时，采用受限 PTC 并记录原因。如果注册表中只有能力不足或无法核实的预设，停止创建。续跑沿用已有会话的实际预设，包括旧 PTC 会话。
 
@@ -20,7 +22,7 @@
 pnpm exec vitest run tests/ds-host.test.ts tests/ds.test.ts tests/scheduler.test.ts
 ```
 
-要验证真实 Web 宿主的根会话，将 `dsh` 放在 `PATH`，或通过 `DSH_BIN` 指定 DSH CLI 的 Node 入口。
+要复现根会话 fixture 验收，将 `dsh` 放在 `PATH`，或通过 `DSH_BIN` 指定 DSH CLI 的 Node 入口。
 
 ```sh
 pnpm build

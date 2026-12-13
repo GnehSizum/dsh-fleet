@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
@@ -74,6 +75,7 @@ function kill(signal) {
   try { process.kill(-child.pid, signal) } catch (error) { if (error.code !== 'ESRCH') throw error }
 }
 let phase = 'DSH startup'
+let browserTmp
 let context
 let page
 try {
@@ -90,10 +92,11 @@ try {
   })
   const origin = new URL(url).origin
   phase = 'Edge startup'
+  browserTmp = await mkdtemp(join(tmpdir(), 'fleet-'))
   context = await chromium.launchPersistentContext(join(run, 'browser'), {
     executablePath: process.env.FLEET_BROWSER, headless: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai',
     viewport: initialSize, colorScheme: scenario === 'warning' ? 'dark' : 'light', reducedMotion: 'reduce',
-    env: { ...env, NODE_OPTIONS: '', TMPDIR: '/proc/self/cwd/' + dirs.tmp.slice(root.length + 1) },
+    env: { ...env, NODE_OPTIONS: '', TMPDIR: browserTmp },
     args: ['--disable-crash-reporter', '--disable-breakpad', '--disable-dev-shm-usage', '--disable-sync', '--no-first-run'],
   })
   await context.route(url => url.origin !== origin, route => route.abort())
@@ -227,10 +230,14 @@ try {
   if (page) await page.screenshot({ path: join(testRoot, 'debug-' + scenario + '.png'), animations: 'disabled', timeout: 3000 }).catch(() => {})
   process.exitCode = 1
 } finally {
-  await context?.close()
-  kill('SIGTERM')
-  await Promise.race([exited, delay(2_000, undefined, { ref: false })])
-  kill('SIGKILL')
-  await exited
-  await rm(run, { recursive: true, force: true })
+  try {
+    await context?.close()
+  } finally {
+    kill('SIGTERM')
+    await Promise.race([exited, delay(2_000, undefined, { ref: false })])
+    kill('SIGKILL')
+    await exited
+    if (browserTmp) await rm(browserTmp, { recursive: true, force: true })
+    await rm(run, { recursive: true, force: true })
+  }
 }

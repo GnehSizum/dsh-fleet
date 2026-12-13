@@ -29,24 +29,26 @@ import {
 import type { AnswerRequest, PendingAttention, TicketStage, TicketState } from '../store/db.ts'
 import { maxInputLength, type AppendInputRequest, type RetryRequest } from '../ticket-input.ts'
 import {
-  adjacentPanelTab, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
-  initialTicketFilters, kinds, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketFiltersForTab, ticketQueryString,
-  ticketError, ticketOutcome, type TicketAction,
+  adjacentPanelTab, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
+  initialTicketFilters, isComposing, kinds, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
+  shouldSubmitAnswer, ticketError, ticketOutcome, type TicketAction,
   type LimitDraft, type PanelTab, type TicketFilters, type TicketFilterState,
 } from './control.ts'
 import { judgeNameFields, parseJudgeDraft, type JudgeDraft } from './judge-settings.ts'
+import { useNarrow } from './layout.ts'
 import { ModelInput } from './model-input.tsx'
 import {
   executionConfigFields, modelDraftConflict, modelEfforts, parseModelDraft, parseSessionModelDraft, retryPreview,
   type ModelDraft, type ModelParent, type SessionModelDraft,
 } from './model-settings.ts'
 import { AgentLogo, agentLogos } from './agent-logos.tsx'
+import { statusEn, statusLabel, statusZh } from './status.ts'
 import { panelStyles } from './panel-styles.ts'
 import { isStalePromptOverride, parsePromptDraft } from './prompt-settings.ts'
 import { decorateConversationTabs } from './conversation-tabs.ts'
 import { QuotaFooter, quotaEn, quotaZh } from './quota.tsx'
-import { FleetCluster, clusterEn, clusterStatusLabel, clusterZh } from './fleet-pulse.tsx'
-import { clusterConfig, clusterElapsed, clusterStatus, historicalReport } from './fleet-pulse-state.ts'
+import { FleetCluster, clusterEn, clusterZh } from './fleet-pulse.tsx'
+import { clusterConfig, clusterElapsed, clusterStatus, clusterVisibility, historicalReport } from './fleet-pulse-state.ts'
 import { PlanDetails, ticketModeLabel, ticketReportEn, ticketReportZh } from './ticket-report.tsx'
 
 const ns = 'dshFleet'
@@ -68,6 +70,7 @@ const sessionModelsApi = '/fleet/api/session/models'
 const healthApi = '/fleet/api/health'
 
 const zh = {
+  ...statusZh,
   ...quotaZh,
   ...clusterZh,
   ...ticketReportZh,
@@ -76,9 +79,10 @@ const zh = {
   noCatalogData: '能力未知，尚无可用目录。', noModelId: '能力未知，执行器将在启动时选择模型。',
   modelRetryConflict: '模型与推理档位不兼容，请按最新目录调整。',
   slots: '全局占用 {used}/{limit}，剩余 {free} 槽', queueCounts: '排队 {queued} · 退避 {backoff}',
-  queuePaused: '已暂停', queueCatalog: '等待模型目录', queueGlobal: '全局已满', queuePool: '{kind} 池已满',
+  selected: '已选中', queuePaused: '已暂停', queueCatalog: '等待模型目录', queueGlobal: '全局已满', queuePool: '{kind} 池已满',
   queueDispatch: '等待派工', transient: '临时错误',
-  limitsHint: '默认全局 4 槽，各池最多 2 槽。例如 Codex 和 DS 各占 2 槽时，Agy 也要等待。暂停或调低上限不会中断在途任务，只限制后续启动。',
+  limitsHint: '默认全局 4 槽，各池最多 2 槽。例如 Codex 和 DeepSeek 各占 2 槽时，Antigravity 也要等待。暂停或调低上限不会中断在途任务，只限制后续启动。',
+  repoLimitHint: '部署配置 schedule.repoConcurrency 默认为 0。设为正整数后，各仓库轮流派工，每个仓库最多同时运行该数量的工单。',
   backoffHint: '临时错误退避期间仍显示运行中，但会释放槽位，到期重新排队。熔断不终止在途任务，后续启动或重试会被拒绝，符合条件时可降级。',
   permissions: '权限摘要', scope: '派工上限', writable: '可写', readOnly: '只读', sandbox: '实际沙箱',
   toolPolicy: '工具策略（无独立沙箱保证）', tempRoots: '可写临时目录', noWrites: '不可写', executorManaged: '由执行器管理，范围未知',
@@ -91,8 +95,15 @@ const zh = {
   refresh: '刷新', loading: '加载中…', empty: '没有需要处理的工单', emptyAll: '没有匹配的工单',
   noTickets: '还没有工单', dispatchHelp: '如何派工', dispatchSteps: '在会话中描述任务并请助手派给 Codex、Antigravity 或 DeepSeek。派出后，工单会出现在这里。',
   clearFilters: '清除筛选', usageNotes: '使用说明',
+  filterRepo: '仓库', openSettings: '进入设置', copyExample: '复制只读规划示例', exampleCopyFailed: '复制失败，请选中示例手动复制。',
+  planIntro: '把示例中的路径换成仓库绝对路径，再发到 DSH 根会话。仓库至少需要一次提交。',
+  planExample: '请调用 fleet_delegate，指定 kind="codex"、mode="plan"、repo="/absolute/path/to/repo"、brief="只读分析项目结构，给出测试计划，不修改文件"，并返回工单 ID。',
+  checkGit: '在仓库内运行 git --version 和 git rev-parse --verify HEAD，确认 Git 可用且已有提交。',
+  checkExecutor: '只读规划仅支持 Codex。运行 codex --version 并确认已登录。使用 GitHub 功能时再检查 gh --version 和 gh auth status。',
+  checkPath: '从 macOS Finder 启动时，PATH 可能缺少 Homebrew 或 ~/.local/bin。用 command -v git codex 查找命令，再从能找到它们的终端启动 DSH。',
+  detected: '已检测到', undetected: '未检测到',
   emptyHelp: '新的待办会自动出现在这里。', emptyFilterHelp: '调整筛选或搜索条件后再查看。',
-  backToTickets: '返回工单列表', selectTicket: '从左侧选择一张工单', tickets: '工单', detail: '工单详情',
+  backToTickets: '返回工单列表', selectTicket: '请选择一张工单', tickets: '工单', detail: '工单详情',
   loadError: '无法加载任务数据。', noReport: '暂无报告', report: '报告', audit: '审计', trace: 'Trace',
   reportRun: '代次 {generation} · 运行 {runId}', error: '错误',
   noEvents: '暂无事件', cancel: '取消任务', cancelling: '正在取消…', cancelError: '无法取消任务，请刷新后检查运行状态。',
@@ -106,7 +117,7 @@ const zh = {
   recheckBlocked: '请确认旧运行结束后再核查。', recheckQueued: '已重新排队。',
   operationError: '服务端操作失败，请刷新确认是否已生效后再试。',
   accessError: '请从本机宿主页面重新打开派工。', ticketMissing: '工单已失效，请刷新工单列表。',
-  queued: '排队中', running: '运行中', waiting: '等待中', ready: '就绪', blocked: '阻塞',
+  queued: '排队中', running: '运行中', waiting: '等待输入', ready: '就绪', blocked: '阻塞',
   open: '进行中', progress: '进度', waitingInput: '等待后续输入', appendInput: '追加说明并继续',
   input: '追加说明', continuing: '正在提交…', continuationConflict: '当前状态不允许。请刷新详情后再试。',
   continuationError: '无法提交。可以重试。', continuationSaved: '第 {generation} 代已排队。',
@@ -120,7 +131,7 @@ const zh = {
   pauseDispatch: '暂停派工', resumeDispatch: '恢复派工', maxConcurrent: '全局并发', applyLimits: '应用',
   healthOk: '系统正常', healthDegraded: '系统异常',
   healthMissing: '{kind} 不可用，请检查 PATH', healthTimeout: '{kind} 版本探测超时，请检查 CLI',
-  healthProbeFailed: '{kind} 不可用，请检查 CLI', healthNoSession: 'ds 不可用，请检查宿主会话服务',
+  healthProbeFailed: '{kind} 不可用，请检查 CLI', healthNoSession: 'DeepSeek 不可用，请检查宿主会话服务',
   healthCircuit: '{kind} 暂停派工，请检查模型配置与连接', healthCircuitUntil: '暂停派工至 {until}',
   healthQueue: '最久排队 {wait}，查看进行中的工单', healthFailure: '最近失败 · {title}',
   healthDeliveryStuck: '{count} 条通知已至少失败 3 次，仍待补发',
@@ -178,7 +189,7 @@ const zh = {
   promptTeamError: '团队约定最多 {max} 字符。',
   all: '全部', filterState: '状态', filterKind: '执行器', search: '搜索 #短ID、标题或摘要', pageSize: '每页条数',
   needs: '待处理', attention: '待回答', failedUnreviewed: '待复查', readyUnreviewed: '待阅读', blockedLegacy: '待核查',
-  answerLabel: '你的回答', answerAction: '回答并继续',
+  optionHint: '选择后可编辑。', answerHint: 'Enter 提交，Shift+Enter 换行。', answerLabel: '你的回答', answerAction: '回答并继续',
   answerConflict: '该问题已处理、已撤回或回答有冲突。请刷新详情查看当前状态。',
   answerError: '无法提交回答。可以重试。',
   answerSaved: '回答已提交，第 {generation} 代已排队。', generation: '执行代次 {generation}',
@@ -190,6 +201,7 @@ const zh = {
   pagination: '共 {total} 条 · 第 {page}/{pages} 页', previousPage: '上一页', nextPage: '下一页',
 }
 const en: Record<keyof typeof zh, string> = {
+  ...statusEn,
   ...quotaEn,
   ...clusterEn,
   ...ticketReportEn,
@@ -198,9 +210,10 @@ const en: Record<keyof typeof zh, string> = {
   noCatalogData: 'Capabilities unknown. No catalog available.', noModelId: 'Capabilities unknown. The executor chooses the model at launch.',
   modelRetryConflict: 'Model and effort are incompatible. Check the latest catalog.',
   slots: 'Global slots {used}/{limit} · {free} free', queueCounts: 'Queued {queued} · Backing off {backoff}',
-  queuePaused: 'Paused', queueCatalog: 'Waiting for catalog', queueGlobal: 'Global limit reached', queuePool: '{kind} pool full',
+  selected: 'Selected', queuePaused: 'Paused', queueCatalog: 'Waiting for catalog', queueGlobal: 'Global limit reached', queuePool: '{kind} pool full',
   queueDispatch: 'Awaiting dispatch', transient: 'Transient error',
-  limitsHint: 'By default there are 4 shared slots and a limit of 2 per pool. If Codex and DS each use 2, Agy must wait. Pausing or lowering limits leaves active tasks running and limits new starts.',
+  limitsHint: 'By default there are 4 shared slots and a limit of 2 per pool. If Codex and DeepSeek each use 2, Antigravity must wait. Pausing or lowering limits leaves active tasks running and limits new starts.',
+  repoLimitHint: 'The deployment setting schedule.repoConcurrency defaults to 0. Set a positive integer to rotate between repositories and cap concurrent tickets per repository.',
   backoffHint: 'Backoff releases the slot while the ticket still shows as running. Retries rejoin the queue. An open circuit leaves active tasks running and rejects new starts and retries. Eligible tasks may fall back.',
   permissions: 'Permissions', scope: 'Dispatch limit', writable: 'Writable', readOnly: 'Read only', sandbox: 'Effective sandbox',
   toolPolicy: 'Tool policy (no separate sandbox guaranteed)', tempRoots: 'Writable temporary paths', noWrites: 'None', executorManaged: 'Executor-managed, scope unknown',
@@ -213,6 +226,13 @@ const en: Record<keyof typeof zh, string> = {
   refresh: 'Refresh', loading: 'Loading…', empty: 'No tickets need attention', emptyAll: 'No matching tickets',
   noTickets: 'No tickets yet', dispatchHelp: 'How to dispatch', dispatchSteps: 'Describe the task in a conversation and ask the assistant to delegate it to Codex, Antigravity, or DeepSeek. The ticket will appear here.',
   clearFilters: 'Clear filters', usageNotes: 'Usage notes',
+  filterRepo: 'Repository', openSettings: 'Open settings', copyExample: 'Copy read-only planning example', exampleCopyFailed: 'Copy failed. Select and copy the example manually.',
+  planIntro: 'Replace the path with the absolute path of a repository with at least one commit. Send the example in a root DSH conversation.',
+  planExample: 'Call fleet_delegate with kind="codex", mode="plan", repo="/absolute/path/to/repo", brief="Inspect the project structure and propose a test plan without changing any files". Return the ticket ID.',
+  checkGit: 'In the repository, run git --version and git rev-parse --verify HEAD to check Git and the base commit.',
+  checkExecutor: 'Only Codex supports read-only planning. Run codex --version and confirm you are signed in. For GitHub features, also check gh --version and gh auth status.',
+  checkPath: 'When launched from macOS Finder, PATH may omit Homebrew or ~/.local/bin. Run command -v git codex and start DSH from a terminal that finds both commands.',
+  detected: 'Detected', undetected: 'Not detected',
   emptyHelp: 'New items that need attention will appear here.', emptyFilterHelp: 'Try changing the filters or search terms.',
   backToTickets: 'Back to tickets', selectTicket: 'Select a ticket from the list', tickets: 'Tickets', detail: 'Ticket details',
   loadError: 'Could not load ticket data.', noReport: 'No report yet', report: 'Report', audit: 'Audit', trace: 'Trace',
@@ -228,7 +248,7 @@ const en: Record<keyof typeof zh, string> = {
   recheckBlocked: 'Recheck after the previous run stops.', recheckQueued: 'Queued again.',
   operationError: 'Server operation failed. Refresh to check the result before retrying.',
   accessError: 'Reopen Fleet from the local host page.', ticketMissing: 'Ticket unavailable. Refresh the list.',
-  queued: 'Queued', running: 'Running', waiting: 'Waiting', ready: 'Ready', blocked: 'Blocked',
+  queued: 'Queued', running: 'Running', waiting: 'Waiting for input', ready: 'Ready', blocked: 'Blocked',
   open: 'In progress', progress: 'Progress', waitingInput: 'Waiting for follow-up input',
   appendInput: 'Add instructions and continue', input: 'Follow-up instructions', continuing: 'Submitting…',
   continuationConflict: 'The current state does not allow this action. Refresh the details and try again.',
@@ -243,7 +263,7 @@ const en: Record<keyof typeof zh, string> = {
   pauseDispatch: 'Pause dispatch', resumeDispatch: 'Resume dispatch', maxConcurrent: 'Global concurrency', applyLimits: 'Apply',
   healthOk: 'System healthy', healthDegraded: 'System degraded',
   healthMissing: '{kind} unavailable. Check PATH.', healthTimeout: '{kind} version check timed out. Check the CLI.',
-  healthProbeFailed: '{kind} unavailable. Check the CLI.', healthNoSession: 'ds unavailable. Check the host session service.',
+  healthProbeFailed: '{kind} unavailable. Check the CLI.', healthNoSession: 'DeepSeek unavailable. Check the host session service.',
   healthCircuit: '{kind} dispatch paused. Check model settings and connectivity.', healthCircuitUntil: 'Dispatch paused until {until}',
   healthQueue: 'Longest wait {wait}. View in-progress tickets.', healthFailure: 'Recent failure · {title}',
   healthDeliveryStuck: '{count} notices still awaiting delivery after at least 3 failures',
@@ -303,7 +323,7 @@ const en: Record<keyof typeof zh, string> = {
   all: 'All', filterState: 'State', filterKind: 'Executor', search: 'Search #ID, title or summary', pageSize: 'Tickets per page',
   needs: 'Needs attention', attention: 'Needs answer', failedUnreviewed: 'Needs review',
   readyUnreviewed: 'Unread', blockedLegacy: 'Needs investigation',
-  answerLabel: 'Your answer', answerAction: 'Answer and continue',
+  optionHint: 'You can edit a selected answer.', answerHint: 'Enter to submit, Shift+Enter for a new line.', answerLabel: 'Your answer', answerAction: 'Answer and continue',
   answerConflict: 'The question was handled or withdrawn, or the answer conflicts. Refresh to see the current state.',
   answerError: 'Could not submit the answer. You can retry.',
   answerSaved: 'Answer submitted. Generation {generation} was queued.', generation: 'Generation {generation}',
@@ -469,7 +489,33 @@ function DispatchHelp({ t }: { t: T }) {
   return <details className="fleet-usage-notes">
     <summary>{t('dispatchHelp')}</summary>
     <p>{t('dispatchSteps')}</p>
+    <p>{t('clusterExternalUnsupported')}</p>
   </details>
+}
+
+function FirstTicket({ t, health, onSettings }: { t: T; health?: FleetHealth; onSettings: () => void }) {
+  const [result, setResult] = useState<'copied' | 'exampleCopyFailed'>()
+  const example = t('planExample')
+  async function copyExample() {
+    try {
+      await navigator.clipboard.writeText(example)
+      setResult('copied')
+    } catch {
+      setResult('exampleCopyFailed')
+    }
+  }
+  return <div className="fleet-usage-notes fleet-wrap">
+    <p>{t('planIntro')}</p>
+    <p><code>{example}</code></p>
+    <button type="button" onClick={() => void copyExample()}>{t('copyExample')}</button>
+    <div role="status">{result && t(result)}</div>
+    {health && <p>{kinds.map(kind => `${agentLogos[kind].name} · ${t(health.executors[kind].available ? 'detected' : 'undetected')}`).join(' / ')}</p>}
+    <p>{t('checkGit')}</p>
+    <p>{t('checkExecutor')}</p>
+    <p>{t('checkPath')}</p>
+    <p>{t('clusterExternalUnsupported')}</p>
+    <button type="button" onClick={onSettings}>{t('openSettings')}</button>
+  </div>
 }
 
 function useSavedNotice() {
@@ -503,29 +549,28 @@ function executionConfigLabel(t: T, config: Partial<ExecutionConfig>): string {
 }
 
 function traceMetadata(event: TraceEvent, t: T): string {
-  const details: string[] = [event.kind]
+  const details: string[] = [agentLogos[event.kind].name]
   if (event.attempt) details.push(t('attempt', { count: String(event.attempt) }))
   if (event.event === 'launch') details.push(promptMetadataLabel(t, event))
-  if (event.event === 'warning') details.push(event.message)
+  if (event.event === 'warning') details.push(statusLabel(event.message, t))
   if (event.event === 'launch' || event.event === 'warning' || event.event === 'model_reported') {
     const config = executionConfigLabel(t, event)
     if (config) details.push(config)
   }
-  if (event.event === 'retry' && 'delayMs' in event) details.push(event.code, t('retryDelay', { seconds: String(event.delayMs / 1_000) }))
-  if (event.event === 'error') details.push(event.code, reportRunLabel(t, event))
+  if (event.event === 'retry' && 'delayMs' in event) details.push(statusLabel(event.code, t), t('retryDelay', { seconds: String(event.delayMs / 1_000) }))
+  if (event.event === 'error') details.push(statusLabel(event.code, t), reportRunLabel(t, event))
   else if ('generation' in event) details.push(t('generation', { generation: String(event.generation) }))
-  if (event.event === 'fallback' || event.event === 'fallback_denied') details.push(`${event.from} → ${event.to}`, event.code)
-  if (event.event === 'fallback' && event.message) details.push(event.message)
-  if (event.event === 'fallback_denied') details.push(event.reason)
+  if (event.event === 'fallback' || event.event === 'fallback_denied') details.push(`${agentLogos[event.from].name} → ${agentLogos[event.to].name}`, statusLabel(event.code, t))
+  if (event.event === 'fallback' && event.message) details.push(statusLabel(event.message, t))
+  if (event.event === 'fallback_denied') details.push(statusLabel(event.reason, t))
   if (event.event === 'stale_result') details.push(event.phase)
   if (event.event === 'resume_fallback') details.push(event.message)
   if (event.event === 'progress') details.push(event.summary)
   if (event.event === 'tool') {
     if (event.name) details.push(event.name)
-    if (event.status) details.push(event.status)
+    if (event.status) details.push(statusLabel(event.status, t))
   }
-  if (event.event === 'finished') details.push(t(event.state))
-  if (event.event === 'report') details.push(event.state)
+  if (event.event === 'finished' || event.event === 'report') details.push(t(event.state))
   return details.join(' · ')
 }
 
@@ -577,18 +622,19 @@ function DispatchLoad({ t, data: { load, pressure, limits } }: { t: T; data: Con
   const { reasons, backoff, remaining, circuit } = pressure
   const queue = [
     [t('queuePaused'), reasons.paused], [t('queueCatalog'), reasons.catalog], [t('queueGlobal'), reasons.global],
-    ...kinds.map(kind => [t('queuePool', { kind }), reasons[kind]]), [t('queueDispatch'), reasons.dispatch],
+    ...kinds.map(kind => [t('queuePool', { kind: agentLogos[kind].name }), reasons[kind]]), [t('queueDispatch'), reasons.dispatch],
   ]
   return <div className="fleet-wrap">
     <p>{t('slots', { used: load.active, limit: limits.maxConcurrent, free: remaining })}
-      {' · '}{kinds.map(kind => `${kind} ${load.byKind[kind]}/${limits.pools[kind]}`).join(' · ')}</p>
+      {' · '}{kinds.map(kind => `${agentLogos[kind].name} ${load.byKind[kind]}/${limits.pools[kind]}`).join(' · ')}</p>
     <p>{t('queueCounts', { queued: load.queued, backoff: backoff.reduce((sum, item) => sum + item.count, 0) })}
       {queue.filter(([, count]) => count).map(([label, count]) => ` · ${label} ×${count}`)}
-      {backoff.map(({ code, count }) => ` · ${t('transient')} ${code} ×${count}`)}</p>
-    {kinds.map(kind => circuit[kind].open && <p key={kind}>{kind} · {t('healthCircuitUntil', {
+      {backoff.map(({ code, count }) => ` · ${t('transient')} ${statusLabel(code, t)} ×${count}`)}</p>
+    {kinds.map(kind => circuit[kind].open && <p key={kind}>{agentLogos[kind].name} · {t('healthCircuitUntil', {
       until: new Date(circuit[kind].until!).toLocaleString(),
     })}</p>)}
     <p className="fleet-muted">{t('limitsHint')}</p>
+    <p className="fleet-muted">{t('repoLimitHint')}</p>
     <p className="fleet-muted">{t('backoffHint')}</p>
   </div>
 }
@@ -611,7 +657,7 @@ function DispatchSettings({ t, control }: { t: T; control: ReturnType<typeof use
     }}>
       <div className="fleet-fields">
         {limitFields.map((field) => <label key={field} className="fleet-field">
-          {field === 'maxConcurrent' ? t('maxConcurrent') : field}
+          {field === 'maxConcurrent' ? t('maxConcurrent') : agentLogos[field].name}
           <input type="number" min={1} step={1} disabled={saving}
             value={draft[field] ?? (field === 'maxConcurrent' ? data.limits.maxConcurrent : data.limits.pools[field])}
             onChange={(event) => {
@@ -628,6 +674,7 @@ function DispatchSettings({ t, control }: { t: T; control: ReturnType<typeof use
         <button type="button" className="fleet-pause" data-paused={paused || undefined}
           disabled={saving} onClick={() => void save({ paused: !paused })}>
           <Icon name={paused ? 'play' : 'pause'} />{pauseLabel}
+          {paused && <span className="fleet-contrast-label">{t('queuePaused')}</span>}
         </button>
         <SavedNotice saved={saved} t={t} />
       </div>
@@ -722,7 +769,7 @@ function JudgeControl({ t, revision }: { t: T; revision: number }) {
             {t('onUnavailable')}
             <select value={fields.onUnavailable ?? baseline.onUnavailable} aria-invalid={invalidFields.includes('onUnavailable')}
               onChange={(event) => edit('onUnavailable', event.currentTarget.value)}>
-              {unavailablePolicies.map((policy) => <option key={policy} value={policy}>{policy}</option>)}
+              {unavailablePolicies.map((policy) => <option key={policy} value={policy}>{t(policy)}</option>)}
             </select>
             {invalidFields.includes('onUnavailable') && <span role="alert"> {t('judgePolicyError')}</span>}
           </label>
@@ -806,7 +853,7 @@ function CatalogStatusNote({ t, status }: { t: T; status?: CatalogSourceStatus }
   const updated = status.updatedAt === null ? undefined
     : t('catalogUpdatedAt', { time: new Date(status.updatedAt).toLocaleString() })
   return <small className="fleet-catalog-status fleet-wrap" data-stale={status.state !== 'ok' || undefined}>
-    {[t(label), updated, status.error].filter(Boolean).join(' · ')}
+    {[t(label), updated, status.error && statusLabel(status.error, t)].filter(Boolean).join(' · ')}
   </small>
 }
 
@@ -875,12 +922,12 @@ function ModelSettingsGroup({ t, kind, data, replaceData }: {
     else setError(parsed.invalid === 'model' ? 'modelLengthError' : 'effortError')
   }}>
     <fieldset className="fleet-fields fleet-model-group" disabled={saving}>
-      <legend>{kind}</legend>
+      <legend>{agentLogos[kind].name}</legend>
       <CatalogStatusNote t={t} status={data.catalogStatus?.[kind]} />
       <ModelFields t={t} settings={settings} draft={draft?.fields} inherited={defaults} hasEffort={hasEffort}
         catalog={data.catalog?.[kind]} suggestions={data.suggestions?.[kind]}
         invalid={error === 'modelLengthError' ? 'model' : error === 'effortError' ? 'effort' : undefined} edit={edit} />
-      {error && <p className="fleet-error" role="alert">{error === 'modelLengthError' ? t(error, { max: String(maxModelLength) }) : t(error)} {code}</p>}
+      {error && <p className="fleet-error" role="alert">{error === 'modelLengthError' ? t(error, { max: String(maxModelLength) }) : t(error)} {code && statusLabel(code, t)}</p>}
       <div className="fleet-form-actions">
         <button className="fleet-primary" type="submit" disabled={!draft || revisionConflict || !!conflict}>{t('judgeSave')}</button>
         <button type="button" disabled={revisionConflict || (!settings && !draft)}
@@ -996,7 +1043,7 @@ function SessionModelSettingsControl({ t, sessionId, revision }: { t: T; session
       <div className="fleet-model-groups">
         {executorKinds.map((kind) =>
           <fieldset key={kind} className="fleet-fields fleet-model-group" disabled={saving}>
-            <legend>{kind}</legend>
+            <legend>{agentLogos[kind].name}</legend>
             <CatalogStatusNote t={t} status={data.catalogStatus?.[kind]} />
             <ModelFields t={t} settings={data.settings[kind]} draft={draft?.groups[kind]}
               inherited={sessionModelParent(data, kind)}
@@ -1008,7 +1055,7 @@ function SessionModelSettingsControl({ t, sessionId, revision }: { t: T; session
           </fieldset>)}
       </div>
       {saveError && <p className="fleet-error" role="alert">{saveError === 'modelLengthError'
-        ? t(saveError, { max: String(maxModelLength) }) : t(saveError)} {code}</p>}
+        ? t(saveError, { max: String(maxModelLength) }) : t(saveError)} {code && statusLabel(code, t)}</p>}
       <div className="fleet-form-actions">
         <button className="fleet-primary" type="submit" disabled={!draft || saving || conflict || incompatibleDraft}>{t('judgeSave')}</button>
         <button type="button" disabled={saving || conflict || (!draft && !Object.keys(data.settings).length)}
@@ -1146,8 +1193,12 @@ function PromptSettingsControl({ t, revision }: { t: T; revision: number }) {
   </section>
 }
 
+function actorLabel(actor: string) {
+  return Object.hasOwn(agentLogos, actor) ? agentLogos[actor as AgentKind].name : actor
+}
+
 function executorLabel({ kind, fallbackFrom }: Pick<TicketRow, 'kind' | 'fallbackFrom'>) {
-  return fallbackFrom ? `${kind} ← ${fallbackFrom}` : kind
+  return fallbackFrom ? `${agentLogos[kind].name} ← ${agentLogos[fallbackFrom].name}` : agentLogos[kind].name
 }
 
 function reportRunLabel(t: T, { generation, runId }: { generation: number | null; runId: string | null }): string {
@@ -1229,6 +1280,8 @@ function AnswerCard({ attention, answer, saving, actionError, onEdit, onSubmit, 
   attention: PendingAttention; answer: string; saving: boolean; actionError?: string
   onEdit: (answer: string) => void; onSubmit: () => void; t: T
 }) {
+  const field = useRef<HTMLTextAreaElement>(null)
+  const hint = useId()
   return <form className="fleet-question" data-tone="warning" onSubmit={(event) => {
     event.preventDefault()
     onSubmit()
@@ -1237,18 +1290,24 @@ function AnswerCard({ attention, answer, saving, actionError, onEdit, onSubmit, 
       <span className="fleet-question-icon"><Icon name="question" /></span>
       <p className="fleet-wrap">{attention.question}</p>
     </div>
-    {!!attention.options?.length && <ul className="fleet-wrap">{attention.options.map((option, index) => <li key={index}>{option}</li>)}</ul>}
+    {!!attention.options?.length && <ul>{attention.options.map((option, index) => <li key={index}>
+      <button type="button" disabled={saving} onClick={() => {
+        onEdit(option)
+        field.current?.focus()
+      }}>{option}</button>
+    </li>)}</ul>}
     <label className="fleet-field">
       {t('answerLabel')}
-      <textarea rows={3} value={answer} disabled={saving}
+      <textarea ref={field} aria-describedby={hint} rows={3} value={answer} disabled={saving}
         onChange={(event) => onEdit(event.currentTarget.value)}
         onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+          if (shouldSubmitAnswer(event.nativeEvent)) {
             event.preventDefault()
             onSubmit()
           }
         }} />
     </label>
+    <p id={hint} className="fleet-muted">{!!attention.options?.length && t('optionHint') + ' '}{t('answerHint')}</p>
     <div className="fleet-error" aria-live="polite">{actionError}</div>
     <div className="fleet-form-actions">
       <button className="fleet-primary" type="submit" disabled={saving || !answer.trim()}>{t('answerAction')}</button>
@@ -1273,7 +1332,7 @@ function RetryModelForm({ t, kind, config, disabled, submit }: {
       if (overrides && !conflict && !disabled) submit(overrides)
     }}>
       <fieldset className="fleet-fields fleet-model-group" disabled={disabled}>
-        <legend>{kind}</legend>
+        <legend>{agentLogos[kind].name}</legend>
         <CatalogStatusNote t={t} status={status} />
         <ModelFields t={t} draft={draft} inherited={inherited} catalog={catalog} hasEffort={kind !== 'agy'}
           invalid={invalid} edit={changes => setDraft({ ...draft, ...changes })} />
@@ -1309,7 +1368,7 @@ function PermissionSummary({ t, data: { ticket, permissions } }: { t: T; data: T
             <option key={value} value={value}>{t('generation', { generation: String(value) })}</option>)}
         </select>
       </label>
-      <p>{run?.kind ?? ticket.kind} · {t('scope')} · {scope ? t(scope === 'read-only' ? 'readOnly' : 'writable') : t('noExecutionConfig')}</p>
+      <p>{agentLogos[run?.kind ?? ticket.kind].name} · {t('scope')} · {scope ? t(scope === 'read-only' ? 'readOnly' : 'writable') : t('noExecutionConfig')}</p>
       <p>{t('sandbox')} · {snapshot?.sandbox === 'tool-policy' ? t('toolPolicy') : snapshot?.sandbox ?? t('noExecutionConfig')}
         {mode && ` · Codex ${t(modeLabels[mode])}`}</p>
       <p>{t('tempRoots')} · {roots === null ? t('executorManaged') : roots ? roots.join(' · ') || t('noWrites') : t('noExecutionConfig')}</p>
@@ -1349,11 +1408,14 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
     const continuation = action === 'retry' || action === 'input'
     try {
       const result = await request<{
-        generation?: number; cancelled?: boolean; state?: string; reason?: string
+        generation?: number; cancelled?: boolean; state?: string; probe?: 'alive' | 'gone' | 'unknown'
       }>(`${path}/${action}`, controller.signal, 'POST', body)
       if (!controller.signal.aborted) {
         const outcome = ticketOutcome(action, result)
-        if (outcome) setFeedback({ action, text: [result.reason, t(outcome)].filter(Boolean).join(' ') })
+        if (outcome) {
+          const reason = result.probe === 'alive' ? t('previousAlive') : result.probe === 'unknown' ? t('previousUnknown') : undefined
+          setFeedback({ action, text: [reason, t(outcome)].filter(Boolean).join(' ') })
+        }
         if (action === 'answer') setDraft(undefined)
         if (continuation) {
           setInputDraft(undefined)
@@ -1365,7 +1427,8 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
       if (!controller.signal.aborted) {
         const http = error instanceof FleetHttpError ? error : undefined
         const hint = ticketError(action, http?.status, http?.code)
-        setFeedback({ action, error: true, text: [action === 'retry' ? httpCode(error) : http?.code, http?.reason, t(hint)].filter(Boolean).join(' · ') })
+        const detail = !http ? t('network_error') : http.reason && statusLabel(http.reason, t)
+        setFeedback({ action, error: true, text: detail && detail !== t(hint) ? `${detail} · ${t(hint)}` : t(hint) })
         if (http?.status === 409 || http?.code === 'recheck_enqueue_failed') onChange(undefined, true)
       }
     } finally {
@@ -1519,7 +1582,7 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
             {delivery.state === 'pending' && <p>{t('deliveryNext')} · {time(delivery.nextAt)}</p>}
             {delivery.lastError && <p className="fleet-wrap">
               {delivery.state === 'dropped' ? `${t('deliveryReason')} · ${t(stopReason)}` : t('deliveryLastError')}
-              {' · '}<code>{delivery.lastError}</code>
+              {(delivery.state !== 'dropped' || stopReason === 'deliveryExhausted') && <> · {statusLabel(delivery.lastError, t)}</>}
             </p>}
             {delivery.canRetry ? <button type="button" disabled={!!saving}
               onClick={() => void mutate('redeliver', { runKey: delivery.runKey })}>{t('deliveryRetry')}</button>
@@ -1531,7 +1594,7 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
         <PermissionSummary t={t} data={data} />
         <Events title={t('audit')} count={data.audit.length} t={t}>
           {data.audit.map((entry, index) => <li key={`${entry.createdAt}-${data.audit.length - index}`} className="fleet-wrap">
-            {time(entry.createdAt)} · {entry.actor} · {entry.action}{entry.revision === 'unknown' && ` · ${t('unknownRevision')}`}{entry.detail && ` · ${entry.detail}`}
+            {time(entry.createdAt)} · {actorLabel(entry.actor)} · {statusLabel(entry.action, t)}{entry.revision === 'unknown' && ` · ${t('unknownRevision')}`}{entry.detail && ` · ${entry.detail}`}
           </li>)}
         </Events>
         <Events title={t('trace')} count={data.trace.length} t={t}>
@@ -1552,7 +1615,14 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
   const [cursorId, setCursorId] = useState<string>()
   const rows = groups ? groups.flatMap((group) => group.tickets) : tickets
 
-  const activeId = narrow ? selectedId ?? cursorId : selectedId
+  const cursor = cursorId && !rows.some(row => row.id === cursorId) ? rows[0]?.id : cursorId
+  const activeId = narrow ? selectedId ?? cursor : selectedId
+  const listRef = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return
+    return () => {
+      if (document.activeElement === node) node.closest<HTMLElement>('.fleet-list')?.focus({ preventScroll: true })
+    }
+  }, [])
 
   function optionId(id: string) {
     return `${listId}-${id}`
@@ -1599,6 +1669,7 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
         {stage && <Pill tone={stageTones[stage]}>{t(stage)}</Pill>}
       </div>
       <div className="fleet-ticket-meta">
+        {selected && <span className="fleet-contrast-label">{t('selected')}</span>}
         <span className={state === 'waiting' ? 'fleet-state fleet-pill' : 'fleet-state'} data-tone={stateTones[state]}>
           {t(state)}{row.fallbackFrom && <span className="fleet-fallback">{executorLabel(row)}</span>}
         </span>
@@ -1607,12 +1678,13 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
         <span className="fleet-elapsed">{t('runTime')} {runElapsedMs == null ? '—' : elapsed(runElapsedMs)}</span>
         <span className="fleet-elapsed">{t('totalTime')} {elapsed(elapsedMs)}</span>
       </div>
+      <span className="fleet-ticket-summary fleet-wrap fleet-muted">{row.repo}</span>
       {description && <span className="fleet-ticket-summary fleet-ellipsis" title={description}>{description}</span>}
     </div>
   }
 
   if (!rows.length) return null
-  return <div role="listbox" tabIndex={0} aria-label={t('tickets')}
+  return <div ref={listRef} role="listbox" tabIndex={0} aria-label={t('tickets')}
     aria-activedescendant={rows.some(row => row.id === activeId) && activeId ? optionId(activeId) : undefined} onKeyDown={navigateList}>
     {groups ? groups.map(({ stage, tickets }) => <div key={stage ?? 'other'} role="group" aria-label={t(stage ?? 'otherTickets')}>
       <div className="fleet-group-heading" aria-hidden="true">
@@ -1662,10 +1734,10 @@ function HealthNotice({ health, t, onFilter }: {
       let title: string | undefined
       switch (issue.type) {
         case 'executor':
-          label = t(labels[issue.reason ?? 'probe_failed'], { kind: issue.kind })
+          label = t(labels[issue.reason ?? 'probe_failed'], { kind: agentLogos[issue.kind].name })
           break
         case 'circuit':
-          label = t('healthCircuit', { kind: issue.kind })
+          label = t('healthCircuit', { kind: agentLogos[issue.kind].name })
           if (issue.until !== undefined) title = `${label} · ${t('healthCircuitUntil', { until: time(issue.until) })}`
           break
         case 'queue':
@@ -1690,7 +1762,10 @@ function HealthNotice({ health, t, onFilter }: {
   </section>
 }
 
-function useMobileTicketDetail(open: boolean) {
+function useTicketFocus(open: boolean, detailId?: string, directId?: string) {
+  const list = useRef<HTMLElement>(null)
+  const detail = useRef<HTMLElement>(null)
+  const last = useRef<{ open: boolean; detailId?: string; directId?: string }>({ open: false })
   const back = useRef<HTMLButtonElement>(null)
   const previous = useRef<{ listbox: HTMLElement; scroll: { element: HTMLElement; top: number }[] } | undefined>(undefined)
   function rememberList(listbox: HTMLElement | null) {
@@ -1701,21 +1776,29 @@ function useMobileTicketDetail(open: boolean) {
   }
 
   useLayoutEffect(() => {
+    const before = last.current
+    last.current = { open, detailId, directId }
     if (open) {
+      if (detail.current?.querySelector(':focus') && detailId === before.detailId) return
       const panel = back.current?.closest<HTMLElement>('.fleet-panel')
       const conversation = panel?.closest<HTMLElement>('[data-conversation-scroll]')
       if (panel) panel.scrollTop = 0
       if (conversation) conversation.scrollTop = 0
       back.current?.focus({ preventScroll: true })
-    } else if (previous.current) {
-      const { listbox, scroll } = previous.current
+    } else if (detailId) {
+      const direct = directId && (directId !== before.directId || detailId !== before.detailId)
+      if (direct || (before.open && document.activeElement === document.body)) detail.current?.focus()
+    } else if (before.open || (before.detailId && document.activeElement === document.body)) {
+      const saved = previous.current
       previous.current = undefined
-      for (const { element, top } of scroll) element.scrollTop = top
-      listbox.focus({ preventScroll: true })
+      if (!list.current || list.current.closest('[hidden]')) return
+      for (const { element, top } of saved?.scroll ?? []) element.scrollTop = top
+      const target = list.current.querySelector<HTMLElement>('[role="listbox"]') ?? list.current
+      target.focus({ preventScroll: target === saved?.listbox })
     }
-  }, [open])
+  }, [open, detailId, directId])
 
-  return { back, rememberList }
+  return { back, rememberList, list, detail }
 }
 
 function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
@@ -1729,18 +1812,14 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
   const [composing, setComposing] = useState(false)
   const pendingView = listTab === 'needs'
   const query = ticketFiltersForTab(listTab, filters, needsOffset)
-  const { data, error, refresh: refreshTickets } = usePolling<TicketList>(`${api}?${ticketQueryString(query)}`, revision)
-  const unfilteredNeeds = pendingView && filters.kind === 'all' && !filters.q
+  const { data, error, refresh: refreshTickets } = usePolling<TicketList>(`${api}?${ticketQueryString(query)}&includeRepos=true`, revision)
+  const unfilteredNeeds = pendingView && filters.kind === 'all' && !filters.repo && !filters.q
   const { data: needs } = usePolling<TicketList>(unfilteredNeeds ? undefined : `${api}?needs=true&limit=1`, revision)
   const needsCount = (unfilteredNeeds ? data : needs)?.total
   const [selected, setSelected] = useState<string>()
   const [directId, setDirectId] = useState<string>()
   const direct = usePolling<TicketList>(directId ? `${api}?ticketId=${encodeURIComponent(directId)}&limit=1` : undefined, revision)
-  const filtered = filters.kind !== 'all' || !!filters.q || (!pendingView && filters.state !== 'all')
-  const checkGlobalEmpty = data?.total === 0 && (filtered || pendingView)
-  const globalTickets = usePolling<TicketList>(checkGlobalEmpty ? `${api}?limit=1` : undefined, revision)
-  const checkingEmpty = checkGlobalEmpty && !globalTickets.data && !globalTickets.error
-  const firstUse = (checkGlobalEmpty ? globalTickets.data : data)?.total === 0
+  const emptyState = ticketEmptyState(query, data?.repos)
   const [continuedRow, setContinuedRow] = useState<TicketRow>()
   const control = useDispatchControl(revision, refresh)
   const { data: health, refresh: refreshHealth } = usePolling<FleetHealth>(healthApi, 0, true, 30_000)
@@ -1792,7 +1871,7 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
     }
   }
 
-  function changeFilters(update: Partial<Pick<TicketFilters, 'kind' | 'limit'> & { state: TicketFilterState }>) {
+  function changeFilters(update: Partial<Pick<TicketFilters, 'kind' | 'repo' | 'limit'> & { state: TicketFilterState }>) {
     setContinuedRow(undefined)
     setDirectId(undefined)
     if (update.state === undefined) setNeedsOffset(0)
@@ -1800,8 +1879,9 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
   }
 
   function clearFilters() {
+    selectTab('tickets')
     setSearch('')
-    setFilters(current => ({ ...initialTicketFilters, limit: current.limit }))
+    setFilters(clearedTicketFilters)
     setNeedsOffset(0)
     setDirectId(undefined)
     setContinuedRow(undefined)
@@ -1821,8 +1901,8 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
     setContinuedRow(undefined)
     setSelected(undefined)
     setSearch('')
-    if (filters.kind !== update.kind || filters.q !== update.q) setNeedsOffset(0)
-    setFilters((current) => ({ ...current, ...update }))
+    if (filters.kind !== update.kind || filters.repo || filters.q !== update.q) setNeedsOffset(0)
+    setFilters((current) => ({ ...current, repo: '', ...update }))
   }
 
   function refresh(notice?: QueuedNotice, keepDetail = false) {
@@ -1836,9 +1916,10 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
   const groups = pendingView ? groupPendingTickets(tickets) : undefined
   const listedRow = tickets.find((row) => row.id === (directId ?? selected))
   const selectedRow = direct.data?.tickets[0] ?? listedRow ?? (continuedRow?.id === selected ? continuedRow : undefined)
-  const narrow = useSyncExternalStore(ticketViewport.subscribe, ticketViewport.matches)
+  const [panel, setPanel] = useState<HTMLElement | null>(null)
+  const narrow = useNarrow('panel', panel)
   const mobileDetail = narrow && activeTab !== 'settings' && !!selectedRow
-  const { back, rememberList } = useMobileTicketDetail(mobileDetail)
+  const { back, rememberList, list, detail } = useTicketFocus(mobileDetail, selectedRow?.id, directId)
 
   const load = control.data?.load
   const paused = control.data?.paused
@@ -1847,7 +1928,7 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
   const tabId = (tab: PanelTab) => `${tabsId}-tab-${tab}`
   const tabPanelId = (tab: PanelTab) => `${tabsId}-panel-${tab}`
 
-  return <main className="fleet-panel" data-mobile-detail={mobileDetail || undefined}>
+  return <main className="fleet-panel" ref={setPanel} data-narrow={narrow || undefined} data-mobile-detail={mobileDetail || undefined}>
     <div className="fleet-shell">
       <div className="fleet-chrome">
         <header className="fleet-header">
@@ -1856,13 +1937,14 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
             <h1>{t('title')}</h1>
           </div>
           <div className="fleet-header-actions">
-            {load && <div className="fleet-load" title={kinds.map((kind) => `${kind} ${load.byKind[kind]}`).join(' · ')}>
+            {load && <div className="fleet-load" title={kinds.map((kind) => `${agentLogos[kind].name} ${load.byKind[kind]}`).join(' · ')}>
               <span>{t('running')} <b>{load.active}</b></span>
               <span>{t('queued')} <b>{load.queued}</b></span>
             </div>}
             {health && <span className="fleet-health-dot" data-tone={health.status === 'ok' ? 'positive' : 'warning'}
               role="img" aria-label={t(health.status === 'ok' ? 'healthOk' : 'healthDegraded')}
               title={t(health.status === 'ok' ? 'healthOk' : 'healthDegraded')} />}
+            {health?.status === 'degraded' && <span className="fleet-contrast-label">{t('healthDegraded')}</span>}
             <button type="button" className="fleet-icon-button" aria-label={t('refresh')} title={t('refresh')} onClick={() => {
               refresh()
               void refreshHealth()
@@ -1872,6 +1954,7 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
             {paused !== undefined && <button type="button" className="fleet-icon-button fleet-pause" data-paused={paused || undefined}
               aria-label={pauseLabel} title={pauseLabel} disabled={control.saving} onClick={() => void control.save({ paused: !paused })}>
               <Icon name={paused ? 'play' : 'pause'} />
+              {paused && <span className="fleet-contrast-label">{t('queuePaused')}</span>}
             </button>}
           </div>
         </header>
@@ -1906,7 +1989,7 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
               onChange={(event) => setSearch(event.currentTarget.value)}
               onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
               onKeyDown={(event) => {
-                if (event.key !== 'Enter' || composing || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+                if (event.key !== 'Enter' || composing || isComposing(event.nativeEvent)) return
                 event.preventDefault()
                 applySearch(event.currentTarget.value)
               }} />
@@ -1915,7 +1998,16 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
             <span>{t('filterKind')}</span>
             <select aria-label={t('filterKind')} value={filters.kind} onChange={(event) => changeFilters({ kind: event.currentTarget.value as TicketFilters['kind'] })}>
               <option value="all">{t('all')}</option>
-              {kinds.map((kind) => <option key={kind} value={kind}>{kind}</option>)}
+              {kinds.map((kind) => <option key={kind} value={kind}>{agentLogos[kind].name}</option>)}
+            </select>
+          </label>
+          <label className="fleet-select">
+            <span>{t('filterRepo')}</span>
+            <select aria-label={t('filterRepo')} title={filters.repo} value={filters.repo}
+              onChange={(event) => changeFilters({ repo: event.currentTarget.value })}>
+              <option value="">{t('all')}</option>
+              {filters.repo && !data?.repos?.includes(filters.repo) && <option value={filters.repo}>{filters.repo}</option>}
+              {data?.repos?.map(repo => <option key={repo} value={repo}>{repo}</option>)}
             </select>
           </label>
           <label className="fleet-select">
@@ -1937,23 +2029,23 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
         {directId && !direct.data && !direct.error && <p role="status">{t('loading')}</p>}
         {!directId && !selectedRow && tickets.length > 0 && <p className="fleet-selection-hint">{t('selectTicket')}</p>}
         <div className="fleet-grid">
-          <section className="fleet-list" aria-label={t('tickets')}>
+          <section ref={list} tabIndex={-1} className="fleet-list" aria-label={t('tickets')}>
             {error && <ErrorBanner t={t} onRetry={() => void refreshTickets()} />}
-            {(!data || checkingEmpty) && !error && <TicketListLoading t={t} />}
-            {data && data.total === 0 && !checkingEmpty && !error && !directId && <EmptyState icon={firstUse ? 'agents' : 'inbox'}
-              title={t(firstUse ? 'noTickets' : filtered ? 'emptyAll' : 'empty')}
-              hint={firstUse ? undefined : t(filtered ? 'emptyFilterHelp' : 'emptyHelp')}>
-              {firstUse ? <DispatchHelp t={t} /> : filtered && <button type="button" onClick={clearFilters}>{t('clearFilters')}</button>}
+            {!data && !error && <TicketListLoading t={t} />}
+            {data && data.total === 0 && !error && !directId && <EmptyState icon={emptyState === 'noTickets' ? 'agents' : 'inbox'}
+              title={t(emptyState)} hint={emptyState === 'noTickets' ? undefined : t(emptyState === 'emptyAll' ? 'emptyFilterHelp' : 'emptyHelp')}>
+              {emptyState === 'noTickets' ? <FirstTicket t={t} health={health} onSettings={() => selectTab('settings')} />
+                : emptyState === 'emptyAll' && <button type="button" onClick={clearFilters}>{t('clearFilters')}</button>}
             </EmptyState>}
             <TicketRows tickets={tickets} groups={groups} selectedId={listedRow?.id} narrow={narrow} onSelect={(id, listbox) => {
-              if (narrow && id) rememberList(listbox)
+              if (id) rememberList(listbox)
               setDirectId(undefined)
               setContinuedRow(narrow ? tickets.find(row => row.id === id) : undefined)
               setSelected(id)
             }} t={t} />
             {data && data.total > filters.limit && <TicketPagination total={data.total} offset={offset} limit={filters.limit} onPage={changePage} t={t} />}
           </section>
-          {selectedRow && <section className="fleet-detail" aria-label={t('detail')}>
+          {selectedRow && <section ref={detail} tabIndex={-1} className="fleet-detail" aria-label={t('detail')}>
             {mobileDetail && <button className="fleet-detail-back" ref={back} type="button"
               onClick={() => { setSelected(undefined); setDirectId(undefined); setContinuedRow(undefined) }}><Icon name="back" />{t('backToTickets')}</button>}
             <TicketDetail key={selectedRow.id} row={selectedRow} t={t} onChange={refresh} revision={revision} />
@@ -1966,6 +2058,7 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
         <details className="fleet-usage-notes">
           <summary>{t('usageNotes')}</summary>
           <p className="fleet-muted">{t('settingsIntro')}</p>
+          <p className="fleet-muted">{t('clusterExternalUnsupported')}</p>
           <p className="fleet-muted">{t('modelsHint')}</p>
         </details>
         <DispatchSettings t={t} control={control} />
@@ -1990,19 +2083,20 @@ function SessionFleetView({ sessionId, openPanel, t }: { sessionId: string; open
   const needs = usePolling<TicketList>(`${api}?${session}&needs=true&limit=1`, revision, true)
   const groups = groupSessionTickets(data?.tickets ?? [], sessionId)
   const rows = groups.flatMap((group) => group.tickets)
-  const narrow = useSyncExternalStore(ticketViewport.subscribe, ticketViewport.matches)
+  const [panel, setPanel] = useState<HTMLElement | null>(null)
+  const narrow = useNarrow('panel', panel)
   const [mobileRow, setMobileRow] = useState<TicketRow>()
   const listedRow = rows.find(row => row.id === selected)
   const selectedRow = listedRow ?? (narrow ? mobileRow : undefined)
   const mobileDetail = narrow && !!selectedRow
-  const { back, rememberList } = useMobileTicketDetail(mobileDetail)
+  const { back, rememberList, list, detail } = useTicketFocus(mobileDetail, selectedRow?.id)
 
   function refresh(notice?: QueuedNotice) {
     setQueuedNotice(notice)
     setRevision((value) => value + 1)
   }
 
-  return <section className="fleet-panel fleet-session" data-mobile-detail={mobileDetail || undefined} aria-label={t('sessionFleet')}>
+  return <section className="fleet-panel fleet-session" ref={setPanel} data-narrow={narrow || undefined} data-mobile-detail={mobileDetail || undefined} aria-label={t('sessionFleet')}>
     <div className="fleet-shell">
       <header className="fleet-header fleet-chrome">
         <h2>{t('sessionFleet')}</h2>
@@ -2019,14 +2113,14 @@ function SessionFleetView({ sessionId, openPanel, t }: { sessionId: string; open
       <SessionModelSettingsControl {...{ t, sessionId, revision }} />
       <QueueNotice notice={queuedNotice} t={t} />
       <div className="fleet-grid">
-        <section className="fleet-list" aria-label={t('tickets')}>
+        <section ref={list} tabIndex={-1} className="fleet-list" aria-label={t('tickets')}>
           {error && <ErrorBanner t={t} onRetry={() => void refreshTickets()} />}
           {!data && !error && <TicketListLoading t={t} />}
           {data && data.total === 0 && !error && <EmptyState icon="agents" title={t('sessionEmpty')}>
             <DispatchHelp t={t} />
           </EmptyState>}
           <TicketRows groups={groups} selectedId={listedRow?.id} narrow={narrow} onSelect={(id, listbox) => {
-            if (narrow && id) rememberList(listbox)
+            if (id) rememberList(listbox)
             setMobileRow(narrow ? rows.find(row => row.id === id) : undefined)
             setSelected(id)
           }} t={t} />
@@ -2036,7 +2130,7 @@ function SessionFleetView({ sessionId, openPanel, t }: { sessionId: string; open
               setOffset(nextOffset)
             }} />}
         </section>
-        {selectedRow && <section className="fleet-detail" aria-label={t('detail')}>
+        {selectedRow && <section ref={detail} tabIndex={-1} className="fleet-detail" aria-label={t('detail')}>
           {mobileDetail && <button className="fleet-detail-back" ref={back} type="button"
             onClick={() => { setSelected(undefined); setMobileRow(undefined) }}><Icon name="back" />{t('backToTickets')}</button>}
           <TicketDetail key={selectedRow.id} row={selectedRow} t={t} onChange={refresh} revision={revision} visibleOnly />
@@ -2066,7 +2160,7 @@ function ClusterTicketDetails({ useTabInfo, sessionId, openPanel, hideDetail, t 
   }, [tab.visible, tab.navigation.revision, ticketId])
   return <section ref={section} className="fleet-cluster-detail" aria-label={t('clusterDetail')} tabIndex={-1}
     onKeyDown={event => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing || !tab.visible) return
+      if (event.key !== 'Escape' || event.defaultPrevented || isComposing(event.nativeEvent) || !tab.visible) return
       event.preventDefault()
       event.stopPropagation()
       hideDetail(tab.id)
@@ -2088,8 +2182,8 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
       at: event.at, key: `trace-${event.at}-${index}`, label: t(event.event), detail: traceMetadata(event, t),
     })),
     ...data.audit.slice(0, 5).map((entry, index) => ({
-      at: entry.createdAt, key: `audit-${entry.createdAt}-${index}`, label: entry.action,
-      detail: [entry.actor, entry.detail].filter(Boolean).join(' · '),
+      at: entry.createdAt, key: `audit-${entry.createdAt}-${index}`, label: statusLabel(entry.action, t),
+      detail: [actorLabel(entry.actor), entry.detail].filter(Boolean).join(' · '),
     })),
   ].sort((a, b) => b.at - a.at).slice(0, 5) : []
   const ticket = data?.ticket
@@ -2125,7 +2219,7 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
           </div>
           {status && <span className="fleet-cluster-detail-status" data-status={status}>
             <span className="fleet-cluster-status" data-status={status} aria-hidden="true" />
-            {clusterStatusLabel(status, t)}
+            {t(status)}
           </span>}
         </header>
         <div className="fleet-cluster-facts">
@@ -2183,25 +2277,10 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
   </>
 }
 
-function viewport(query: string) {
-  return {
-    matches: () => window.matchMedia(query).matches,
-    subscribe: (onChange: () => void) => {
-      const media = window.matchMedia(query)
-      media.addEventListener('change', onChange)
-      return () => media.removeEventListener('change', onChange)
-    },
-  }
-}
-
-const clusterViewport = viewport('(width < 720px)')
-const ticketViewport = viewport('(width <= 640px)')
-
 function SessionCluster({ sessionId, useProjection, openDetail, closeDetail, openPanel, t }:
   PropsRuntime<'conversation.session.header.utilities'> & {
     sessionId: string; openDetail: (id: string) => void; closeDetail: () => void; openPanel: (ticketId: string) => void; t: T
   }) {
-  const narrow = useSyncExternalStore(clusterViewport.subscribe, clusterViewport.matches)
   const selection = useProjection('modelSelection')
   const model = selection?.next ?? selection?.lastUsed
   const params = new URLSearchParams({ session: sessionId })
@@ -2209,19 +2288,15 @@ function SessionCluster({ sessionId, useProjection, openDetail, closeDetail, ope
   query.set('limit', '50')
   query.set('cluster', 'true')
   const { data } = usePolling<TicketList>(`${api}?${query}`, 0, true)
-  const { data: external, error: externalError } = usePolling<ExternalRuns>('/fleet/api/external', 0, true)
-  const externalIssue = externalError || external?.state === 'unavailable' ? t('clusterExternalUnavailable')
-    : external?.state === 'unsupported' ? t('clusterExternalUnsupported') : undefined
-  const showCluster = !!(data?.tickets.length || external?.count || externalIssue)
+  const { data: external, error: externalError, refresh: retryExternal } = usePolling<ExternalRuns>('/fleet/api/external', 0, true)
+  const { visible: showCluster, showExternal, unavailable } = clusterVisibility(data?.tickets.length ?? 0, external, externalError)
   const models = usePolling<SessionModelSettingsView>(showCluster && !model ? `${sessionModelsApi}?${params}` : undefined, 0, true)
-  useEffect(() => {
-    if (narrow && showCluster) closeDetail()
-  }, [narrow, showCluster, closeDetail])
   if (!showCluster) return null
   const sessionModel = model ? [model.model, model.reasoningEffort].filter(Boolean).join(' · ') : undefined
   return <FleetCluster tickets={data?.tickets ?? []} total={data?.total ?? 0} working={data?.running}
-    external={external} externalIssue={externalIssue} sessionModel={sessionModel} fleetDefault={models.data?.effective.ds}
-    t={t} narrow={narrow} closeDetail={closeDetail}
+    external={showExternal ? external : undefined} externalIssue={unavailable ? t('clusterExternalUnavailable') : undefined}
+    retryExternal={() => void retryExternal()} sessionModel={sessionModel} fleetDefault={models.data?.effective.ds}
+    t={t} closeDetail={closeDetail}
     renderDetail={(ticketId, narrow) => <ClusterTicketContent key={ticketId} ticketId={ticketId} openPanel={openPanel}
       openSidebar={narrow ? undefined : () => openDetail(ticketId)} t={t} />} />
 }

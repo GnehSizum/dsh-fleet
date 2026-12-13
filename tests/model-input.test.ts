@@ -26,6 +26,17 @@ it('labels the input and exposes a clickable option list', () => {
   expect(props.onChange).toHaveBeenCalledWith('custom-id')
 })
 
+it.each(['ArrowUp', 'ArrowDown', 'Enter'])('leaves %s to the IME until composition ends', (key) => {
+  const onKeyDown = vi.fn()
+  const view = ModelCombobox({ ...props, options: [], open: true, onKeyDown })
+  const input = view.props.children[1].props.children[0]
+  input.props.onKeyDown({ key, nativeEvent: { isComposing: true } })
+  input.props.onKeyDown({ key, nativeEvent: { keyCode: 229 } })
+  expect(onKeyDown).not.toHaveBeenCalled()
+  input.props.onKeyDown({ key, nativeEvent: { isComposing: false, keyCode: 13 } })
+  expect(onKeyDown).toHaveBeenCalledOnce()
+})
+
 it('shows the empty hint when there are no suggestions', () => {
   const view = ModelCombobox({ ...props, options: [], open: true })
   const combo = view.props.children[1]

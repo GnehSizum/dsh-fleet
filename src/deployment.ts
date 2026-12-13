@@ -34,6 +34,9 @@ const ds = Schema.object({
 export const Config = Schema.object({
   stateDir: Schema.string().required().pattern(/^\//),
   maxConcurrent: Schema.natural().min(1).default(4),
+  schedule: Schema.object({
+    repoConcurrency: Schema.natural().default(0),
+  }).default({}),
   pools: Schema.object({
     codex: Schema.natural().min(1).default(defaultPools.codex),
     agy: Schema.natural().min(1).default(defaultPools.agy),

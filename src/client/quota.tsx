@@ -5,9 +5,7 @@ import { agentLogos } from './agent-logos.tsx'
 
 type T = TranslateNS<'dshFleet'>
 type Kind = 'codex' | 'agy' | 'ds'
-const names = { codex: 'Codex', agy: 'Antigravity', ds: 'DeepSeek' }
 const kinds = ['codex', 'agy', 'ds'] as const
-const shortNames = { codex: 'Codex', agy: 'Agy', ds: 'DS' }
 const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 })
 const date = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 const warningThreshold = 10
@@ -16,9 +14,9 @@ export const quotaZh = {
   quotaTitle: '执行器额度', quotaPlan: '套餐', quotaCredits: '点数', quotaWeek: '每周', quotaFiveHours: '5 小时',
   quotaPrimary: '主窗口', quotaSecondary: '次窗口', quotaReset: '{time} 重置', quotaUpdated: '检测于 {time}', quota_ok: '正常', quotaLow: '低额度', quotaRailLow: '低额度',
   quota_expired: '登录已过期', quota_unconfigured: '未配置', quota_error: '读取失败',
-  quotaDeepSeekKey: '设置 DEEPSEEK_API_KEY', quotaAgyOld: '需要 agy 1.1.11 或更新版本。',
-  quotaAgyVersion: '无法识别 agy 版本。', quotaAgyMissing: '未在 PATH 中找到 agy。',
-  quotaAgyTimeout: 'agy 额度查询超时。', quotaAgyFailed: 'agy 额度命令执行失败。', quotaOutput: '未收到可用的额度数据。',
+  quotaDeepSeekKey: '设置 DEEPSEEK_API_KEY', quotaAgyOld: '需要 Antigravity CLI 1.1.11 或更新版本。',
+  quotaAgyVersion: '无法识别 Antigravity CLI 版本。', quotaAgyMissing: '未在 PATH 中找到 Antigravity CLI。',
+  quotaTimeout: '额度查询超时。', quotaAgyFailed: 'Antigravity CLI 额度命令执行失败。', quotaOutput: '未收到可用的额度数据。',
   quotaInvalidKey: '请检查 DeepSeek API Key。', quotaRequestFailed: '额度请求失败。', quotaLoadError: '无法加载额度。', quotaRefreshPending: '正在刷新…',
 }
 
@@ -26,9 +24,9 @@ export const quotaEn: Record<keyof typeof quotaZh, string> = {
   quotaTitle: 'Executor quota', quotaPlan: 'Plan', quotaCredits: 'Credits', quotaWeek: 'Weekly', quotaFiveHours: '5 hours',
   quotaPrimary: 'Primary window', quotaSecondary: 'Secondary window', quotaReset: 'Resets {time}', quotaUpdated: 'Checked {time}', quota_ok: 'Available', quotaLow: 'Low quota', quotaRailLow: 'Low',
   quota_expired: 'Login expired', quota_unconfigured: 'Not configured', quota_error: 'Unavailable',
-  quotaDeepSeekKey: 'Set DEEPSEEK_API_KEY', quotaAgyOld: 'Requires agy 1.1.11 or newer.',
-  quotaAgyVersion: 'Could not identify the agy version.', quotaAgyMissing: 'agy was not found on PATH.',
-  quotaAgyTimeout: 'The agy quota check timed out.', quotaAgyFailed: 'The agy quota command failed.', quotaOutput: 'No usable quota data was returned.',
+  quotaDeepSeekKey: 'Set DEEPSEEK_API_KEY', quotaAgyOld: 'Requires Antigravity CLI 1.1.11 or newer.',
+  quotaAgyVersion: 'Could not identify the Antigravity CLI version.', quotaAgyMissing: 'Antigravity CLI was not found on PATH.',
+  quotaTimeout: 'The quota check timed out.', quotaAgyFailed: 'The Antigravity CLI quota command failed.', quotaOutput: 'No usable quota data was returned.',
   quotaInvalidKey: 'Check the DeepSeek API key.', quotaRequestFailed: 'The quota request failed.', quotaLoadError: 'Could not load quota.', quotaRefreshPending: 'Refreshing…',
 }
 
@@ -74,9 +72,9 @@ function windowName(label: string, t: T) {
   return label
 }
 
-const issueLabels: Partial<Record<QuotaIssueCode, keyof typeof quotaZh>> = {
+const issueLabels: Record<QuotaIssueCode, keyof typeof quotaZh> = {
   version_old: 'quotaAgyOld', version_unknown: 'quotaAgyVersion', not_found: 'quotaAgyMissing',
-  timeout: 'quotaAgyTimeout', command_failed: 'quotaAgyFailed', output_invalid: 'quotaOutput', invalid_key: 'quotaInvalidKey', request_failed: 'quotaRequestFailed',
+  timeout: 'quotaTimeout', command_failed: 'quotaAgyFailed', output_invalid: 'quotaOutput', invalid_key: 'quotaInvalidKey', request_failed: 'quotaRequestFailed',
 }
 
 function QuotaStatusLine({ state, kind, remaining, t }: {
@@ -114,7 +112,7 @@ function WindowLine({ label, remaining, resetsAt, t }: { label: string; remainin
 function QuotaDetails({ data, t }: { data: FleetQuota; t: T }) {
   return <>
     <section>
-      <h3>{names.codex}</h3>
+      <h3>{agentLogos.codex.name}</h3>
       <QuotaStatusLine state={data.codex} kind="codex" remaining={minimum(data.codex.windows)} t={t} />
       {data.codex.status === 'ok' && <dl>
         {data.codex.plan && <div><dt>{t('quotaPlan')}</dt><dd>{data.codex.plan}</dd></div>}
@@ -124,14 +122,14 @@ function QuotaDetails({ data, t }: { data: FleetQuota; t: T }) {
       </dl>}
     </section>
     <section>
-      <h3>{names.agy}</h3>
+      <h3>{agentLogos.agy.name}</h3>
       <QuotaStatusLine state={data.agy} kind="agy" remaining={minimum(data.agy.windows)} t={t} />
       {data.agy.windows && <dl>{data.agy.windows.map((window, i) => <WindowLine key={i}
         label={`${/^Gemini/i.test(window.group) ? 'Gemini' : 'Claude + GPT'} · ${windowName(window.window, t)}`}
         remaining={window.remainingPercent} resetsAt={window.resetsAt} t={t} />)}</dl>}
     </section>
     <section>
-      <h3>{names.ds}</h3>
+      <h3>{agentLogos.ds.name}</h3>
       <QuotaStatusLine state={data.ds} kind="ds" t={t} />
       {data.ds.balances && <dl>{data.ds.balances.map(({ currency, total }, i) =>
         <div key={i}><dt>{currency}</dt><dd>{total}</dd></div>)}</dl>}
@@ -150,7 +148,7 @@ export function QuotaFooter({ wide, t, data, error, refresh }: {
   const warnings = items.filter(item => item.color === 'warning')
   const compact = (warnings.length ? warnings : items)
     .reduce((lowest, item) => item.priority < lowest.priority ? item : lowest)
-  const tooltip = items.map(({ kind, text, color }) => `${names[kind]} ${color === 'warning' ? t('quotaLow') + ' ' : ''}${text}`).join(' · ')
+  const tooltip = items.map(({ kind, text, color }) => `${agentLogos[kind].name} ${color === 'warning' ? t('quotaLow') + ' ' : ''}${text}`).join(' · ')
 
   const position = useCallback(() => {
     const rect = button.current?.getBoundingClientRect()
@@ -177,12 +175,12 @@ export function QuotaFooter({ wide, t, data, error, refresh }: {
       <span className="fleet-quota-full" aria-hidden="true">
         {items.map(({ kind, text, color }) => <span key={kind} className="fleet-quota-item" data-tone={color}>
           <img className="fleet-quota-logo" src={agentLogos[kind].src} alt="" />
-          <span className="fleet-quota-name">{names[kind]}</span>
+          <span className="fleet-quota-name">{agentLogos[kind].name}</span>
           <span className="fleet-quota-value">{text}</span>
         </span>)}
       </span>
       <span className="fleet-quota-compact" data-tone={compact.color} aria-hidden="true">
-        {shortNames[compact.kind]} {compact.color === 'warning' && t('quotaLow') + ' '}{compact.text}
+        {agentLogos[compact.kind].name} {compact.color === 'warning' && t('quotaLow') + ' '}{compact.text}
       </span>
       <span className="fleet-quota-rail" data-tone={compact.color} aria-hidden="true">
         {compact.color === 'warning' && <span>{t('quotaRailLow')}</span>}{compact.text}

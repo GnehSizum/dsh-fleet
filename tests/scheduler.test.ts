@@ -60,15 +60,15 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-function ticket(id: string, kind: AgentKind = 'codex') {
-  return store.createTicket({ id, title: id, brief: id, kind, repo: dir, cwd: join(dir, id), branch: id })
+function ticket(id: string, kind: AgentKind = 'codex', repo = dir) {
+  return store.createTicket({ id, title: id, brief: id, kind, repo, cwd: join(dir, id), branch: id })
 }
 
 const fallback = { enabled: true, from: 'codex', to: 'agy' } as const
 
 function schedule(adapter: AgentAdapter, maxConcurrent: number, timeoutMs = 5_000, other?: AgentAdapter,
   fallbackConfig?: ConstructorParameters<typeof Scheduler>[2]['fallback'],
-  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'modelCatalog' | 'modelSettings' | 'sessionModelSettings' | 'prepare' | 'quota' | 'budget'>>,
+  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'repoConcurrency' | 'modelCatalog' | 'modelSettings' | 'sessionModelSettings' | 'prepare' | 'quota' | 'budget'>>,
 ): Scheduler {
   const adapters = other ? [adapter, other] : [adapter]
   return new Scheduler(store, new Map(adapters.map((entry) => [entry.kind, entry])), {
@@ -207,6 +207,68 @@ it.each(['automatic retry', 'resume fallback'] as const)('rechecks before creati
   } finally {
     vi.useRealTimers()
   }
+})
+
+it.each([
+  [0, ['a1', 'a2', 'a3', 'b1', 'b2', 'c1']],
+  [1, ['a1', 'b1', 'c1', 'a2', 'b2', 'a3']],
+] as const)('schedules a batch and late arrivals with one global slot and repoConcurrency=%i', async (repoConcurrency, order) => {
+  expect(Config({ stateDir: dir }).schedule.repoConcurrency).toBe(0)
+  const adapter = new FakeAdapter()
+  scheduler = schedule(adapter, 1, 5_000, undefined, undefined, Config({ stateDir: dir, schedule: { repoConcurrency } }).schedule)
+  const jobs = ['a1', 'a2', 'a3', 'b1', 'b2', 'c1'].map(id => scheduler!.enqueue(ticket(id, 'codex', '/' + id[0])))
+  for (const id of order) {
+    await vi.waitFor(() => expect([...adapter.pending.keys()]).toEqual([id]))
+    adapter.ready(id)
+  }
+  await Promise.all(jobs)
+  expect(adapter.order).toEqual(order)
+  expect(adapter.peak).toBe(1)
+})
+
+it('enforces the repository cap across pools and keeps a blocked head ahead of its siblings', async () => {
+  const codex = new FakeAdapter()
+  const agy = new FakeAdapter('agy')
+  scheduler = schedule(codex, 4, 5_000, agy, undefined, { repoConcurrency: 1 })
+  scheduler.setPaused(true)
+  const jobs = [
+    scheduler.enqueue(ticket('a1', 'agy', '/a')),
+    scheduler.enqueue(ticket('a2', 'codex', '/a')),
+    scheduler.enqueue(ticket('b1', 'agy', '/b')),
+    scheduler.enqueue(ticket('b2', 'codex', '/b')),
+    scheduler.enqueue(ticket('c1', 'codex', '/c')),
+  ]
+  expect(scheduler.load()).toMatchObject({ active: 0, queued: 5 })
+  scheduler.setPaused(false)
+  await vi.waitFor(() => expect(codex.order).toEqual(['c1']))
+  expect(agy.order).toEqual(['a1'])
+  expect(scheduler.load()).toMatchObject({ active: 2, queued: 3 })
+  agy.ready('a1')
+  await vi.waitFor(() => expect(agy.order).toEqual(['a1', 'b1']))
+  expect(codex.order).toEqual(['c1', 'a2'])
+  codex.ready('c1')
+  codex.ready('a2')
+  await vi.waitFor(() => expect(scheduler!.load()).toMatchObject({ active: 1, queued: 1 }))
+  agy.ready('b1')
+  await vi.waitFor(() => expect(codex.order).toEqual(['c1', 'a2', 'b2']))
+  codex.ready('b2')
+  await Promise.all(jobs)
+})
+
+it('fills the configured number of slots for a single repository in FIFO order', async () => {
+  const adapter = new FakeAdapter()
+  scheduler = schedule(adapter, 4, 5_000, undefined, undefined, { repoConcurrency: 2 })
+  scheduler.setLimits({ pools: { codex: 4 } })
+  const jobs = ['a', 'b', 'c', 'd'].map(id => scheduler!.enqueue(ticket(id)))
+  await vi.waitFor(() => expect(adapter.order).toEqual(['a', 'b']))
+  adapter.ready('b')
+  await vi.waitFor(() => expect(adapter.order).toEqual(['a', 'b', 'c']))
+  adapter.ready('c')
+  await vi.waitFor(() => expect(adapter.order).toEqual(['a', 'b', 'c', 'd']))
+  adapter.ready('a')
+  adapter.ready('d')
+  await Promise.all(jobs)
+  expect(adapter.peak).toBe(2)
 })
 
 it('fills available slots in FIFO order, persists thread IDs and commits reports', async () => {
@@ -659,11 +721,15 @@ it('reports a non-retryable timeout and releases the slot after cancellation', a
 const networkFailure = executorFailure('network', 'Connection reset', 'ECONNRESET')
 const idleSlots = { active: 0, byKind: { codex: 0, agy: 0, ds: 0 }, queued: 0 }
 
-it.each([1, 2])('releases retry slots and redispatches in FIFO order with a Codex pool of one and global limit %i', async (maxConcurrent) => {
+it.each([
+  { maxConcurrent: 1, codex: 1, repoConcurrency: 0 },
+  { maxConcurrent: 2, codex: 1, repoConcurrency: 0 },
+  { maxConcurrent: 2, codex: 2, repoConcurrency: 1 },
+])('releases retry slots and redispatches in FIFO order with limits %o', async ({ maxConcurrent, codex, repoConcurrency }) => {
   vi.useFakeTimers()
   const adapter = new FakeAdapter()
-  scheduler = schedule(adapter, maxConcurrent, 120_000)
-  scheduler.setLimits({ pools: { codex: 1 } })
+  scheduler = schedule(adapter, maxConcurrent, 120_000, undefined, undefined, { repoConcurrency })
+  scheduler.setLimits({ pools: { codex } })
   try {
     const first = ticket('a')
     const a = scheduler.enqueue(first)

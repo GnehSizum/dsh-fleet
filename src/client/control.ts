@@ -32,17 +32,35 @@ export function elapsed(ms: number): string {
 export interface TicketFilters {
   state: TicketFilterState | 'needs'
   kind: 'all' | typeof kinds[number]
+  repo?: string
   q: string
   offset: number
   limit: typeof pageSizes[number]
 }
 
 export const initialTicketFilters = {
-  state: 'open', kind: 'all', q: '', offset: 0, limit: 20,
+  state: 'open', kind: 'all', repo: '', q: '', offset: 0, limit: 20,
 } satisfies TicketFilters
+
+export function clearedTicketFilters({ limit }: TicketFilters): TicketFilters {
+  return { ...initialTicketFilters, state: 'all', limit }
+}
+
+export function ticketEmptyState({ state, kind, repo, q }: TicketFilters, repos?: readonly string[]) {
+  if (repos?.length === 0) return 'noTickets'
+  return state === 'needs' && kind === 'all' && !repo && !q ? 'empty' : 'emptyAll'
+}
 
 export function ticketFiltersForTab(tab: 'needs' | 'tickets', filters: TicketFilters, needsOffset: number): TicketFilters {
   return tab === 'needs' ? { ...filters, state: 'needs', offset: needsOffset } : filters
+}
+
+export function isComposing(event: Pick<KeyboardEvent, 'isComposing' | 'keyCode'>) {
+  return event.isComposing || event.keyCode === 229
+}
+
+export function shouldSubmitAnswer(event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'isComposing' | 'keyCode'>) {
+  return event.key === 'Enter' && !event.shiftKey && !isComposing(event)
 }
 
 export function adjacentPanelTab(tab: PanelTab, key: string, rtl = false): PanelTab | undefined {
@@ -84,12 +102,13 @@ export function healthTicketFilters(issue: ReturnType<typeof healthIssues>[numbe
   } as const
 }
 
-export function ticketQueryString({ state, kind, q, offset, limit }: TicketFilters): string {
+export function ticketQueryString({ state, kind, repo, q, offset, limit }: TicketFilters): string {
   const params = new URLSearchParams({ offset: String(offset), limit: String(limit) })
   if (state === 'needs') params.set('needs', 'true')
   else if (state === 'deliveryIssues') params.set('deliveryIssues', 'true')
   else if (state !== 'all') params.set('state', state)
   if (kind !== 'all') params.set('kind', kind)
+  if (repo) params.set('repo', repo)
   if (q) params.set('q', q)
   return params.toString()
 }
@@ -122,6 +141,7 @@ export function ticketError(action: TicketAction, status?: number, code?: string
     case 'cancel_conflict': return 'cancelConflict'
     case 'attention_conflict': return 'answerConflict'
     case 'model_effort_unsupported': return 'modelRetryConflict'
+    case 'invalid_continuation': return 'invalid_continuation'
     case 'continuation_conflict': return 'continuationConflict'
     case 'stale_report': return 'readConflict'
     case 'recheck_conflict': return 'recheckConflict'

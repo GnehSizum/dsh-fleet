@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { maxModelLength, type CatalogModel } from '../model-settings.ts'
+import { isComposing } from './control.ts'
 
 export function filterModelOptions(catalog: readonly CatalogModel[] | undefined, suggestions: readonly string[], query: string) {
   const options = catalog?.length ? catalog : suggestions.map(id => ({ id, name: id }))
@@ -36,7 +37,7 @@ export function ModelCombobox({ id, label, value, placeholder, emptyLabel, inval
         maxLength={maxModelLength} value={value} placeholder={placeholder}
         aria-invalid={invalid} onClick={onOpen} onFocus={onOpen}
         onChange={(event) => onChange(event.currentTarget.value)}
-        onKeyDown={(event) => onKeyDown(event)} />
+        onKeyDown={(event) => { if (!isComposing(event.nativeEvent)) onKeyDown(event) }} />
       <button type="button" className="fleet-combo-toggle" tabIndex={-1}
         aria-label={label} aria-expanded={open} onMouseDown={event => event.preventDefault()} onClick={onToggle}>
         <span aria-hidden="true">▾</span>

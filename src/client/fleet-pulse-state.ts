@@ -1,6 +1,13 @@
+import type { ExternalRuns } from '../app/external-runs.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 
 export type ClusterTicket = ReturnType<FleetRuntime['status']>['tickets'][number]
+
+export function clusterVisibility(ticketCount: number, external: ExternalRuns | undefined, error: boolean) {
+  const unavailable = error || external?.state === 'unavailable'
+  const showExternal = !unavailable && external?.state === 'ok' && external.count > 0
+  return { visible: ticketCount > 0 || showExternal || unavailable, showExternal, unavailable }
+}
 
 export function clusterStatus({ state, stage }: Pick<ClusterTicket, 'state' | 'stage'>) {
   return stage === 'attention' ? 'attention' : state

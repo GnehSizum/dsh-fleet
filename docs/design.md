@@ -73,7 +73,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 | 事件 | `ctx.on('agent/created'\|'agent/disposed'\|'agent/status'\|'session/event')` | 恢复、健康、用量 |
 | 面板 | `ctx.webServer` 路由 + client 注入 | 舰队面板 |
 
-`cordis.patch.yml` 注册 `dsh-fleet`，宿主 profile 提供 `stateDir`、并发和模型路由配置。Web profile 的新 DS worker 使用宿主默认 agent 预设。兼容矩阵见 [预设验收](PRESETS.md)。
+`cordis.patch.yml` 注册 `dsh-fleet`，宿主 profile 提供 `stateDir`、并发和模型路由配置。Web 根会话与 DS worker 分别绑定预设。新 worker 优先使用具备文件读写能力的原生预设，首选 `standard`。兼容矩阵见 [预设验收](PRESETS.md)。
 
 ## 3. 领域模型与契约
 
@@ -244,7 +244,9 @@ agy acp [--process-per-session] [--sandbox]
 
 ### 4.3 ds（原生 Session）
 
-Web 宿主通过 `sessionController` 查找 `fleet-<ticketId>`，在需要新建时传入 `sessionId` 和工单 worktree 的 `cwd`。新会话由 DSH 应用宿主默认预设，续跑使用原会话。Fleet 在投递前绑定 worker 工具守卫，从最终助手消息解析 JSON 报告。无助手输出时记录 `ds_no_output`，报告解析失败时记录 `invalid_report`。
+Web 宿主通过 `sessionController` 查找 `fleet-<ticketId>`，在需要新建时传入 `sessionId` 和工单 worktree 的 `cwd`。宿主提供预设注册表时，Fleet 每次新建都重新核实工具能力并传入 `agentPreset`。优先选择具备读写能力的 `standard`，其次选择其他合格的原生预设，再回退到受限 PTC。没有可核实的合格预设时停止创建。宿主未提供注册表时由 DSH 决定预设。续跑沿用原会话的实际预设。
+
+Fleet 在投递前绑定 worker 工具守卫，从最终助手消息解析 JSON 报告。无助手输出时记录 `ds_no_output`，报告解析失败时记录 `invalid_report`。
 
 ### 4.4 续跑（三条路径）
 
@@ -366,7 +368,7 @@ L2 不可用、超时或响应无效时，`onUnavailable` 支持 `deny`（默认
 | Web 预设 | 独立 Web profile 上运行 fixture 模型，验证原生工具、PTC SDK 和模型侧回包。另有可选的 PTC 真实 worker 验收，见 [复现命令](PRESETS.md) |
 | e2e | 临时 git 仓库 + 真 codex/真 agy 各跑一个 trivial 任务，断言 diff 与 Report |
 | 混沌 | `kill -9` adapter 进程、断网、409/400，断言熔断与恢复注记 |
-| 回归 | `pnpm check`（typecheck + vitest + build），与 prototype 相同 |
+| 回归 | Ubuntu 和 macOS 的 CI 均运行无凭据的 `pnpm check`（typecheck + vitest + build），不含独立 Web 验收脚本 |
 
 README 中的真实 DSH headless 验收记录仅覆盖 `0.1.3`。Sprint 1 回归使用 fake adapter、mock ACP、本地 CLI 替身与临时 SQLite，真实浏览器验收由 DS 侧执行。
 
@@ -581,7 +583,7 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 
 ## 0.14.0 模型与推理档位校验
 
-- 调度器在领取运行轮次前，按单次、会话、面板、Cordis 逐字段解析模型和档位。Codex 和 DeepSeek 共用模型设置页的目录缓存。首次探测或缓存到期时，目录查询最多等待 2 秒。各来源的失败处理见 0.17.0。
+- 调度器在领取运行轮次前，按单次、会话、面板、Cordis 逐字段解析模型和档位。Codex 和 DeepSeek 与模型设置页共用目录缓存。调度器只刷新当前执行器的来源，尚无成功记录时最多等待 1 秒，停止等待后共享探测仍可继续。已有成功记录时直接使用缓存，过期后在后台刷新。Antigravity 派工跳过目录查询。各来源的探测期限和失败处理见 0.17.0。
 - 已知模型的档位列表非空时，调度器校验实际传给执行器的档位。冲突以 `model_effort_unsupported`（`config`）结算，摘要列出两个字段的来源和可用档位。本轮执行器不启动，也不触发自动重试、熔断或交接。回答后续跑、手动重试和恢复重排经过同一入口。自动重试及续跑不可用后改为新建会话时，在创建下一轮前重新解析。Codex → Antigravity 交接沿用目标执行器设置，由 Antigravity 忽略档位。
 - 留空模型沿用上一级。执行器默认模型、未知模型或空档位列表允许继续启动。面板与会话设置在保存草稿前检查已知能力，显示继承档位的兼容状态。切换模型会清除冲突的显式档位并回到继承。如果继承值仍有冲突，设置页标出可用档位并要求手动选择后保存。
 
@@ -600,7 +602,7 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 
 ## 0.17.0 模型目录和外部运行状态
 
-- Codex、Antigravity 和 DeepSeek 各自保存最近成功的目录、成功时间和最近一次失败信息。成功后缓存 10 分钟，包括成功读取空目录。探测失败或达到 2 秒期限时保留最近成功数据，并在 60 秒后由下一次设置 GET 或调度器目录查询触发重试。同一来源的并发查询共享进行中的探测。超时后的响应会被丢弃。
+- Codex、Antigravity 和 DeepSeek 各自保存最近成功的目录、成功时间和最近一次失败信息。成功后缓存 10 分钟，包括成功读取空目录。每个来源的探测上限为 30 秒。失败或超时时保留最近成功数据，60 秒后由下一次设置 GET 或调度器对该来源的查询触发重试。同一来源的并发查询共享进行中的探测。超时后的响应会被丢弃。
 - 面板与会话模型设置响应共用 `catalog` 和 `catalogStatus`。来源状态为 `ok`、`stale` 或 `error`，`updatedAt` 记录上次成功的 Unix 毫秒时间戳，尚无成功记录时为 `null`。错误信息使用固定文本。设置页在每个执行器旁显示状态。
 - Linux 探测扫描当前 DSH 宿主进程树，过滤管理命令，通过 PID 和启动时间排除 Fleet 创建且仍在运行的子树。数据库中未结算的运行还需匹配宿主启动与 PID 命名空间。缺少启动时间的记录无法单独证明进程身份，PID 复用后的新进程可按当前命令计入。
 - 外部探测结果缓存 3 秒，提供 `state`、`checkedAt` 和兼容计数 `count`、`byKind`。可靠计数的状态为 `ok`。非 Linux 返回 `unsupported`，扫描失败返回 `unavailable` 与固定错误信息，两种情况下集群都显示「外部 ?」。

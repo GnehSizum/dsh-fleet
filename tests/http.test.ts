@@ -387,11 +387,12 @@ it('returns the ticket list and looks up detail by decoded ticket ID', async () 
 
 it('passes filters and a bounded page to the runtime', async () => {
   const { fleet, call } = fixture()
-  fleet.status.mockReturnValueOnce({ tickets: [], total: 4 })
+  const repo = '/work/仓库 + #1'
+  fleet.status.mockReturnValueOnce({ tickets: [], total: 4, repos: [repo] })
   const q = '摘要 + 100%'
-  expect(await call(`${prefix}?state=ended&kind=ds&q=${encodeURIComponent(q)}&offset=20&limit=501`))
-    .toEqual({ status: 200, payload: { tickets: [], total: 4, offset: 20, limit: 200 } })
-  expect(fleet.status).toHaveBeenLastCalledWith({ state: 'ended', kind: 'ds', q, offset: 20, limit: 200 })
+  expect(await call(`${prefix}?state=ended&kind=ds&repo=${encodeURIComponent(repo)}&includeRepos=true&q=${encodeURIComponent(q)}&offset=20&limit=501`))
+    .toEqual({ status: 200, payload: { tickets: [], total: 4, repos: [repo], offset: 20, limit: 200 } })
+  expect(fleet.status).toHaveBeenLastCalledWith({ state: 'ended', kind: 'ds', repo, includeRepos: true, q, offset: 20, limit: 200 })
   expect(await call(`${prefix}?limit=9007199254740992`))
     .toEqual({ status: 200, payload: { tickets: [], total: 0, offset: 0, limit: 200 } })
   expect((await call(`${prefix}?state=blocked&q=${'中'.repeat(200)}`)).status).toBe(200)
@@ -399,11 +400,42 @@ it('passes filters and a bounded page to the runtime', async () => {
   expect(fleet.status).toHaveBeenLastCalledWith({ needs: true, kind: 'ds', offset: 0, limit: 50 })
 })
 
+it('returns repository choices on empty pages and scopes them to the requested session', async () => {
+  const stateDir = await tempDir('repo-api')
+  let stop: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { stop = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.mount()
+    runtime.control({ paused: true })
+    const { fleet, call } = fixture()
+    fleet.status.mockImplementation(runtime.status.bind(runtime))
+    const list = async (query: string) => (await call(`${prefix}?includeRepos=true&${query}`)).payload
+    expect(await list('needs=true')).toMatchObject({ total: 0, repos: [] })
+    const repos = ['/a + #1', '/b']
+    for (const repo of repos) {
+      runtime.delegate({ kind: 'codex', repo, brief: 'Test' }, new AbortController().signal, repo === '/b' ? 'two' : 'one')
+    }
+    expect(await list('needs=true')).toMatchObject({ total: 0, repos })
+    expect(await list('session=two&state=done')).toMatchObject({ total: 0, repos: ['/b'] })
+    expect(await list(`repo=${encodeURIComponent(repos[0])}&limit=1`)).toMatchObject({
+      total: 1, repos, tickets: [{ repo: repos[0] }],
+    })
+  } finally {
+    await stop?.()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
 it('maps session to initiatorSession and combines it with needs, state and kind', async () => {
   const { fleet, call } = fixture()
   const initiatorSession = 'session-示例+1'
   const ticket = {
-    id: 'ticket-a', title: 'Example', kind: 'ds', mode: 'implement', state: 'blocked', stage: 'attention',
+    id: 'ticket-a', title: 'Example', repo: '/repo', kind: 'ds', mode: 'implement', state: 'blocked', stage: 'attention',
     usage: { inputTokens: null, outputTokens: null, totalTokens: null },
     initiatorSession, generation: 1, currentRunId: 'run', elapsedMs: 0, runElapsedMs: 0, summary: null, model: null, effort: null,
   } as const
@@ -428,6 +460,7 @@ it('forwards cluster and direct ticket queries', async () => {
 
 it.each([
   'state=unknown', 'state=all', 'kind=unknown', 'kind=', 'limit=0', 'limit=-1', 'limit=1.5',
+  'repo=', 'repo=relative', 'repo=/a&repo=/b', 'repo=/a%00b', 'includeRepos=false',
   'limit=', 'offset=-1', 'offset=2e3', 'offset=9007199254740992', 'needs=false', `q=${'中'.repeat(201)}`,
   'session=', 'session=%20', 'session=two+words', 'session=a%00b', 'session=%FF', 'session=a&session=b',
   `session=${'a'.repeat(129)}`,

@@ -43,6 +43,8 @@ const ticketQuery = z.object({
   deliveryIssues: z.literal('true').transform(() => true as const).optional(),
   needs: z.literal('true').transform(() => true as const).optional(),
   kind: z.enum(['codex', 'agy', 'ds']).optional(),
+  repo: z.string().min(1).max(4096).startsWith('/').regex(/^[^\0]+$/).optional(),
+  includeRepos: z.literal('true').transform(() => true as const).optional(),
   q: z.string().max(200).optional(),
   session: z.string().min(1).max(128).regex(/^[^\s\p{Cc}\uFFFD]+$/u).optional(),
   offset: z.string().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).default(0),
@@ -219,7 +221,7 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           settingsResult(res, fleet.updateSessionModelSettings(session, changes))
         } else if (req.method === 'GET' && pathname === '/fleet/api/tickets') {
           const query = ticketQuery.safeParse(Object.fromEntries(url.searchParams))
-          if (!query.success || url.searchParams.getAll('session').length > 1 ||
+          if (!query.success || url.searchParams.getAll('session').length > 1 || url.searchParams.getAll('repo').length > 1 ||
               (query.data.cluster && !query.data.session)) {
             json(res, 400, { error: 'Invalid Fleet ticket query' })
             return

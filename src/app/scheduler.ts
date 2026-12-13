@@ -25,6 +25,7 @@ type Catalog = ReturnType<typeof createModelCatalog>
 
 interface Options {
   maxConcurrent: number
+  repoConcurrency?: number
   pools?: Readonly<Record<AgentKind, number>>
   fallback?: DeploymentConfig['fallback']
   budget?: DeploymentConfig['budget']
@@ -101,6 +102,9 @@ export class Scheduler {
   private readonly shutdown = new AbortController()
   private readonly openUntil = new Map<AgentKind, number>()
   private readonly activeByKind: Record<AgentKind, number> = { codex: 0, agy: 0, ds: 0 }
+  // Insertion order tracks repository turns, values count held slots.
+  private readonly activeByRepo = new Map<string, number>()
+  private lastRepo?: string
   private limits: FleetLimits = { maxConcurrent: 1, pools: { ...defaultPools } }
   private active = 0
   private closed = false
@@ -383,6 +387,7 @@ export class Scheduler {
     if (queued >= 0) {
       this.queue.splice(queued, 1)
       this.settle(job, failure('cancelled', reason))
+      this.pump()
     }
     const result = await job.promise
     return result.ok || result.error.code !== 'stale_result'
@@ -422,14 +427,40 @@ export class Scheduler {
     return Promise.race([pending, waitForRetry(1_000, signal)]).finally(() => stop.abort())
   }
 
+  private nextDispatch(): number {
+    const available = ({ job: { slot, ticket: { kind } }, catalog }: Dispatch) =>
+      catalog !== 'pending' && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind]
+    const limit = this.options.repoConcurrency
+    if (!limit) return this.queue.findIndex(available)
+
+    // Only the head may start, even if a later job uses a different pool.
+    const heads = new Map<string, number>()
+    this.queue.forEach(({ job: { ticket: { repo } } }, index) => {
+      if (!heads.has(repo)) heads.set(repo, index)
+      if (!this.activeByRepo.has(repo)) this.activeByRepo.set(repo, 0)
+    })
+    // Rotate after admitting arrivals since the previous dispatch, including with one global slot.
+    if (this.lastRepo !== undefined) {
+      const active = this.activeByRepo.get(this.lastRepo)!
+      this.activeByRepo.delete(this.lastRepo)
+      this.activeByRepo.set(this.lastRepo, active)
+      this.lastRepo = undefined
+    }
+    for (const [repo, active] of this.activeByRepo) {
+      const index = heads.get(repo)
+      if (index === undefined && !active) this.activeByRepo.delete(repo)
+      if (index !== undefined && active < limit && available(this.queue[index])) return index
+    }
+    return -1
+  }
+
   private pump(): void {
     while (!this.closed && !this.paused && this.active < this.limits.maxConcurrent) {
-      const index = this.queue.findIndex(({ job: { slot, ticket: { kind } }, catalog }) =>
-        catalog !== 'pending' && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind])
+      const index = this.nextDispatch()
       if (index < 0) return
       const entry = this.queue[index]
       const { job, resume } = entry
-      const { kind } = job.ticket
+      const { kind, repo } = job.ticket
       const settings = this.options.defaults.get(kind)
       if (!resume && !entry.catalog && kind !== 'agy' && this.options.modelCatalog && settings) {
         // Leave the slot available to unrelated jobs while the first lookup is pending.
@@ -447,6 +478,10 @@ export class Scheduler {
       job.slot = kind
       this.active++
       this.activeByKind[kind]++
+      if (this.options.repoConcurrency) {
+        this.activeByRepo.set(repo, this.activeByRepo.get(repo)! + 1)
+        this.lastRepo = repo
+      }
       if (resume) {
         resume()
         continue
@@ -466,6 +501,10 @@ export class Scheduler {
     job.slot = undefined
     this.active--
     this.activeByKind[kind]--
+    if (this.options.repoConcurrency) {
+      const { repo } = job.ticket
+      this.activeByRepo.set(repo, this.activeByRepo.get(repo)! - 1)
+    }
     this.pump()
   }
 
@@ -481,7 +520,10 @@ export class Scheduler {
     const entry = { job, resume: resolve }
     const onAbort = () => {
       const index = this.queue.indexOf(entry)
-      if (index >= 0) this.queue.splice(index, 1)
+      if (index >= 0) {
+        this.queue.splice(index, 1)
+        this.pump()
+      }
       resolve()
     }
     signal.addEventListener('abort', onAbort, { once: true })

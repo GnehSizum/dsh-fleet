@@ -27,6 +27,7 @@ const ticketStages = [null, 'attention', 'failedUnreviewed', 'readyUnreviewed', 
 export type TicketStage = NonNullable<typeof ticketStages[number]>
 
 export interface TicketQuery {
+  repo?: string
   state?: typeof ticketStateFilters[number]
   needs?: true
   deliveryIssues?: true
@@ -486,7 +487,13 @@ export class TicketStore {
       { ticketId: string; title: string; summary: string; at: number } | undefined
   }
 
-  queryTickets({ state, kind, q, needs, deliveryIssues, initiatorSession, cluster, offset = 0, limit = defaultTicketLimit }: TicketQuery = {}, ticketId?: string): {
+  listRepos(initiatorSession?: string): string[] {
+    return this.db.prepare(`SELECT DISTINCT repo FROM tickets
+      WHERE (? IS NULL OR initiator_session = ?) ORDER BY repo`)
+      .all(initiatorSession ?? null, initiatorSession ?? null).map(({ repo }) => String(repo))
+  }
+
+  queryTickets({ state, kind, repo, q, needs, deliveryIssues, initiatorSession, cluster, offset = 0, limit = defaultTicketLimit }: TicketQuery = {}, ticketId?: string): {
     items: (Ticket & {
       usage: TokenSummary; stage: TicketStage | null; summary: string | null; runModel: string | null; runEffort: string | null
       startedAt: number | null; finishedAt: number | null
@@ -510,6 +517,7 @@ export class TicketStore {
           ${deliveryIssues ? `AND id IN (SELECT ticket_id FROM deliveries WHERE (${stuckDelivery}) OR (${droppedDelivery}))` : ''}
           AND ($states IS NULL OR state IN (SELECT value FROM json_each($states)))
           AND ($kind IS NULL OR kind = $kind)
+          AND ($repo IS NULL OR repo = $repo)
           AND ($session IS NULL OR tickets.initiator_session = $session)
           AND ($q IS NULL OR '#' || substr(id, 1, 8) = $q OR instr(fleet_lower(title), $q) > 0 OR instr(fleet_lower(${searchableSummary}), $q) > 0)
       ), matching AS (
@@ -541,6 +549,7 @@ export class TicketStore {
       $cluster: cluster ? 1 : 0,
       $states: states ? JSON.stringify(states) : null,
       $kind: kind ?? null,
+      $repo: repo ?? null,
       $session: initiatorSession ?? null,
       $q: q?.toLowerCase() || null,
       $limit: Math.min(maxTicketLimit, Math.max(1, limit)),

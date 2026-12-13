@@ -1,11 +1,64 @@
 import { expect, it } from 'vitest'
+import { panelStyles } from '../src/client/panel-styles.ts'
+import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
+import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
 import {
-  adjacentPanelTab, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
-  initialTicketFilters, pageBounds, parseLimitDraft, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
+  adjacentPanelTab, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
+  initialTicketFilters, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
+
+it('localizes known service errors and statuses while preserving unknown values', () => {
+  const translate = (dict: typeof statusEn) => (key: string) => dict[key as keyof typeof dict]
+  expect(statusLabel('Model catalog probe timed out', translate(statusZh))).toBe('模型目录探测超时')
+  expect(statusLabel('agy_error', translate(statusEn))).toBe('Antigravity execution failed')
+  expect(statusLabel('ds_error', translate(statusZh))).toBe('DeepSeek 执行失败')
+  expect(statusLabel('completed', translate(statusZh))).toBe('已完成')
+  expect(statusLabel('custom ds / agy', translate(statusEn))).toBe('custom ds / agy')
+})
+
+it.each([0, 1])('keeps small text and focus contrast on theme %i', theme => {
+  function luminance(name: string) {
+    const pair = panelStyles.split('--fleet-' + name + ': light-dark(')[1].split(')')[0]
+    const hex = pair.split(', ')[theme].slice(1)
+    const rgb = hex.length === 3 ? [...hex].map(digit => digit + digit) : hex.match(/../g)!
+    return rgb.reduce((sum, channel, i) => {
+      const value = parseInt(channel, 16) / 255
+      const linear = value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4
+      return sum + linear * [.2126, .7152, .0722][i]
+    }, 0)
+  }
+  function contrast(foreground: string, background: string) {
+    const a = luminance(foreground)
+    const b = luminance(background)
+    return (Math.max(a, b) + .05) / (Math.min(a, b) + .05)
+  }
+  for (const background of ['canvas', 'surface', 'fill']) {
+    for (const text of ['text', 'muted', 'accent-text', 'positive', 'warning', 'danger', 'cluster-accent', 'cluster-muted']) {
+      expect(contrast(text, background), text + ' on ' + background).toBeGreaterThanOrEqual(4.5)
+    }
+    expect(contrast('accent', background)).toBeGreaterThanOrEqual(3)
+  }
+  expect(contrast('primary-ink', 'primary-fill')).toBeGreaterThanOrEqual(4.5)
+})
+
+it('uses the available panel width in rem and the cluster width in pixels', () => {
+  expect(isNarrow('panel', 700, 16)).toBe(true)
+  expect(isNarrow('panel', 752, 16)).toBe(false)
+  expect(isNarrow('panel', 752, 18)).toBe(true)
+  expect(isNarrow('cluster', 719, 16)).toBe(true)
+  expect(isNarrow('cluster', 720, 16)).toBe(false)
+})
+
+it('submits only Enter outside composition and leaves Shift+Enter for the textarea', () => {
+  const enter = { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13 }
+  expect(shouldSubmitAnswer(enter)).toBe(true)
+  for (const change of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }, { key: ' ' }]) {
+    expect(shouldSubmitAnswer({ ...enter, ...change })).toBe(false)
+  }
+})
 
 it('keeps healthy status quiet and routes at most three issues to the Tickets tab with filters', () => {
   const health: FleetHealth = {
@@ -93,9 +146,22 @@ it('defaults Tickets to open and offers every ticket state and All', () => {
 })
 
 it('shares search and executor filters while keeping each list state and page', () => {
-  const filters = { ...initialTicketFilters, state: 'done', kind: 'ds', q: '报告', limit: 10, offset: 20 } as const
+  const filters = { ...initialTicketFilters, state: 'done', kind: 'ds', repo: '/repo', q: '报告', limit: 10, offset: 20 } as const
   expect(ticketFiltersForTab('needs', filters, 10)).toEqual({ ...filters, state: 'needs', offset: 10 })
   expect(ticketFiltersForTab('tickets', filters, 10)).toEqual(filters)
+})
+
+it('distinguishes first use, no pending work and no matches, then clears to all with the same page size', () => {
+  const needs = ticketFiltersForTab('needs', initialTicketFilters, 0)
+  const filtered = { ...needs, repo: '/b', offset: 50, limit: 50 } as const
+  expect(ticketEmptyState(needs, [])).toBe('noTickets')
+  expect(ticketEmptyState(initialTicketFilters, [])).toBe('noTickets')
+  expect(ticketEmptyState(needs, ['/a'])).toBe('empty')
+  expect(ticketEmptyState(initialTicketFilters, ['/a'])).toBe('emptyAll')
+  expect(ticketEmptyState(filtered, ['/a', '/b'])).toBe('emptyAll')
+  const cleared = clearedTicketFilters({ ...filtered, kind: 'ds', q: 'test' })
+  expect(cleared).toEqual({ state: 'all', repo: '', kind: 'all', q: '', offset: 0, limit: 50 })
+  expect(ticketQueryString(cleared)).toBe('offset=0&limit=50')
 })
 
 it('builds ticket queries with only active filters and the current page', () => {
@@ -107,9 +173,10 @@ it('builds ticket queries with only active filters and the current page', () => 
     .toBe('offset=0&limit=20&state=open')
   expect(ticketQueryString({ state: 'waiting', kind: 'all', q: '', offset: 0, limit: 20 }))
     .toBe('offset=0&limit=20&state=waiting')
-  const query = ticketQueryString({ state: 'blocked', kind: 'ds', q: '报告 + 100%', offset: 10, limit: 10 })
+  const repo = '/tmp/仓库 + % #&'
+  const query = ticketQueryString({ state: 'blocked', kind: 'ds', repo, q: '报告 + 100%', offset: 10, limit: 10 })
   expect(Object.fromEntries(new URLSearchParams(query))).toEqual({
-    state: 'blocked', kind: 'ds', q: '报告 + 100%', offset: '10', limit: '10',
+    state: 'blocked', kind: 'ds', repo, q: '报告 + 100%', offset: '10', limit: '10',
   })
 })
 
