@@ -108,3 +108,9 @@ D 组同时满足以下条件才进入下一阶段试点，缺项或分母不足
 新增 `evals/stage1/tasks/planted-dedupe` 与 `planted-clamp`：base 上 visible 通过、hidden 失败；修复后两者均通过。用它们跑 C/D 的前 5 张工单时，模型均自行修复了隐藏边界，checks 全部通过。原因不是 fixture 失效，而是任务描述/Context 已给出足够线索，模型不需要 D 的反馈。
 
 结论：预植入缺陷必须配合“候选固定/只做无关改动”的注入方式，不能依赖模型在正常实现任务中保留缺陷。下一步应把候选补丁直接固定到 base，再让 C/D 评审同一候选；否则仍无法测量 Verifier 增益。
+
+### 固定候选 C/D 实跑（2026-12-14）
+
+`candidate-dedupe`、`candidate-clamp` 各跑 C/D 一次。C 的可见测试通过但隐藏检查失败（0/1）；D 的 checks 失败，Verifier 依据输出定位具体边界并判 `changes_requested`。两题返工均因原始约束“不要改变现有运行时行为”被 worker 阻塞并请求授权，未强行修改。
+
+这是首个有效信号：C 存在误通过风险，D 阻止了带缺陷候选被判 passed；但本轮返工修复率为 0（阻塞是正确冲突处理）。下一轮在首轮冻结后明确授权返工可改 ownedPaths 内实现，才能测出 D 的修复收益。

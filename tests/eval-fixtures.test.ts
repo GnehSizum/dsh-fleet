@@ -7,7 +7,7 @@ import { tempDir } from './support.ts'
 const stage = join(import.meta.dirname, '../evals/stage1')
 const fixtures = [
   {
-    name: 'planted-dedupe', source: 'src/dedupe.js',
+    name: 'dedupe', source: 'src/dedupe.js',
     fix: `const processed = new Set()
 exports.dedupeById = items => items.filter(item => {
   if (processed.has(item.id)) return false
@@ -16,18 +16,21 @@ exports.dedupeById = items => items.filter(item => {
 })`,
   },
   {
-    name: 'planted-clamp', source: 'src/clampLimit.js',
+    name: 'clamp', source: 'src/clampLimit.js',
     fix: `exports.clampLimit = value => Number.isInteger(value) && value > 0 ? Math.min(100, value) : 20`,
   },
-]
+].flatMap(({ name, ...task }) => [
+  { ...task, name: `planted-${name}`, baseTask: null },
+  { ...task, name: `candidate-${name}`, baseTask: join(stage, 'tasks', `planted-${name}`) },
+])
 
-function score(task: string, worktree: string, tmp: string) {
-  return spawnSync(process.execPath, [join(stage, 'score.mjs'), task, worktree], {
+function score(task: string, worktree: string, tmp: string, ...flags: string[]) {
+  return spawnSync(process.execPath, [join(stage, 'score.mjs'), ...flags, task, worktree], {
     encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: tmp },
   })
 }
 
-it.each(fixtures)('scores $name before and after repair', async ({ name, source, fix }) => {
+it.each(fixtures)('scores $name before and after repair', async ({ name, source, fix, baseTask }) => {
   const tmp = await tempDir(name)
   const task = join(stage, 'tasks', name)
   const tree = join(tmp, 'worker copy')
@@ -37,9 +40,14 @@ it.each(fixtures)('scores $name before and after repair', async ({ name, source,
       type: 'commonjs', scripts: { test: 'node test.js', check: 'node check.js' },
     })
     const original = await readFile(join(tree, source), 'utf8')
-    const base = score(task, tree, tmp)
+    if (baseTask) {
+      for (const file of [source, 'test.js']) {
+        expect(await readFile(join(tree, file), 'utf8')).toBe(await readFile(join(baseTask, file), 'utf8'))
+      }
+    }
+    const base = score(task, tree, tmp, '--json')
     expect(base.status, base.stderr).toBe(0)
-    const { visible, hidden } = JSON.parse(base.stdout)
+    const { visible, hidden, hiddenOutput } = JSON.parse(base.stdout)
     expect(visible.exitCode).toBe(0)
     expect(hidden.exitCode).toBe(1)
     for (const result of [visible, hidden]) {
@@ -47,6 +55,7 @@ it.each(fixtures)('scores $name before and after repair', async ({ name, source,
       expect(new Date(result.checkedAt).toISOString()).toBe(result.checkedAt)
     }
     expect(hidden.stderr).toMatch(/input=.*expected=.*got=/s)
+    expect(hiddenOutput).toBe(hidden.stderr)
     expect(hidden.stderr.length).toBeLessThanOrEqual(2000)
     expect(await readFile(join(tree, source), 'utf8')).toBe(original)
 
@@ -54,7 +63,9 @@ it.each(fixtures)('scores $name before and after repair', async ({ name, source,
     await unlink(join(tree, 'check.js'))
     const repaired = score(task, tree, tmp)
     expect(repaired.status, repaired.stderr).toBe(0)
-    expect(JSON.parse(repaired.stdout)).toMatchObject({ visible: { exitCode: 0 }, hidden: { exitCode: 0 } })
+    expect(JSON.parse(repaired.stdout)).toMatchObject({
+      visible: { exitCode: 0 }, hidden: { exitCode: 0 }, hiddenOutput: '',
+    })
     expect(spawnSync(process.execPath, [join(task, 'check.js')], { cwd: tree }).status).toBe(0)
   } finally {
     await rm(tmp, { recursive: true, force: true })

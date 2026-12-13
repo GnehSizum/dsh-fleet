@@ -2,11 +2,14 @@ import { spawnSync } from 'node:child_process'
 import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
 
 const tasks = join(import.meta.dirname, 'tasks')
 const sources = new Map([
   ['planted-dedupe', 'src/dedupe.js'],
   ['planted-clamp', 'src/clampLimit.js'],
+  ['candidate-dedupe', 'src/dedupe.js'],
+  ['candidate-clamp', 'src/clampLimit.js'],
   ['merge', 'src/merge.js'],
   ['pagination', 'src/clampLimit.js'],
 ])
@@ -64,15 +67,16 @@ function score(taskDir, worktree) {
     const visible = run(cwd, ['test'])
     copyFileSync(check, join(cwd, 'check.js'))
     const hidden = run(cwd, ['run', 'check'])
-    return { visible, hidden }
+    return { visible, hidden, hiddenOutput: hidden.stderr ?? '' }
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
 }
 
 try {
-  if (process.argv.length !== 4) throw new Error('Usage: node score.mjs <task-dir> <worktree>')
-  console.log(JSON.stringify(score(process.argv[2], process.argv[3])))
+  const { positionals } = parseArgs({ options: { json: { type: 'boolean' } }, allowPositionals: true })
+  if (positionals.length !== 2) throw new Error('Usage: node score.mjs [--json] <task-dir> <worktree>')
+  console.log(JSON.stringify(score(positionals[0], positionals[1])))
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1

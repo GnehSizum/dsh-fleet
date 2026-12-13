@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.28.4] - 2026-12-14
+
+### Tests / Docs
+
+- 新增 `candidate-dedupe`、`candidate-clamp` 固定候选评审 fixtures 与 C/D 实跑记录。
+- 实跑：C 可见测试绿、隐藏检查红；D 的 checks 失败并被 Verifier 定位为 changes_requested。返工因“不改变行为”约束被正确阻塞，检出有效、修复率本轮为 0。
+
 ## [0.28.3] - 2026-12-14
 
 ### Tests / Docs
