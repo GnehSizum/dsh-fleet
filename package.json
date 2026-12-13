@@ -11,7 +11,11 @@
     "antigravity",
     "deepseek"
   ],
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GnehSizum/dsh-fleet.git"
+  },
   "type": "module",
   "main": "lib/index.js",
   "exports": {
