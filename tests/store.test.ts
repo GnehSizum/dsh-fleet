@@ -615,3 +615,38 @@ it('commits twenty writes across concurrent SQLite connections', async () => {
   expect(results).toEqual(Array.from({ length: 4 }, () => ({ status: 'fulfilled', value: undefined })))
   expect(store.listTickets()).toHaveLength(20)
 })
+
+it('filters exactly the stuck and latest non-withdrawn failures and only retries eligible targets', () => {
+  const seed = (id: string, sessionId = 'root') => {
+    const ticket = insert(id, { initiatorSession: 'root' })
+    store.finishQueued(ticket, 'host', 'ready', { state: 'ready', summary: 'Ready' }, 'Ready')
+    store.enqueueDelivery({ ticketId: id, runKey: id, sessionId, messageId: 'notice-' + id, text: 'notice' })
+  }
+  for (const reason of ['session/deleted', 'session/not-found', 'session/worker', 'withdrawn']) {
+    seed(reason)
+    const [claim] = store.claimDueDeliveries(Date.now(), 1)
+    store.markDropped(reason, reason, claim.lockedAt)
+    expect(store.latestDelivery(reason)?.canRetry).toBe(false)
+    expect(store.retryDelivery(reason, reason)).toBe(false)
+  }
+  seed('mismatch', 'other')
+  const [other] = store.claimDueDeliveries(Date.now(), 1)
+  store.markDropped(other.runKey, 'ECONNRESET', other.lockedAt)
+  expect(store.retryDelivery('mismatch', other.runKey)).toBe(false)
+  seed('12345678-stuck')
+  for (let i = 0; i < 3; i++) {
+    const [claim] = store.claimDueDeliveries(Date.now(), 1)
+    expect(store.retryDelivery(claim.ticketId, claim.runKey)).toBe(false)
+    store.markRetry(claim.runKey, 'ECONNRESET', Date.now(), claim.lockedAt)
+  }
+  seed('pending')
+  expect(store.deliveryHealth()).toEqual({ pendingDeliveries: 2, stuckDeliveries: 1, droppedDeliveries: 4 })
+  expect(store.queryTickets({ deliveryIssues: true }).items.map(row => row.id).sort()).toEqual([
+    '12345678-stuck', 'mismatch', 'session/deleted', 'session/not-found', 'session/worker',
+  ])
+  expect(store.queryTickets({ deliveryIssues: true, q: '#12345678' })).toMatchObject({ total: 1, items: [{ id: '12345678-stuck' }] })
+  expect(store.retryDelivery('12345678-stuck', '12345678-stuck')).toBe(true)
+  expect(store.retryDelivery('12345678-stuck', '12345678-stuck')).toBe(false)
+  expect(store.queryTickets({ deliveryIssues: true }).total).toBe(4)
+  expect(store.claimDueDeliveries(Date.now(), 2)).toContainEqual(expect.objectContaining({ messageId: 'notice-12345678-stuck' }))
+})

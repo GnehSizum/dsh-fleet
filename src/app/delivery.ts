@@ -5,7 +5,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-llm'
 import type { DeploymentConfig } from '../deployment.ts'
 import type { Report } from '../reports/schema.ts'
-import type { ClaimedDelivery, DeliveryInput, Ticket, TicketStore } from '../store/db.ts'
+import {
+  permanentDeliveryErrors, type ClaimedDelivery, type DeliveryInput, type ResultReport, type Ticket, type TicketStore,
+} from '../store/db.ts'
 import type { SessionController } from './ds-host.ts'
 import { redact } from './redact.ts'
 import { service } from './service.ts'
@@ -18,10 +20,11 @@ declare module '@deepseek-ai/dsh-llm' {
 
 type DeliveryMode = DeploymentConfig['deliver']['mode']
 const copy = {
-  ready: ['已完成', '在「派工」标签查看报告。'],
-  question: ['需要你回答', '打开「派工」标签作答。'],
-  blocked: ['受阻', '在「派工」标签查看详情。'],
-  failed: ['失败', '可在「派工」标签重试。'],
+  ready: ['已完成', '在「派工」标签查看报告。 Ready · View in Fleet.'],
+  question: ['需要你回答', '打开「派工」标签作答。 Answer in Fleet.'],
+  blocked: ['待核查', '在「派工」标签核查。 Recheck in Fleet.'],
+  configuration: ['配置受阻', '在「派工」标签检查配置。 Check settings in Fleet.'],
+  failed: ['失败', '可在「派工」标签重试。 Failed · Retry in Fleet.'],
 } as const
 
 function clip(text: string, limit: number): string {
@@ -41,25 +44,27 @@ function plainSummary(text: string): string {
     .replace(/[。！？.!?]+$/u, '')
 }
 
-function notice(id: string, title: string, state: Report['state'], pending: boolean, detail = ''): string | undefined {
+function notice({ id, title, generation }: Pick<Ticket, 'id' | 'title' | 'generation'>,
+  state: Report['state'], pending: boolean, configurationBlocked: boolean, detail = ''): string | undefined {
   if (state !== 'ready' && state !== 'blocked' && state !== 'failed') return
-  const [verb, link] = copy[state === 'blocked' && pending ? 'question' : state]
-  const prefix = `【Agent Fleet】#${id.slice(0, 8)}《`
-  const suffix = `》${verb}${detail}。${link}`
-  const titleLimit = 200 - Array.from(prefix + suffix).length
-  return redact(prefix + clip(plainSummary(title) || '工单', titleLimit) + suffix)
+  const [verb, link] = copy[state === 'blocked' && pending ? 'question' : configurationBlocked ? 'configuration' : state]
+  const prefix = `【Agent Fleet】#${id.slice(0, 8)} 第 ${generation} 代《`
+  const available = 200 - Array.from(`${prefix}》${verb}。${link}`).length
+  const body = detail ? '：' + clip(detail, Math.min(120, available - 5)) : ''
+  const label = clip(plainSummary(title) || '工单', available - Array.from(body).length)
+  return redact(`${prefix}${label}》${verb}${body}。${link}`)
 }
 
-export function deliveryText({ id, title }: Pick<Ticket, 'id' | 'title'>, { state, question, summary }: Report,
-  mode: DeliveryMode = 'status'): string | undefined {
+export function deliveryText(ticket: Pick<Ticket, 'id' | 'title' | 'generation'>,
+  { state, question, summary, configurationBlocked }: ResultReport, mode: DeliveryMode = 'status'): string | undefined {
   if (mode === 'panel') return
   const pending = state === 'blocked' && question?.text.trim()
   const detail = mode === 'summary'
-    ? '：' + clip((pending && plainSummary(pending)) || plainSummary(summary) || '详见工单', 120) : ''
-  return notice(id, title, state, !!pending, detail)
+    ? (pending && plainSummary(pending)) || plainSummary(summary) || '详见工单' : ''
+  return notice(ticket, state, !!pending, !!configurationBlocked, detail)
 }
 
-export function deliveryForResult(ticket: Ticket, runKey: string, report: Report, mode: DeliveryMode = 'status'): DeliveryInput | undefined {
+export function deliveryForResult(ticket: Ticket, runKey: string, report: ResultReport, mode: DeliveryMode = 'status'): DeliveryInput | undefined {
   const sessionId = ticket.initiatorSession
   if (!sessionId) return
   const text = deliveryText(ticket, report, mode)
@@ -69,7 +74,6 @@ export function deliveryForResult(ticket: Ticket, runKey: string, report: Report
 const batchSize = 10
 const resolveTimeoutMs = 5_000
 const maxAttempts = 5
-const permanentErrors = new Set(['session/not-found', 'session/deleted', 'session/worker'])
 
 function errorCode(error: unknown): string {
   const { code, details } = (error ?? {}) as { code?: unknown; details?: { reason?: unknown } }
@@ -105,19 +109,20 @@ export class ResultDeliveryQueue {
     const { runKey, ticketId, generation, sessionId, messageId, text, attempts, lockedAt } = delivery
     try {
       const agent = await this.resolveRecipient(sessionId as Agent['id'])
-      if (this.signal.aborted || !this.store.ownsDelivery(delivery)) return
-      // A previous version or summary mode may have queued free text before restart.
-      const status = this.mode === 'status' && this.store.deliveryStatus(ticketId, generation)
+      if (this.signal.aborted) return
+      // Recipient lookup may have raced an answer or a newer report, even in summary mode.
+      const status = this.store.deliveryStatus(delivery)
+      if (!status) return
       const message = this.mode === 'summary' ? redact(text)
-        : status && notice(ticketId, status.title, status.state, !!status.pending)
+        : notice({ id: ticketId, title: status.title, generation }, status.state, !!status.pending, !!status.configurationBlocked)
       agent.followup({ id: messageId as Parameters<Agent['followup']>[0]['id'], role: 'user',
         source: { kind: 'dsh-fleet', ticketId, generation }, content: [
-          { type: 'text', text: message || `【Agent Fleet】#${ticketId.slice(0, 8)} 请在「派工」标签查看详情。` },
+          { type: 'text', text: message || `【Agent Fleet】#${ticketId.slice(0, 8)} 第 ${generation} 代 请在「派工」标签查看详情。` },
         ] })
     } catch (error) {
       if (this.signal.aborted) return
       const reason = errorCode(error)
-      if (permanentErrors.has(reason)) {
+      if (permanentDeliveryErrors.has(reason)) {
         this.store.markDropped(runKey, reason, lockedAt)
         return
       }

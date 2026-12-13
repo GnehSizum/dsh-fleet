@@ -1,8 +1,19 @@
 import { expect, it } from 'vitest'
 import { collectModelSuggestions, resolveExecutionConfig } from '../src/app/model-settings.ts'
-import { executionConfigFields, modelDraftConflict, modelEfforts, parseModelDraft, parseSessionModelDraft } from '../src/client/model-settings.ts'
+import { executionConfigFields, modelDraftConflict, modelEfforts, parseModelDraft, parseSessionModelDraft, retryPreview } from '../src/client/model-settings.ts'
 import { Config } from '../src/deployment.ts'
 import { reasoningEfforts, type CatalogModel } from '../src/model-settings.ts'
+
+it('previews the inherited source of each cleared ticket field independently', () => {
+  const inherited = resolveExecutionConfig('ds', {}, { effort: 'low' }, { model: 'session' })
+  expect(retryPreview(inherited, { model: null, effort: 'high' })).toEqual({
+    model: 'session', effort: 'high', modelSource: 'session', effortSource: 'ticket',
+  })
+  expect(retryPreview(inherited, { model: 'other', effort: null })).toEqual({
+    model: 'other', effort: 'low', modelSource: 'ticket', effortSource: 'panel',
+  })
+  expect(retryPreview(inherited, { model: null, effort: null })).toEqual(inherited)
+})
 
 it('orders recorded models by source, deduplicates per executor and caps each list', () => {
   const result = collectModelSuggestions(

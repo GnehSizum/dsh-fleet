@@ -41,6 +41,11 @@ export const Config = Schema.object({
   }).default({}),
   timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(1_800_000),
   baseRef: Schema.string().min(1).default('HEAD'),
+  budget: Schema.object({
+    maxTicketTokens: Schema.natural().default(0),
+    lowQuotaPercent: Schema.natural().max(100).default(10),
+    pauseOnLowQuota: Schema.boolean().default(false),
+  }).default({}),
   fallback: Schema.object({
     enabled: Schema.boolean().default(true),
     from: Schema.union(['codex'] as const).default('codex'),

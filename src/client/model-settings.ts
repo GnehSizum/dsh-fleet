@@ -8,6 +8,13 @@ import {
 export interface ModelDraft { model?: string; effort?: string }
 export interface ModelParent { model: string | null; effort?: string | null }
 
+export function retryPreview(inherited: ExecutionConfig, overrides: { model: string | null; effort?: ReasoningEffort | null }): ExecutionConfig {
+  return {
+    model: overrides.model ?? inherited.model, modelSource: overrides.model ? 'ticket' : inherited.modelSource,
+    effort: overrides.effort ?? inherited.effort, effortSource: overrides.effort ? 'ticket' : inherited.effortSource,
+  }
+}
+
 export function modelEfforts(catalog: readonly CatalogModel[] | undefined, model: string | null): readonly ReasoningEffort[] {
   return catalogEfforts(catalog, model) ?? reasoningEfforts
 }

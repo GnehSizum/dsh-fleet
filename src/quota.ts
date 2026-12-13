@@ -8,8 +8,17 @@ export type CodexQuota = QuotaState & { plan?: string; windows?: CodexWindow[]; 
 export type AgyQuota = QuotaState & { windows?: AgyWindow[] }
 export type DeepSeekQuota = QuotaState & { balances?: { currency: string; total: string }[] }
 
+export type QuotaSource = 'codex' | 'agy' | 'ds'
+type QuotaSnapshot = {
+  checkedAt: number
+  lastSuccessAt?: number
+  refreshing?: boolean
+  stale?: boolean
+  retryAfterMs?: number
+}
+
 export type FleetQuota = {
-  codex: CodexQuota & { checkedAt: number }
-  agy: AgyQuota & { checkedAt: number }
-  ds: DeepSeekQuota & { checkedAt: number }
+  codex: CodexQuota & QuotaSnapshot
+  agy: AgyQuota & QuotaSnapshot
+  ds: DeepSeekQuota & QuotaSnapshot
 }

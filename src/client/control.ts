@@ -5,7 +5,7 @@ import type { TicketStage } from '../store/db.ts'
 export const kinds = ['codex', 'agy', 'ds'] as const
 export const panelTabs = ['needs', 'tickets', 'settings'] as const
 export type PanelTab = typeof panelTabs[number]
-export const filterStates = ['open', 'queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done', 'all'] as const
+export const filterStates = ['open', 'queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done', 'deliveryIssues', 'all'] as const
 export type TicketFilterState = typeof filterStates[number]
 export const pageSizes = [10, 20, 50] as const
 const stages = ['attention', 'failedUnreviewed', 'readyUnreviewed', 'blockedLegacy'] as const satisfies readonly TicketStage[]
@@ -79,7 +79,7 @@ export function healthIssues(health: FleetHealth) {
 export function healthTicketFilters(issue: ReturnType<typeof healthIssues>[number]) {
   return {
     tab: 'tickets',
-    state: issue.type === 'failure' ? 'failed' : issue.type === 'queue' ? 'open' : 'all',
+    state: issue.type === 'delivery' ? 'deliveryIssues' : issue.type === 'failure' ? 'failed' : issue.type === 'queue' ? 'open' : 'all',
     kind: 'kind' in issue ? issue.kind : 'all', q: '', offset: 0,
   } as const
 }
@@ -87,6 +87,7 @@ export function healthTicketFilters(issue: ReturnType<typeof healthIssues>[numbe
 export function ticketQueryString({ state, kind, q, offset, limit }: TicketFilters): string {
   const params = new URLSearchParams({ offset: String(offset), limit: String(limit) })
   if (state === 'needs') params.set('needs', 'true')
+  else if (state === 'deliveryIssues') params.set('deliveryIssues', 'true')
   else if (state !== 'all') params.set('state', state)
   if (kind !== 'all') params.set('kind', kind)
   if (q) params.set('q', q)
@@ -112,4 +113,37 @@ export function parseLimitDraft(draft: LimitDraft): FleetControlUpdate | undefin
     else (update.pools ??= {})[field] = limit
   }
   return update
+}
+
+export type TicketAction = 'cancel' | 'answer' | 'read' | 'retry' | 'input' | 'recheck' | 'redeliver'
+
+export function ticketError(action: TicketAction, status?: number, code?: string) {
+  switch (code) {
+    case 'cancel_conflict': return 'cancelConflict'
+    case 'attention_conflict': return 'answerConflict'
+    case 'model_effort_unsupported': return 'modelRetryConflict'
+    case 'continuation_conflict': return 'continuationConflict'
+    case 'stale_report': return 'readConflict'
+    case 'recheck_conflict': return 'recheckConflict'
+    case 'recheck_enqueue_failed': return 'recheckEnqueueFailed'
+    case 'delivery_conflict': return 'deliveryConflict'
+    case 'internal_error': return 'operationError'
+  }
+  if (status === 403) return 'accessError'
+  if (status === 404) return action === 'answer' ? 'answerConflict' : 'ticketMissing'
+  const conflict = status === 409
+  switch (action) {
+    case 'answer': return conflict ? 'answerConflict' : 'answerError'
+    case 'cancel': return conflict ? 'cancelConflict' : 'cancelError'
+    case 'read': return conflict ? 'readConflict' : 'readError'
+    case 'recheck': return conflict ? 'recheckConflict' : 'recheckError'
+    case 'redeliver': return conflict ? 'deliveryConflict' : 'deliveryError'
+    default: return conflict ? 'continuationConflict' : 'continuationError'
+  }
+}
+
+export function ticketOutcome(action: TicketAction, result: { cancelled?: boolean; state?: string }) {
+  if (action === 'cancel') return result.cancelled ? 'cancelled' : 'cancelRejected'
+  if (action === 'recheck') return result.state === 'queued' ? 'recheckQueued' : 'recheckBlocked'
+  if (action === 'redeliver') return 'deliveryQueued'
 }

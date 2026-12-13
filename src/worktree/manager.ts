@@ -8,7 +8,7 @@ export async function git(cwd: string, args: string[], signal?: AbortSignal): Pr
   return result.stdout
 }
 
-interface WorktreeInput { repo: string; ticketId: string; slug: string }
+interface WorktreeInput { repo: string; ticketId: string; slug: string; baseCommit?: string | null }
 interface Worktree { dir: string; branch: string }
 
 export function ticketSlug(title: string): string {
@@ -25,50 +25,62 @@ export class WorktreeManager {
     return { dir: join(this.stateDir, 'work', ticketId), branch: `fleet/${ticketSlug(slug)}-${ticketId.slice(0, 8)}` }
   }
 
-  async create(input: WorktreeInput, signal?: AbortSignal): Promise<Worktree> {
-    const { repo } = input
+  async create(input: WorktreeInput, signal?: AbortSignal): Promise<Worktree & { baseCommit: string }> {
+    const { repo, baseCommit } = input
     if (!isAbsolute(repo)) throw new Error('repo must be absolute')
     const location = this.location(input)
-    await mkdir(join(this.stateDir, 'work'), { recursive: true })
-    const existing = await this.existing(repo, location.dir, signal)
-    if (existing) return existing
-    try {
-      await git(repo, ['worktree', 'add', '-b', location.branch, '--', location.dir, this.baseRef], signal)
-      return location
-    } catch (error) {
-      signal?.throwIfAborted()
-      const reused = await this.existing(repo, location.dir, signal)
-      if (reused) return reused
-      throw error
-    }
-  }
-
-  private async existing(repo: string, dir: string, signal?: AbortSignal): Promise<Worktree | undefined> {
-    const entry = await lstat(dir).catch((error: NodeJS.ErrnoException) => {
+    const entry = await lstat(location.dir).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined
       throw error
     })
-    if (!entry?.isDirectory()) return
-    // A directory inside a repo is also a valid Git cwd. Reuse only an
-    // exact worktree registered to this repository.
+    if (entry || baseCommit) {
+      if (!entry?.isDirectory()) throw new Error('工作树目录缺失或异常，请恢复原工作树后重试')
+      return this.existing(repo, location, baseCommit, signal)
+    }
+    await mkdir(join(this.stateDir, 'work'), { recursive: true })
+    const base = (await git(repo, ['rev-parse', '--verify', '--end-of-options', `${this.baseRef}^{commit}`], signal)).trim()
+    await git(repo, ['worktree', 'add', '-b', location.branch, '--', location.dir, base], signal)
+    return { ...location, baseCommit: base }
+  }
+
+  private async existing(repo: string, location: Worktree, baseCommit?: string | null, signal?: AbortSignal) {
+    const { dir, branch } = location
     const path = await realpath(dir)
     const listing = await git(repo, ['worktree', 'list', '--porcelain', '-z'], signal)
-    for (const record of listing.split('\0\0')) {
-      const [worktree, ...fields] = record.split('\0')
-      if (worktree === `worktree ${path}` && !fields.some((field) => /^prunable(?: |$)/.test(field))) {
-        const branch = fields.find((field) => field.startsWith('branch refs/heads/'))
-        return { dir, branch: branch?.slice('branch refs/heads/'.length) ?? '' }
-      }
+    const record = listing.split('\0\0').find(record => record.startsWith(`worktree ${path}\0`))
+    if (!record || record.split('\0').some(field => /^prunable(?: |$)/.test(field))) {
+      throw new Error('工作树未在原仓库注册，请恢复原工作树后重试')
     }
+    const info = async (cwd: string) => (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], signal)).trim()
+    if (await info(repo) !== await info(dir)) throw new Error('工作树仓库不匹配，请恢复原工作树后重试')
+    const current = (await git(dir, ['branch', '--show-current'], signal)).trim()
+    if (current !== branch) {
+      throw new Error(`工作树分支异常（${current || 'detached HEAD'}），请切回 ${branch} 后重试`)
+    }
+    if (!baseCommit || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit)) {
+      throw new Error('工作树缺失有效基准提交，请恢复原工单记录或重新派工')
+    }
+    try {
+      await git(dir, ['--no-replace-objects', 'merge-base', '--is-ancestor', baseCommit, 'HEAD'], signal)
+    } catch {
+      signal?.throwIfAborted()
+      throw new Error(`HEAD 无法追溯到基准提交 ${baseCommit}，请恢复原分支历史后重试`)
+    }
+    return { ...location, baseCommit }
   }
 
   async remove({ repo, dir }: { repo: string; dir: string }): Promise<void> {
     await git(repo, ['worktree', 'remove', '--force', '--', dir])
   }
 
-  async diff({ dir }: { dir: string }, signal?: AbortSignal): Promise<{ status: string; stat: string }> {
-    const status = await git(dir, ['status', '--porcelain'], signal)
-    const stat = await git(dir, ['diff', '--stat'], signal)
-    return { status, stat }
+  async diff({ dir, baseCommit }: { dir: string; baseCommit?: string | null }, signal?: AbortSignal) {
+    const [status, commits, staged, unstaged, untracked] = await Promise.all([
+      git(dir, ['status', '--porcelain'], signal),
+      baseCommit ? git(dir, ['log', '--oneline', '--stat', `${baseCommit}..HEAD`], signal) : null,
+      git(dir, ['diff', '--cached', '--stat'], signal),
+      git(dir, ['diff', '--stat'], signal),
+      git(dir, ['ls-files', '--others', '--exclude-standard'], signal),
+    ])
+    return { status, stat: unstaged, commits, staged, unstaged, untracked }
   }
 }

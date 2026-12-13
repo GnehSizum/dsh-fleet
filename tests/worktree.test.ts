@@ -13,11 +13,12 @@ it('creates, reuses and removes a worktree and captures status and diff stat', a
     const spec = { repo, ticketId: '12345678-90', slug: 'My Example' }
     const worktree = await manager.create(spec)
     try {
-      expect(worktree).toEqual({ dir: join(stateDir, 'work', spec.ticketId), branch: 'fleet/my-example-12345678' })
+      expect(worktree).toEqual({ dir: join(stateDir, 'work', spec.ticketId), branch: 'fleet/my-example-12345678',
+        baseCommit: (await git(repo, ['rev-parse', 'HEAD'])).trim() })
       expect(await git(worktree.dir, ['branch', '--show-current'])).toBe(`${worktree.branch}\n`)
       await writeFile(join(worktree.dir, 'hello.txt'), 'hello\n')
       await writeFile(join(worktree.dir, 'README.md'), 'Changed\n')
-      expect(await manager.create(spec)).toEqual(worktree)
+      expect(await manager.create({ ...spec, baseCommit: worktree.baseCommit })).toEqual(worktree)
       expect(await manager.diff(worktree)).toMatchObject({
         status: ' M README.md\n?? hello.txt\n', stat: expect.stringContaining('1 file changed'),
       })
@@ -30,7 +31,40 @@ it('creates, reuses and removes a worktree and captures status and diff stat', a
     const foreign = manager.location({ ticketId: 'unrelated', slug: 'example' })
     await mkdir(foreign.dir)
     await writeFile(join(foreign.dir, 'local.txt'), 'local')
-    await expect(manager.create({ repo, ticketId: 'unrelated', slug: 'example' })).rejects.toThrow('git worktree failed')
+    await expect(manager.create({ repo, ticketId: 'unrelated', slug: 'example' })).rejects.toThrow('未在原仓库注册')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('checks the saved checkpoint and separates committed, staged, unstaged and untracked changes', async () => {
+  const dir = await tempDir('checkpoint')
+  try {
+    const repo = await makeRepo(dir)
+    const manager = new WorktreeManager(dir)
+    const spec = { repo, ticketId: 'checkpoint', slug: 'verify' }
+    const tree = await manager.create(spec)
+    const saved = { ...spec, baseCommit: tree.baseCommit }
+    await expect(manager.create(spec)).rejects.toThrow('缺失有效基准')
+    await git(tree.dir, ['switch', '-c', 'manual'])
+    await expect(manager.create(saved)).rejects.toThrow(tree.branch)
+    await git(tree.dir, ['switch', '--detach'])
+    await expect(manager.create(saved)).rejects.toThrow('detached HEAD')
+    await git(tree.dir, ['switch', tree.branch])
+    await writeFile(join(tree.dir, 'committed.txt'), 'committed')
+    await git(tree.dir, ['add', 'committed.txt'])
+    await git(tree.dir, ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false',
+      '-c', 'user.name=Fleet Test', '-c', 'user.email=fleet-test@example.invalid', 'commit', '-m', 'checkpoint example'])
+    await writeFile(join(tree.dir, 'staged.txt'), 'staged')
+    await git(tree.dir, ['add', 'staged.txt'])
+    await writeFile(join(tree.dir, 'README.md'), 'unstaged')
+    await writeFile(join(tree.dir, 'new.txt'), 'untracked')
+    await expect(manager.create({ ...saved, baseCommit: 'a'.repeat(40) })).rejects.toThrow('无法追溯')
+    expect(await manager.create(saved)).toEqual(tree)
+    expect(await manager.diff(tree)).toMatchObject({
+      commits: expect.stringContaining('checkpoint example'), staged: expect.stringContaining('staged.txt'),
+      unstaged: expect.stringContaining('README.md'), untracked: 'new.txt\n',
+    })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

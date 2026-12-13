@@ -27,6 +27,31 @@ const permissionParams = z.object({
 })
 const graceMs = 5_000
 
+function resumeError(error: unknown) {
+  const rpc = error instanceof AcpError ? error.rpc : undefined
+  const data = rpc?.data as { code?: unknown; reason?: unknown; type?: unknown } | undefined
+  const message = error instanceof Error ? error.message : ''
+  const evidence = [message, data, data?.code, data?.reason, data?.type]
+    .filter((value): value is string => typeof value === 'string')
+    .map(value => value.replace(/[_-]/g, ' ').trim())
+  const details = error instanceof AcpError ? error.details : (error as NodeJS.ErrnoException)?.code
+  const { category } = executorFailure('agy_error', message, details).error
+  if (rpc?.code === 401 || rpc?.code === 403 ||
+      evidence.some(v => /\b(permission denied|access denied|forbidden|unauthorized|auth required)\b/i.test(v))) return 'permission'
+  if (category === 'provider') return 'provider'
+  if (category === 'transient' ||
+      evidence.some(v => /\b(connection (?:lost|reset|failed|refused)|timed? ?out|temporarily unavailable)\b/i.test(v))) return 'transient'
+  // A transport failure or malformed response cannot establish that a session is gone.
+  if (!rpc) return 'unknown'
+  if (rpc.code === -32601 || evidence.some(v =>
+    /^(?:method not found|unsupported method|unsupported session[ /](?:load|resume))[.!]?$/i.test(v) ||
+    /^(?:session[ /])?(?:load|resume|resumption|method) (?:is )?(?:unsupported|not supported|not implemented)[.!]?$/i.test(v))) {
+    return 'unsupported'
+  }
+  if (evidence.some(v => /^(?:session (?:not found|does not exist)|unknown session)(?:[.!]|: .+)?$/i.test(v))) return 'missing'
+  return 'unknown'
+}
+
 function* completeJsonObjects(text: string, offset: number) {
   // Consume an unfinished string up to the end of the buffer, where the next chunk can finish it.
   const tokens = /"(?:[^"\\\r\n]|\\.)*(?:"|\\?$)|[{}]/g
@@ -211,13 +236,24 @@ export class AgyAdapter implements AgentAdapter {
         const resumeParams = { sessionId: resumeId, ...params }
         try {
           opened = session.parse(await client.request('session/load', resumeParams))
-        } catch {
+        } catch (loadError) {
           if (stopped) return stopped
           try {
             opened = session.partial().parse(await client.request('session/resume', resumeParams))
           } catch (error) {
-            const message = error instanceof Error ? error.message : String(error)
-            return executorFailure(resumeUnavailable, message, error instanceof AcpError ? error.details : undefined)
+            if (stopped) return stopped
+            const load = resumeError(loadError)
+            const resume = resumeError(error)
+            store.appendAudit(ticketId, 'agy', 'resume_failed', JSON.stringify({ load, resume }))
+            const causes = [load, resume]
+            if (causes.every(cause => cause === 'unsupported' || cause === 'missing')) {
+              return failure(resumeUnavailable, 'Antigravity 不支持续跑或原会话不存在', 'resume-unavailable')
+            }
+            const hint = causes.includes('permission') ? '请检查登录状态和会话访问权限后重试'
+              : causes.includes('provider') ? '请检查账号认证及额度后重试'
+                : causes.includes('transient') ? '请检查连接后重试' : '请检查 ACP 服务和会话状态后重试'
+            return failure('agy_resume_failed', 'Antigravity 续跑失败，已保留原会话。' + hint,
+              causes.includes('transient') ? 'transient' : 'task')
           }
         }
         externalId = opened.sessionId ?? resumeId
@@ -247,10 +283,10 @@ export class AgyAdapter implements AgentAdapter {
       const { stopReason, usage } = promptResult.parse(await client.request('session/prompt', {
         sessionId: externalId, prompt: [{ type: 'text', text: spec.prompt }],
       }))
-      if (stopReason === 'cancelled') return failure('cancelled', 'Antigravity ACP cancelled the turn', 'cancelled')
-      if (stopReason !== 'end_turn') return failure('agy_stop', `Antigravity ACP stopped: ${stopReason}`, 'task')
       const tokens = usage && { ...usage, ...(model && { model }) }
       if (tokens) spec.onEvent({ type: 'usage', ...tokens })
+      if (stopReason === 'cancelled') return failure('cancelled', 'Antigravity ACP cancelled the turn', 'cancelled')
+      if (stopReason !== 'end_turn') return failure('agy_stop', `Antigravity ACP stopped: ${stopReason}`, 'task')
       const report = parseFinalReport(finalText)
       if (!report) return failure('invalid_report', `Invalid Antigravity report: ${describeInvalidReport(finalText)}`, 'task')
       return { ok: true, finalText, report, usage: tokens }
@@ -281,7 +317,7 @@ export class AgyAdapter implements AgentAdapter {
 
     const result = done()
     return {
-      get externalId() { return externalId },
+      get externalId() { return externalId || resumeId || '' },
       done: result,
       async cancel(reason) {
         const cause = signal.aborted ? abortReason() : new ProcessStop('cancelled', reason)

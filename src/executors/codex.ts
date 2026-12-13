@@ -7,6 +7,16 @@ import { probeProcess, ProcessStop, runProcess } from './process.ts'
 import { describeInvalidReport, parseReport } from '../reports/parse.ts'
 import { codexPlanReportSchema, codexReportSchema, type Usage } from '../reports/schema.ts'
 
+function codexUsage(usage: Record<string, unknown> | undefined): Usage | undefined {
+  if (!usage || typeof usage !== 'object') return
+  return {
+    inputTokens: typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined,
+    outputTokens: typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined,
+    totalTokens: typeof usage.total_tokens === 'number' ? usage.total_tokens : undefined,
+    model: typeof usage.model === 'string' ? usage.model : undefined,
+  }
+}
+
 export function parseCodexLine(line: string): AgentEvent | undefined {
   let frame
   try {
@@ -26,21 +36,15 @@ export function parseCodexLine(line: string): AgentEvent | undefined {
       }
       break
     case 'turn.completed': {
-      const usage = frame.usage
-      if (usage && typeof usage === 'object') {
-        return {
-          type: 'usage',
-          inputTokens: typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined,
-          outputTokens: typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined,
-          model: typeof usage.model === 'string' ? usage.model : undefined,
-        }
-      }
+      const usage = codexUsage(frame.usage)
+      if (usage) return { type: 'usage', ...usage }
       break
     }
     case 'error':
     case 'turn.failed': {
       const { code, message } = (frame.type === 'error' ? frame : frame.error) ?? {}
-      return { type: 'error', code: typeof code === 'string' ? code : 'codex_error',
+      const usage = codexUsage(frame.usage)
+      return { type: 'error', ...(usage && { usage }), code: typeof code === 'string' ? code : 'codex_error',
         message: typeof message === 'string' ? message : 'Codex reported an error', retryable: false }
     }
   }

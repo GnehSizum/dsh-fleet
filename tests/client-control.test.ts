@@ -1,7 +1,8 @@
 import { expect, it } from 'vitest'
+import { ticketAction } from '../src/app/control.ts'
 import {
   adjacentPanelTab, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
-  initialTicketFilters, pageBounds, parseLimitDraft, ticketFiltersForTab, ticketQueryString,
+  initialTicketFilters, pageBounds, parseLimitDraft, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
@@ -88,7 +89,7 @@ it('navigates between panel tabs with arrow keys, wrapping at either end', () =>
 it('defaults Tickets to open and offers every ticket state and All', () => {
   expect(ticketQueryString(ticketFiltersForTab('tickets', initialTicketFilters, 0)))
     .toBe('offset=0&limit=20&state=open')
-  expect(filterStates).toEqual(['open', 'queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done', 'all'])
+  expect(filterStates).toEqual(['open', 'queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done', 'deliveryIssues', 'all'])
 })
 
 it('shares search and executor filters while keeping each list state and page', () => {
@@ -148,4 +149,37 @@ it('surfaces stuck deliveries as one non-filterable issue', () => {
   expect(healthIssues(withDropped)[0]).toEqual({ type: 'delivery', pending: 0, stuck: 0, dropped: 2 })
   expect(healthIssues({ ...withDropped, pendingDeliveries: 1, droppedDeliveries: 0 })
     .every((issue) => issue.type === 'executor')).toBe(true)
+})
+
+it('offers only the action for the current run and explains disabled actions', () => {
+  const idle = { pending: false, canRecheck: false, busy: false, canCancel: false }
+  expect(ticketAction('blocked', { ...idle, pending: true })).toEqual({ kind: 'answer', disabledReason: null })
+  expect(ticketAction('blocked', idle)).toEqual({ kind: 'recheck', disabledReason: 'noRecoveryRun' })
+  expect(ticketAction('blocked', { ...idle, busy: true, canRecheck: true })).toEqual({ kind: 'recheck', disabledReason: null })
+  for (const state of ['ready', 'waiting', 'failed'] as const) {
+    expect(ticketAction(state, idle)).toEqual({ kind: state === 'failed' ? 'retry' : 'input', disabledReason: null })
+    expect(ticketAction(state, { ...idle, busy: true })?.disabledReason).toBe('worktreeBusy')
+  }
+  for (const state of ['running', 'queued'] as const) {
+    expect(ticketAction(state, idle)?.disabledReason).toBe('cancelUnavailable')
+    expect(ticketAction(state, { ...idle, canCancel: true })).toEqual({ kind: 'cancel', disabledReason: null })
+  }
+  expect(ticketAction('done', idle)).toBeNull()
+  expect(ticketAction('cancelled', idle)).toBeNull()
+})
+
+it('distinguishes action outcomes and gives recovery advice by code', () => {
+  expect(ticketOutcome('cancel', { cancelled: false })).toBe('cancelRejected')
+  expect(ticketOutcome('recheck', { state: 'blocked' })).toBe('recheckBlocked')
+  expect(ticketOutcome('recheck', { state: 'queued' })).toBe('recheckQueued')
+  expect(ticketError('recheck', 409)).toBe('recheckConflict')
+  expect(ticketError('recheck', 500, 'recheck_enqueue_failed')).toBe('recheckEnqueueFailed')
+  expect(ticketError('cancel', 409, 'cancel_conflict')).toBe('cancelConflict')
+  expect(ticketError('redeliver', 409, 'delivery_conflict')).toBe('deliveryConflict')
+})
+
+it('routes delivery warnings to a dedicated filter across ticket states', () => {
+  const filters = healthTicketFilters({ type: 'delivery', pending: 3, stuck: 1, dropped: 2 })
+  expect(filters).toEqual({ tab: 'tickets', state: 'deliveryIssues', kind: 'all', offset: 0, q: '' })
+  expect(ticketQueryString({ ...filters, limit: 20 })).toBe('offset=0&limit=20&deliveryIssues=true')
 })

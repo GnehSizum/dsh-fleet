@@ -21,7 +21,10 @@ export const reportSchema = z.object({
   state: z.enum(['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']),
   summary: z.string().max(400),
   plan: planSchema.optional(),
-  artifacts: z.array(z.object({ path: z.string(), kind: z.enum(['diff', 'file', 'log']) })).optional(),
+  artifacts: z.array(z.object({
+    path: z.string(), kind: z.enum(['diff', 'file', 'log']),
+    diff: z.object({ commits: z.string().nullable(), staged: z.string(), unstaged: z.string(), untracked: z.string() }).optional(),
+  })).optional(),
   tests: z.array(testSchema).optional(),
   question: questionSchema.optional(),
   usage: usageSchema.optional(),

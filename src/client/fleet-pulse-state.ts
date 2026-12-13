@@ -3,7 +3,12 @@ import type { FleetRuntime } from '../app/runtime.ts'
 export type ClusterTicket = ReturnType<FleetRuntime['status']>['tickets'][number]
 
 export function clusterStatus({ state, stage }: Pick<ClusterTicket, 'state' | 'stage'>) {
-  return state === 'waiting' || stage === 'attention' ? 'waitingInput' : state
+  return stage === 'attention' ? 'attention' : state
+}
+
+export function historicalReport({ generation, state }: Pick<ClusterTicket, 'generation' | 'state'>,
+  report: { generation: number | null } | null) {
+  return !!report && (state === 'queued' || state === 'running' || (report.generation ?? 0) !== generation)
 }
 
 export function clusterHue(id: string) {

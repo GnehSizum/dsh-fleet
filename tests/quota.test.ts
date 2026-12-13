@@ -1,7 +1,7 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createQuotaService, parseAgyQuota, parseCodexQuota, parseDeepSeekQuota } from '../src/app/quota.ts'
+import { createQuotaService, parseAgyQuota, parseCodexQuota, parseDeepSeekQuota, quotaWarning } from '../src/app/quota.ts'
 import { tempDir } from './support.ts'
 
 // Captured output with identifying fields omitted.
@@ -137,7 +137,9 @@ it('forces fresh probes through the cache, coalesces callers, and limits repeate
   expect(get).toHaveBeenCalledTimes(4)
   expect(runAgy).toHaveBeenCalledTimes(4)
   now += 14_999
-  expect(await quota(true)).toEqual(forced)
+  expect(await quota(true)).toMatchObject({
+    codex: { ...forced.codex, retryAfterMs: 1 }, agy: { ...forced.agy, retryAfterMs: 1 }, ds: { ...forced.ds, retryAfterMs: 1 },
+  })
   expect(get).toHaveBeenCalledTimes(4)
   expect(runAgy).toHaveBeenCalledTimes(4)
   now += 1
@@ -209,11 +211,12 @@ it('probes providers independently, redacts arbitrary failures, and caps the err
   const quota = createQuotaService({ home, env: { DEEPSEEK_API_KEY: 'fixture-deepseek' }, fetch: get, runAgy, now: () => now })
   const result = quota()
   await Promise.all([requested.promise, agyStarted.promise, vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2))])
-  expect(dispatched.mock.calls).toEqual([[20_000], [20_000], [20_000]])
+  expect(dispatched.mock.calls).toEqual([[8_000], [20_000], [8_000]])
   ready.resolve()
   const view = await result
-  expect(view).toEqual({
-    codex: { status: 'error', error: 'request_failed', checkedAt: now },
+  expect(JSON.stringify(view)).not.toContain('fixture private')
+  expect(view).toMatchObject({
+    codex: { status: 'error', error: 'timeout', checkedAt: now },
     agy: { status: 'error', error: 'timeout', checkedAt: now },
     ds: { ...parseDeepSeekQuota(balance), checkedAt: now },
   })
@@ -226,4 +229,64 @@ it('probes providers independently, redacts arbitrary failures, and caps the err
   now += 1
   expect(await quota()).toMatchObject({ codex: { status: 'ok', checkedAt: now }, agy: { status: 'ok', checkedAt: now }, ds: { status: 'ok', checkedAt: 120 } })
   expect(get).toHaveBeenCalledTimes(3)
+})
+
+it('waits for a first-load probe instead of reporting a false failure', async () => {
+  const home = await profile()
+  const late = Promise.withResolvers<string>()
+  const runAgy = vi.fn(async (args: string[]) => args[0] === '--version' ? '1.2.1' : late.promise)
+  const quota = createQuotaService({ home, env: {}, fetch: async () => Response.json(balance), runAgy, now: () => 100 })
+  setTimeout(() => late.resolve(agy), 100)
+  const initial = await quota()
+  expect(initial.agy).toMatchObject({ status: 'ok', checkedAt: 100 })
+  expect(initial.codex).toMatchObject({ status: 'unconfigured' })
+})
+
+it('publishes fast sources during a stuck CLI probe, retains its last success and isolates forced refreshes', async () => {
+  const home = await profile()
+  let now = 100
+  const cli = new AbortController()
+  const late = Promise.withResolvers<string>()
+  const runAgy = vi.fn(async (args: string[]) => args[0] === '--version' ? '1.2.1' : now === 100 ? agy : late.promise)
+  const get = vi.fn<typeof fetch>(async () => Response.json(balance))
+  const quota = createQuotaService({ home, env: { DEEPSEEK_API_KEY: 'fixture' }, fetch: get, runAgy, now: () => now })
+  const initial = await quota()
+  expect(initial.agy.status).toBe('ok')
+  now += 300_000
+  const timeout = AbortSignal.timeout
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 20_000 ? cli.signal : timeout(ms))
+  const [first, second] = await Promise.all([quota(), quota()])
+  expect(first).toEqual(second)
+  expect(first).toMatchObject({
+    agy: { status: 'ok', refreshing: true, stale: true, lastSuccessAt: 100, windows: initial.agy.windows },
+    ds: { status: 'ok', checkedAt: now, refreshing: false },
+  })
+  expect(runAgy).toHaveBeenCalledTimes(4)
+  expect(get).toHaveBeenCalledTimes(2)
+  now++
+  const forced = await quota(true, 'ds')
+  expect(forced.ds).toMatchObject({ checkedAt: now, retryAfterMs: 15_000 })
+  expect(forced.agy.refreshing).toBe(true)
+  expect(get).toHaveBeenCalledTimes(3)
+  cli.abort()
+  const failed = await quota()
+  expect(failed.agy).toMatchObject({ status: 'error', error: 'timeout', refreshing: false,
+    windows: initial.agy.windows, lastSuccessAt: 100, stale: true })
+  late.resolve('invalid late response')
+  expect((await quota()).agy).toEqual(failed.agy)
+  expect(runAgy).toHaveBeenCalledTimes(4)
+})
+
+it('uses only fresh provider windows for dispatch and avoids probing in cached mode', async () => {
+  let now = 100
+  const runAgy = vi.fn(async (args: string[]) => args[0] === '--version' ? 'agy 1.1.11' : 'Gemini\t5h\t2%')
+  const quota = createQuotaService({ home: await profile(), env: {}, now: () => now, runAgy })
+  expect(quotaWarning(await quota(false, 'agy', 'cached'), 'agy', 10)).toBeUndefined()
+  expect(runAgy).not.toHaveBeenCalled()
+  const live = await quota(false, 'agy', 'wait')
+  expect(quotaWarning(live, 'agy', 10)).toContain('2%')
+  expect(quotaWarning(live, 'codex', 10)).toBeUndefined()
+  now += 300_001
+  expect(quotaWarning(await quota(false, 'agy', 'cached'), 'agy', 10)).toBeUndefined()
+  expect(runAgy).toHaveBeenCalledTimes(2)
 })

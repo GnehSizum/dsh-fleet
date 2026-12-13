@@ -28,7 +28,7 @@ it('ensures the native session, sends the report contract and parses the complet
   expect(handle.externalId).toBe('fleet-task')
   expect(input.onEvent).toHaveBeenCalledWith({ type: 'started', externalId: 'fleet-task' })
   expect(host.ensure).toHaveBeenCalledWith('fleet-task', '/work/task', 'Task title', { model: 'dispatch-model', effort: 'xhigh' })
-  expect(host.prompt).toHaveBeenCalledWith('fleet-task', `Run the task.\n\n${reportContract}`, expect.any(AbortSignal), input.cwd)
+  expect(host.prompt).toHaveBeenCalledWith('fleet-task', `Run the task.\n\n${reportContract}`, expect.any(AbortSignal), input.cwd, input.onEvent)
   expect(host.transcript).toHaveBeenCalledWith('fleet-task')
   expect(host.ensure).toHaveBeenCalledBefore(host.prompt)
   expect(host.prompt).toHaveBeenCalledBefore(host.transcript)
@@ -44,7 +44,7 @@ it('sends a prepared recovery prompt without appending another report contract',
   const handle = await new DsAdapter(host).start(input)
 
   expect(await handle.done).toMatchObject({ ok: true, report })
-  expect(host.prompt).toHaveBeenCalledExactlyOnceWith('fleet-task', input.prompt, expect.any(AbortSignal), input.cwd)
+  expect(host.prompt).toHaveBeenCalledExactlyOnceWith('fleet-task', input.prompt, expect.any(AbortSignal), input.cwd, input.onEvent)
 })
 
 it('reports an invalid report when a turn only returns prose', async () => {

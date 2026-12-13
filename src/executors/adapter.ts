@@ -29,7 +29,22 @@ export interface ProcessIdentity {
   pidStart: string
 }
 
+export interface DsTurn {
+  promptId: string
+  preset: string | null
+  capability: 'native' | 'ptc' | 'insufficient' | 'unknown'
+  ptcReason?: string
+  endSeq?: number
+}
+
+export interface ProbeDetails {
+  probe: RunProbe
+  reason?: string
+  endSeq?: number
+}
+
 export interface ProbeSpec {
+  dsTurn?: DsTurn | null
   cwd: string
   hostId: string
   pid: number | null
@@ -40,7 +55,7 @@ export interface ProbeSpec {
 export interface AgentAdapter {
   readonly kind: AgentKind
   start(spec: StartSpec): Promise<RunHandle>
-  probe?(spec: ProbeSpec, externalId: string | null): Promise<RunProbe>
+  probe?(spec: ProbeSpec, externalId: string | null): Promise<RunProbe | ProbeDetails>
   resume?(spec: StartSpec, externalId: string): Promise<RunHandle>
 }
 
@@ -61,6 +76,7 @@ export type RunError = {
 
 export type AgentEvent =
   | ({ type: 'spawned' } & ProcessIdentity)
+  | { type: 'ds_turn'; turn: DsTurn }
   | { type: 'started'; externalId: string }
   | { type: 'model_fallback'; model: string | null }
   | { type: 'message'; text: string }
@@ -68,11 +84,11 @@ export type AgentEvent =
   | { type: 'tool_call'; toolCall: ToolCall; status?: string }
   | { type: 'tool_call_update'; toolCallId: string; status?: string }
   | ({ type: 'usage' } & Usage)
-  | ({ type: 'error' } & RunError)
+  | ({ type: 'error'; usage?: Usage } & RunError)
 
 export type RunResult =
   | { ok: true; finalText: string; report?: Report; usage?: Usage }
-  | { ok: false; error: RunError }
+  | { ok: false; error: RunError; usage?: Usage }
 
 export function failure(code: string, message: string, category?: FailureCategory): RunResult & { ok: false } {
   return { ok: false, error: { code, message: redact(message).slice(0, 4_000), retryable: false, ...(category && { category }) } }

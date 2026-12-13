@@ -3,7 +3,9 @@ import { realpathSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ProbeSpec, RunProbe } from '../executors/adapter.ts'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { parse } from 'yaml'
+import type { DsTurn, ProbeDetails, ProbeSpec, StartSpec } from '../executors/adapter.ts'
 import { DsBindingError, type DsHost } from '../executors/ds.ts'
 import type { ModelOptions } from '../model-settings.ts'
 import { classifyDshTool, policyAuditDetail, type PolicyDecision } from '../permissions/policy.ts'
@@ -17,12 +19,14 @@ type AgentLookup = { agent: Agent } | { error: { code: string; message?: string 
 
 export interface SessionController {
   resolveAgent(id: Agent['id']): Promise<AgentLookup>
-  create(request: { sessionId: Agent['id']; cwd: string }): Promise<{ sessionId: Agent['id'] }>
+  create(request: { sessionId: Agent['id']; cwd: string; agentPreset?: string }): Promise<{ sessionId: Agent['id'] }>
   rename?(input: { sessionId: Agent['id']; title: string }): unknown
 }
 
 export interface AgentPresets {
   list(): Promise<readonly { id: string; broken?: string }[]>
+  composedPreset?(ctx: Agent['ctx']): string | undefined
+  inspectCompositions?(ctx: Agent['ctx']): readonly { modules: readonly { moduleName: string }[] }[]
   readDocument?(id: string): Promise<{ content: string }>
 }
 
@@ -41,6 +45,8 @@ export interface SessionQuery {
 /** One immutable Session cut returned by `ctx.sessionQuery.observeSession()`. */
 export interface SessionObservation {
   readonly header: Agent['session']['header']
+  readonly events?: readonly SessionEvent[]
+  readonly source?: 'live' | 'prepared'
   [Symbol.dispose](): void
 }
 
@@ -78,12 +84,63 @@ function boundWorker(agent: Agent, sessionId: string, cwd: string): boolean {
     typeof header.cwd === 'string' && !!header.cwd.trim() && !!cwd.trim() && canonicalPath(header.cwd) === canonicalPath(cwd)
 }
 
+function ptcModule(name: string): boolean {
+  return /^(?:@deepseek-ai\/dsh-)?tool-(?:registry|executor)-ptc$/.test(name)
+}
+
+async function presetCapability(presets: AgentPresets, id: string): Promise<DsTurn['capability']> {
+  try {
+    const document = await presets.readDocument?.(id)
+    if (!document) return 'unknown'
+    // DSH uses !!js conditions. Treat them as data, never evaluate them.
+    const plugins = parse(document.content, { logLevel: 'silent', maxAliasCount: 0 })
+    let files = false
+    let ptc = false
+    function visit(rows: unknown[]) {
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || !('name' in row) || typeof row.name !== 'string') continue
+        if ('disabled' in row && row.disabled === true) continue
+        const config = 'config' in row ? row.config : undefined
+        if (ptcModule(row.name)) ptc = true
+        if (row.name === 'cordis:group' && Array.isArray(config)) visit(config)
+        if (/^(?:@deepseek-ai\/dsh-)?tool-fs$/.test(row.name)) {
+          if ('disabled' in row && row.disabled !== false) continue
+          const fs = config as { read?: boolean; write?: boolean } | undefined
+          files ||= (fs?.read ?? true) === true && (fs?.write ?? true) === true
+        }
+      }
+    }
+    visit(Array.isArray(plugins) ? plugins : [plugins])
+    return ptc ? 'ptc' : files ? 'native' : 'insufficient'
+  } catch {
+    return 'unknown'
+  }
+}
+
+// Only a real close of the latest turn containing this exact prompt is evidence.
+// Cold DSH log repair can synthesize interrupted/forked closers for an open tail.
+function turnEnd(events: readonly SessionEvent[], promptId: string): number | undefined {
+  const start = events.findLastIndex(event => event.type === 'turn/start')
+  const opening = events[start]
+  if (opening?.type !== 'turn/start') return
+  let matched = false
+  for (let i = start + 1; i < events.length; i++) {
+    const event = events[i]
+    if (event.type === 'user/message' && event.data.id === promptId) matched = true
+    if (event.type === 'turn/end') {
+      if (matched && event.data.turn === opening.data.turn &&
+          ['completed', 'aborted', 'blocked', 'error', 'max-tokens'].includes(event.data.reason?.kind)) return event.seq
+      return
+    }
+  }
+}
+
 export class DshHost implements DsHost {
   private readonly promptIds = new Map<string, string>()
   private readonly guards = new Map<Agent, { cwd?: string; dispose: () => void }>()
   private recoveryQuery?: SessionQuery
   private presets?: AgentPresets
-  private workerPresetCache: Promise<string | undefined> | undefined
+  private readonly createdPresets = new WeakMap<Agent, string>()
 
   constructor(
     private readonly ctx: Context,
@@ -115,13 +172,19 @@ export class DshHost implements DsHost {
   }
 
   // DSH 0.3 removed `inspectSession`; an observation exposes the same header without attaching the Session.
-  private async observe<T>(query: SessionQuery | undefined, id: Agent['id'],
-    read: (header: Agent['session']['header']) => T): Promise<T | undefined> {
+  private get query(): SessionQuery | undefined {
+    return this.recoveryQuery ?? this.service<SessionQuery>('sessionQuery')
+  }
+
+  private async observe<T>(id: Agent['id'], read: (cut: SessionObservation) => T, signal?: AbortSignal): Promise<T | undefined> {
+    const query = this.query
     if (typeof query?.observeSession !== 'function') return undefined
     let observation: SessionObservation | undefined
     try {
-      observation = await query.observeSession(id)
-      return read(observation.header)
+      signal?.throwIfAborted()
+      observation = await query.observeSession(id, { signal })
+      signal?.throwIfAborted()
+      return read(observation)
     } catch (error) {
       if ((error as { code?: string } | undefined)?.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
       return undefined
@@ -139,7 +202,7 @@ export class DshHost implements DsHost {
     if ('error' in result && (!controller || result.error.code === 'session/agent-busy')) {
       // Older headless Fleet builds wrote subagent headers. The ordinary
       // controller refuses those even when the persisted ID is still valid.
-      const hidden = await this.observe(this.service<SessionQuery>('sessionQuery'), id, ({ origin }) => origin === 'subagent')
+      const hidden = await this.observe(id, ({ header }) => header.origin === 'subagent')
       if (hidden) return { agent: (await this.ctx.agents.resume({ resumeSessionId: id })).agent }
     }
     return result
@@ -163,17 +226,21 @@ export class DshHost implements DsHost {
 
     const controller = this.controller
     const agentPreset = await this.workerPreset()
+    let agent: Agent
     if (controller) {
       // Ordinary sessions remain resolvable by the controller across restarts.
       // A cwd-only request avoids a sidebar workspace named after the worktree UUID.
       const created = await controller.create({ sessionId: id, cwd, ...(agentPreset && { agentPreset }) })
       if (created?.sessionId !== id) throw new DsBindingError()
-      return this.requireAgent(id)
+      agent = await this.requireAgent(id)
+    } else {
+      if (typeof this.ctx.agents?.create !== 'function') throw new Error('DSH agents.create is unavailable')
+      agent = (await this.ctx.agents.create({
+        sessionId: id, meta: { cwd, origin: 'subagent', ...(agentPreset && { agentPreset }) },
+      })).agent
     }
-    if (typeof this.ctx.agents?.create !== 'function') throw new Error('DSH agents.create is unavailable')
-    return (await this.ctx.agents.create({
-      sessionId: id, meta: { cwd, origin: 'subagent', ...(agentPreset && { agentPreset }) },
-    })).agent
+    if (agentPreset) this.createdPresets.set(agent, agentPreset)
+    return agent
   }
 
   denyWorker(agent: Agent): void {
@@ -234,44 +301,44 @@ export class DshHost implements DsHost {
 
   setAgentPresets(presets: AgentPresets | undefined): void {
     this.presets = presets
-    this.workerPresetCache = undefined
   }
 
-  /**
-   * A DS worker runs the L0 guard on every call, which needs a preset that offers
-   * native tools: under a PTC registry the model can only write programs, and an
-   * arbitrary program can bypass the guard through Node APIs.
-   */
-  private workerPreset(): Promise<string | undefined> {
-    return this.workerPresetCache ??= (async () => {
-      const presets = this.presets
-      if (!presets) return undefined
-      try {
-        const usable = (await presets.list()).filter(preset => preset.broken === undefined)
-        const preferred = usable.find(({ id }) => id === 'standard')
-        for (const preset of preferred ? [preferred, ...usable.filter(({ id }) => id !== 'standard')] : usable) {
-          const document = await presets.readDocument?.(preset.id).catch(() => undefined)
-          if (!document || !/tool-registry-ptc\b/.test(document.content)) return preset.id
-        }
-      } catch (error) {
-        this.ctx.logger.warn('Could not inspect agent presets for a DS worker: %s', redact(String(error)))
-      }
-      return undefined
-    })()
+  // The roster has no document revision. Re-read it only when creating a new worker.
+  private async workerPreset(): Promise<string | undefined> {
+    const presets = this.presets
+    if (!presets) return
+    const usable = (await presets.list()).filter(preset => preset.broken === undefined)
+    let fallback: string | undefined
+    for (const { id } of usable.sort((a, b) => Number(b.id === 'standard') - Number(a.id === 'standard'))) {
+      const capability = await presetCapability(presets, id)
+      if (capability === 'native') return id
+      if (capability === 'ptc') fallback ??= id
+    }
+    if (fallback) return fallback
+    throw new Error('No verified DS worker preset with file tools or guarded PTC')
   }
 
-  async probe({ cwd, signal }: ProbeSpec, sessionId: string): Promise<RunProbe> {
+  async probe({ cwd, signal, dsTurn }: ProbeSpec, sessionId: string): Promise<ProbeDetails> {
     const id = sessionId as Agent['id']
-    const live = this.ctx.agents?.get?.(id)
-    if (live?.session.header.cwd === cwd && live.status !== 'idle') return 'alive'
-    const query = this.recoveryQuery ?? this.service<SessionQuery>('sessionQuery')
-    if (query && !await this.observe(query, id, ({ cwd: persisted }) => persisted === cwd)) return 'unknown'
-    signal.throwIfAborted()
-    const result = await this.controller?.resolveAgent(id)
-    if (result && 'agent' in result && result.agent.session.header.cwd === cwd &&
-        result.agent.status !== 'idle') return 'alive'
-    // A persisted session, even if idle in this host, may still be owned by another host.
-    return 'unknown'
+    const unknown = (reason: string): ProbeDetails => ({ probe: 'unknown', reason })
+    if (!this.query?.observeSession) return unknown('DS 会话查询服务不可用，待核查')
+    const before = this.ctx.agents?.get?.(id)
+    const result = await this.observe(id, cut => {
+      const { header, source } = cut
+      const live = this.ctx.agents?.get?.(id)
+      if (live !== before) return unknown('核查期间 DS Agent 已更换，请重新核查')
+      if (!/^fleet-.+$/.test(id) || header.id !== id || !header.cwd?.trim() || !cwd.trim() ||
+          canonicalPath(header.cwd) !== canonicalPath(cwd) || (live && !boundWorker(live, id, cwd))) {
+        return unknown('DS 会话身份或工作目录不匹配，待核查')
+      }
+      if (live && live.status !== 'idle') return { probe: 'alive' as const, reason: 'DS 会话仍在执行，待核查' }
+      const endSeq = dsTurn && turnEnd(cut.events ?? [], dsTurn.promptId)
+      if (endSeq != null && (dsTurn?.endSeq === undefined || dsTurn.endSeq === endSeq)) {
+        return { probe: 'gone' as const, endSeq }
+      }
+      return unknown(live || source === 'live' ? 'DS 会话空闲，缺少本轮结束证据' : '仅有 DS 历史会话，缺少本轮结束证据')
+    }, signal)
+    return result ?? unknown('DS 会话缺失，无法确认上一轮是否结束')
   }
 
   async ensure(sessionId: string, cwd: string, title: string, { model, effort }: ModelOptions = {}): Promise<void> {
@@ -331,7 +398,7 @@ export class DshHost implements DsHost {
 
   async cleanupLegacy(tickets: readonly Ticket[], signal: AbortSignal): Promise<void> {
     const registry = this.service<WorkspaceRegistry>('workspaceRegistry')
-    const query = this.service<SessionQuery>('sessionQuery')
+    const query = this.query
     if (!registry || !query) return
     const workspaces = registry.list()
     const workspacePaths = new Set(workspaces.map(workspace => workspace.path))
@@ -369,7 +436,7 @@ export class DshHost implements DsHost {
     }
   }
 
-  async prompt(sessionId: string, text: string, signal: AbortSignal, cwd: string): Promise<void> {
+  async prompt(sessionId: string, text: string, signal: AbortSignal, cwd: string, onEvent?: StartSpec['onEvent']): Promise<void> {
     const agent = await this.requireAgent(sessionId)
     this.guardWorker(agent, cwd, sessionId)
     if (typeof agent.followup !== 'function' || typeof agent.whenIdle !== 'function') {
@@ -383,8 +450,30 @@ export class DshHost implements DsHost {
       this.guardWorker(agent, cwd, sessionId)
     }
     const id = randomUUID() as Parameters<Agent['followup']>[0]['id']
+    const presets = this.presets
+    const created = this.createdPresets.get(agent)
+    this.createdPresets.delete(agent)
+    const preset = presets?.composedPreset?.(agent.ctx) ?? agent.session.header.agentPreset ?? created ?? null
+    const mounted = presets?.inspectCompositions?.(agent.ctx).flatMap(row => row.modules)
+    let capability: DsTurn['capability'] = 'unknown'
+    if (mounted?.length) {
+      if (mounted.some(({ moduleName }) => ptcModule(moduleName))) capability = 'ptc'
+      else capability = this.ctx.tools.get('read', agent) && this.ctx.tools.get('write', agent) ? 'native' : 'insufficient'
+    } else if (presets && preset) {
+      capability = await presetCapability(presets, preset)
+    }
+    const turn: DsTurn = { promptId: id, preset: preset && redact(preset), capability }
+    if (capability === 'ptc') {
+      turn.ptcReason = !created ? 'existing_session' : created === preset ? 'no_verified_native_preset' : 'host_override'
+    }
+    signal.throwIfAborted()
+    this.guardWorker(agent, cwd, sessionId)
+    onEvent?.({ type: 'ds_turn', turn })
+    signal.throwIfAborted()
     agent.followup({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
     await agent.whenIdle()
+    const endSeq = turnEnd(agent.session.snapshotEvents?.() ?? [], id)
+    if (endSeq !== undefined) onEvent?.({ type: 'ds_turn', turn: { ...turn, endSeq } })
     signal.throwIfAborted()
     this.promptIds.set(sessionId, id)
   }

@@ -34,7 +34,7 @@ export const clusterEn: Record<keyof typeof clusterZh, string> = {
 }
 
 export function clusterStatusLabel(status: ReturnType<typeof clusterStatus>, t: T) {
-  return t(status === 'waitingInput' ? 'clusterWaiting' : status)
+  return t(status === 'waiting' ? 'clusterWaiting' : status)
 }
 
 function Avatar({ row }: { row: ClusterTicket }) {
@@ -169,8 +169,8 @@ export function FleetCluster({ tickets: rows, total, working = 0, external, exte
                       <span className="fleet-cluster-row-main">
                         <span className="fleet-cluster-row-title" title={row.title}>{row.title}</span>
                         <span className="fleet-cluster-row-meta" title={config}>
-                          <span>{agentLogos[row.kind].name}</span>
-                          <span>{config}</span>
+                          <span>{t('clusterGeneration')} {row.generation}</span>
+                          <span>{row.summary || config}</span>
                         </span>
                       </span>
                       <span className="fleet-cluster-row-tail">
@@ -178,7 +178,7 @@ export function FleetCluster({ tickets: rows, total, working = 0, external, exte
                           <span className="fleet-cluster-status" data-status={status} aria-hidden="true" />
                           {clusterStatusLabel(status, t)}
                         </span>
-                        <span className="fleet-cluster-elapsed">{clusterElapsed(row.elapsedMs)}</span>
+                        <span className="fleet-cluster-elapsed">{row.runElapsedMs == null ? '—' : clusterElapsed(row.runElapsedMs)}</span>
                       </span>
                     </button>
                   </li>

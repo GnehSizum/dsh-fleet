@@ -149,3 +149,22 @@ it('returns partial results at the deadline and ignores a late response', async 
   await vi.advanceTimersByTimeAsync(0)
   expect(catalog.current()).toEqual({ ...empty, agy: parseAgyModels(agy) })
 })
+
+it('refreshes just the selected executor and marks expired data stale until the replacement arrives', async () => {
+  vi.useFakeTimers()
+  const late = Promise.withResolvers<string>()
+  const command = vi.fn(async () => codex)
+  const get = vi.fn()
+  const catalog = createModelCatalog({ get } as unknown as Context, 'ds', command)
+  await catalog.refresh('codex')
+  expect(command).toHaveBeenCalledExactlyOnceWith('codex', ['debug', 'models'], expect.any(AbortSignal))
+  expect(get).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(600_000)
+  command.mockReturnValueOnce(late.promise)
+  const pending = catalog.refresh('codex')
+  expect(catalog.status().codex.state).toBe('stale')
+  expect(catalog.current().codex).toEqual(parseCodexModels(codex))
+  late.resolve(codex)
+  await pending
+  expect(catalog.status().codex.state).toBe('ok')
+})

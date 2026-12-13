@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { clusterConfig, clusterElapsed, clusterHue, clusterStatus } from '../src/client/fleet-pulse-state.ts'
+import { clusterConfig, clusterElapsed, clusterHue, clusterStatus, historicalReport } from '../src/client/fleet-pulse-state.ts'
 
 it('produces stable ticket hues with at least six distinct shades for six instances', () => {
   const ids = Array.from({ length: 6 }, (_, index) => `ee8f31a3-49c9-9ef0-00000000000${index}`)
@@ -17,12 +17,20 @@ it('falls back independently for an absent model or reasoning effort', () => {
 })
 
 it.each([
-  ['running', null, 'running'], ['queued', null, 'queued'], ['waiting', null, 'waitingInput'],
-  ['blocked', 'attention', 'waitingInput'], ['blocked', 'blockedLegacy', 'blocked'],
+  ['running', null, 'running'], ['queued', null, 'queued'], ['waiting', null, 'waiting'],
+  ['blocked', 'attention', 'attention'], ['blocked', 'blockedLegacy', 'blocked'],
   ['failed', 'failedUnreviewed', 'failed'], ['ready', 'readyUnreviewed', 'ready'],
   ['ready', null, 'ready'], ['done', null, 'done'], ['cancelled', null, 'cancelled'],
 ] as const)('maps status %s with stage %s to %s', (state, stage, expected) => {
   expect(clusterStatus({ state, stage })).toBe(expected)
+})
+
+it('separates previous and legacy reports from live progress and current results', () => {
+  expect(historicalReport({ state: 'running', generation: 2 }, { generation: 1 })).toBe(true)
+  expect(historicalReport({ state: 'queued', generation: 2 }, { generation: null })).toBe(true)
+  expect(historicalReport({ state: 'waiting', generation: 2 }, { generation: 2 })).toBe(false)
+  expect(historicalReport({ state: 'failed', generation: 2 }, { generation: 1 })).toBe(true)
+  expect(historicalReport({ state: 'ready', generation: 0 }, { generation: null })).toBe(false)
 })
 
 it('formats compact elapsed time', () => {

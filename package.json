@@ -1,6 +1,6 @@
 {
   "name": "dsh-fleet",
-  "version": "0.21.1",
+  "version": "0.22.0",
   "description": "DeepSeek Harness plugin for delegating work to Codex, Antigravity, and DeepSeek in isolated Git worktrees.",
   "keywords": [
     "dsh",
@@ -83,6 +83,7 @@
     "react-dom": "^19.3.1"
   },
   "dependencies": {
+    "yaml": "^2.9.1",
     "zod": "^4.1.0"
   },
   "devDependencies": {

@@ -28,6 +28,8 @@ it('normalizes recorded JSONL messages and parses the full ready report', () => 
   })
   expect(error.trimEnd().split('\n').map(parseCodexLine).filter(Boolean).at(-1))
     .toEqual({ type: 'error', code: 'codex_error', message: 'Request failed', retryable: false })
+  expect(parseCodexLine('{"type":"turn.failed","usage":{"total_tokens":15},"error":{"message":"stopped"}}'))
+    .toMatchObject({ type: 'error', message: 'stopped', usage: { totalTokens: 15 } })
   expect(parseCodexLine('not a JSONL event')).toBeUndefined()
 })
 

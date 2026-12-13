@@ -1,6 +1,15 @@
 export const maxInputLength = 4_000
 
-export interface RetryRequest {
+export interface ExpectedRun {
+  expectedGeneration?: number
+  expectedRunId?: string | null
+}
+
+export interface CancelRequest extends ExpectedRun {
+  requestId?: string
+}
+
+export interface RetryRequest extends ExpectedRun {
   requestId: string
 }
 

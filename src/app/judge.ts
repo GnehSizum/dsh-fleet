@@ -39,19 +39,30 @@ export async function reviewToolCall(
   judge: ToolJudge | undefined, reviewer: ToolReviewer | undefined,
   request: JudgeRequest, worktree: string, action = 'tool_call', audit?: TicketStore['appendAudit'],
 ): Promise<ToolVerdict> {
+  function deny(reason: string, tier: 'L0' | 'L2' | 'L3' = 'L2', revision?: number): ToolVerdict {
+    try {
+      const actor = tier === 'L0' ? 'policy' : tier === 'L3' ? 'l3' : 'judge'
+      audit?.(request.ticketId, actor, tier === 'L0' ? 'scope_denied' : action, JSON.stringify({
+        tier, revision, decision: 'deny', tool: request.tool, reason,
+      }))
+    } catch {
+      // Missing audit storage must not change a denial.
+    }
+    return { decision: 'deny', reason }
+  }
   // The model receives only the command or path. Without either it cannot verify the operation.
-  if (!request.command && !request.path) return { decision: 'deny', reason: 'Tool scope could not be verified' }
+  if (!request.command && !request.path) return deny('Tool scope could not be verified', 'L0')
   const verdict = await judge?.review(request, worktree, action)
-  if (!verdict) return { decision: 'deny', reason: 'Model judge unavailable' }
+  if (!verdict) return deny('Model judge unavailable')
   const revision = verdict.revision
   if (verdict.decision !== 'escalate') {
     return { decision: verdict.decision, reason: verdict.reason, ...(revision !== undefined && { revision, tier: 'L2' }) }
   }
-  if (request.signal?.aborted) return { decision: 'deny', reason: 'Model review cancelled' }
+  if (request.signal?.aborted) return deny('Model review cancelled', 'L2', revision)
   const stale = staleVerdict(judge, revision, 'L2', request, audit)
   if (stale) return stale
   const reviewed = await reviewer?.review(revision === undefined ? request : { ...request, revision }, worktree, action)
-  if (!reviewed) return { decision: 'deny', reason: 'L3 reviewer unavailable' }
+  if (!reviewed) return deny('L3 reviewer unavailable', 'L3', revision)
   return { ...reviewed, ...(revision !== undefined && { revision, tier: 'L3' as const }) }
 }
 

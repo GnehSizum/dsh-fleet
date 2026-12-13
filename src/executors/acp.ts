@@ -38,7 +38,7 @@ export function spawnAcp(cwd: string): AcpTransport {
 }
 
 export class AcpError extends Error {
-  constructor(message: string, readonly details = '') {
+  constructor(message: string, readonly details = '', readonly rpc?: RpcResponse['error']) {
     super(message)
   }
 }
@@ -104,7 +104,7 @@ export class AcpClient {
     if (frame.error) {
       const { code, message, data } = frame.error
       const details = `${typeof code === 'number' && code >= 100 && code <= 599 ? `HTTP ${code}\n` : ''}${JSON.stringify(data) ?? ''}`
-      request.reject(new AcpError(message ?? 'Antigravity ACP request failed', details))
+      request.reject(new AcpError(message ?? 'Antigravity ACP request failed', details, frame.error))
     } else {
       request.resolve(frame.result)
     }

@@ -6,6 +6,16 @@ import { executorKinds, maxModelLength, reasoningEfforts, type ExecutionConfig, 
 
 export const modelNameSchema = z.string().min(1).max(maxModelLength).regex(/\S/, 'Model must contain nonblank text')
 export const effortSchema = z.enum(reasoningEfforts)
+export const retryModelSchema = z.strictObject({
+  model: modelNameSchema.nullable(), effort: effortSchema.nullable().optional(),
+})
+export type RetryModel = z.output<typeof retryModelSchema>
+
+export function ticketOverrides(ticket: ModelOptions & { kind: AgentKind; modelKind?: AgentKind; fallbackFrom?: AgentKind }): ModelOptions {
+  return (ticket.modelKind ?? ticket.fallbackFrom ?? ticket.kind) === ticket.kind
+    ? { model: ticket.model, effort: ticket.effort } : {}
+}
+
 const revision = z.int().nonnegative()
 const model = z.strictObject({ model: modelNameSchema.optional() })
 const reasoning = model.extend({ effort: effortSchema.optional() })

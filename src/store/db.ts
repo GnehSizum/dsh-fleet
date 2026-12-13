@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import type { AgentKind, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
+import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
 import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
 import { redact, redactDetail, redactedJson } from '../app/redact.ts'
 import type { FailureCategory } from '../executors/errors.ts'
 import type { DeliveryHealth } from '../health.ts'
+import type { RetryModel } from '../app/model-settings.ts'
 import type { PromptMetadata } from '../app/prompt.ts'
-import { reportSchema, type Report } from '../reports/schema.ts'
-import type { AppendInputRequest, RetryRequest } from '../ticket-input.ts'
+import { reportSchema, type Report, type Usage } from '../reports/schema.ts'
+import type { AppendInputRequest, CancelRequest, ExpectedRun, RetryRequest } from '../ticket-input.ts'
 import { migrateDatabase } from './schema.ts'
 
 const ticketStates = ['queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done'] as const
@@ -28,6 +29,7 @@ export type TicketStage = NonNullable<typeof ticketStages[number]>
 export interface TicketQuery {
   state?: typeof ticketStateFilters[number]
   needs?: true
+  deliveryIssues?: true
   kind?: AgentKind
   q?: string
   initiatorSession?: string
@@ -45,6 +47,7 @@ export interface Ticket extends ModelOptions {
   repo: string
   cwd: string
   branch: string
+  baseCommit?: string | null
   state: TicketState
   attempts: number
   generation: number
@@ -54,8 +57,21 @@ export interface Ticket extends ModelOptions {
   writeScope?: WriteScope
   initiatorSession?: string
   policyRevision?: number
+  modelKind?: AgentKind
   createdAt: number
   updatedAt: number
+}
+
+type TokenSummary = { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null }
+const tokenSums = `sum(input_tokens) AS inputTokens, sum(output_tokens) AS outputTokens,
+  sum(total_tokens) AS totalTokens`
+
+export interface RunPermissions {
+  writeScope?: WriteScope
+  sandbox: WriteScope | 'tool-policy'
+  codexMode?: 'auto-review' | 'explicit' | 'resume'
+  temporaryRoots: readonly string[] | null
+  judgeRevision: number
 }
 
 export interface ExecutionRun extends ExecutionConfig {
@@ -77,6 +93,7 @@ export interface ExecutionRun extends ExecutionConfig {
   promptRevision: number | null
   overrides: PromptMetadata['overrides'] | null
   progressSummary: string | null
+  dsTurn: DsTurn | null
 }
 
 export interface PendingAttention {
@@ -97,7 +114,12 @@ export type AnswerResult =
 
 export type ContinuationResult =
   | { status: 200; result: { ticketId: string; requestId: string; generation: number }; queued?: Ticket }
-  | { status: 404 | 409 }
+  | { status: 404 | 409; currentGeneration?: number; code?: string }
+
+function staleRun(ticket: Ticket, expected: ExpectedRun): boolean {
+  return (expected.expectedGeneration !== undefined && expected.expectedGeneration !== ticket.generation) ||
+    (expected.expectedRunId !== undefined && expected.expectedRunId !== (ticket.currentRunId ?? null))
+}
 
 interface TicketInput {
   kind: 'retry' | 'input'
@@ -146,6 +168,9 @@ export interface ClaimedDelivery extends DeliveryInput {
 }
 
 interface DeliveryStatus {
+  runKey: string
+  generation: number | null
+  canRetry: boolean
   state: 'pending' | 'sending' | 'delivered' | 'dropped'
   attempts: number
   lastError: string | null
@@ -154,22 +179,33 @@ interface DeliveryStatus {
   deliveredAt: number | null
 }
 
-type ResultDelivery = (ticket: Ticket, runKey: string, report: Report) => DeliveryInput | undefined
+export type ResultReport = Report & { configurationBlocked?: boolean }
+type ResultDelivery = (ticket: Ticket, runKey: string, report: ResultReport) => DeliveryInput | undefined
 
+export const permanentDeliveryErrors = new Set(['session/not-found', 'session/deleted', 'session/worker'])
+const stuckDelivery = "state IN ('pending', 'sending') AND attempts >= 3"
+const droppedDelivery = `state = 'dropped' AND last_error IS NOT 'withdrawn' AND rowid = (
+  SELECT MAX(latest.rowid) FROM deliveries latest WHERE latest.ticket_id = deliveries.ticket_id
+)`
 const deliveryLeaseMs = 60_000
 
-const ticketColumns = `id, title, brief, kind, mode, repo, cwd, branch, state, attempts,
-  model, effort,
+const ticketColumns = `id, title, brief, kind, mode, repo, cwd, branch, base_commit AS baseCommit, state, attempts,
+  model, effort, model_kind AS modelKind,
   generation, current_run_id AS currentRunId, external_id AS externalId, fallback_from AS fallbackFrom, write_scope AS writeScope,
   initiator_session AS initiatorSession, policy_revision AS policyRevision, created_at AS createdAt, updated_at AS updatedAt`
 
 const pendingAttention = `attention.ticket_id = tickets.id AND attention.state = 'pending'
   AND attention.run_id = tickets.current_run_id AND attention.generation = tickets.generation`
 const latestReportId = '(SELECT id FROM reports WHERE ticket_id = tickets.id ORDER BY id DESC LIMIT 1)'
-const ticketSummary = `COALESCE(
+const searchableSummary = `COALESCE(
   CASE WHEN tickets.state = 'running' THEN (SELECT progress_summary FROM runs WHERE run_id = tickets.current_run_id) END,
   (SELECT json_extract(payload, '$.summary') FROM reports WHERE id = ${latestReportId})
 )`
+const ticketSummary = `CASE
+  WHEN tickets.state = 'running' THEN (SELECT progress_summary FROM runs WHERE run_id = tickets.current_run_id)
+  WHEN tickets.state != 'queued' THEN (SELECT json_extract(payload, '$.summary') FROM reports
+    WHERE id = ${latestReportId} AND (generation = tickets.generation OR (generation IS NULL AND tickets.generation = 0)))
+END`
 const stagePriority = `CASE
   WHEN state = 'blocked' AND EXISTS (SELECT 1 FROM attention WHERE ${pendingAttention}) THEN 1
   WHEN state = 'failed' THEN 2
@@ -190,7 +226,7 @@ function toTicket(row: unknown): Ticket {
     ...ticket, externalId: ticket.externalId ?? undefined, fallbackFrom: ticket.fallbackFrom ?? undefined,
     writeScope: ticket.writeScope ?? undefined, initiatorSession: ticket.initiatorSession ?? undefined,
     policyRevision: ticket.policyRevision ?? undefined, currentRunId: ticket.currentRunId ?? undefined,
-    model: ticket.model ?? undefined, effort: ticket.effort ?? undefined,
+    model: ticket.model ?? undefined, effort: ticket.effort ?? undefined, modelKind: ticket.modelKind ?? undefined,
   }
 }
 
@@ -242,41 +278,74 @@ export class TicketStore {
     const now = Date.now()
     // A legacy claim may already have reached the host. Preserve it as a deduplication marker.
     return this.db.prepare(`INSERT OR IGNORE INTO deliveries
-      (run_key, ticket_id, session_id, text, message_id, state, next_at, created_at)
-      SELECT ?, ?, ?, ?, ?, 'pending', ?, ? WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = ?)`)
-      .run(runKey, ticketId, sessionId, redact(text), messageId, now, now, `fleet.delivered.${runKey}`).changes > 0
+      (run_key, ticket_id, session_id, text, message_id, state, next_at, created_at, report_id, generation, attention_id)
+      SELECT ?, tickets.id, ?, ?, ?, 'pending', ?, ?, reports.id, reports.generation, attention.attention_id
+      FROM tickets JOIN reports ON reports.id = ${latestReportId} LEFT JOIN attention ON ${pendingAttention}
+      WHERE tickets.id = ? AND reports.generation = tickets.generation AND NOT EXISTS (SELECT 1 FROM settings WHERE key = ?)`)
+      .run(runKey, sessionId, redact(text), messageId, now, now, ticketId, `fleet.delivered.${runKey}`).changes > 0
   }
 
   claimDueDeliveries(now: number, limit: number): ClaimedDelivery[] {
     return this.write(() => {
-      // Queued settlements use the pre-settlement generation in their key. The
-      // first unstarted run at or after that generation owns the notice.
-      const rows = this.db.prepare(`SELECT run_key AS runKey, ticket_id AS ticketId,
-        COALESCE((SELECT generation FROM runs WHERE run_id = deliveries.run_key),
-          (SELECT generation FROM runs WHERE ticket_id = deliveries.ticket_id AND started_at IS NULL
-            AND deliveries.run_key LIKE 'queued.%'
-            AND generation >= CAST(substr(deliveries.run_key, length('queued.' || deliveries.ticket_id || '.') + 1) AS INTEGER)
-            ORDER BY generation LIMIT 1), 0) AS generation,
+      const rows = this.db.prepare(`SELECT run_key AS runKey, ticket_id AS ticketId, generation,
         session_id AS sessionId, text, message_id AS messageId, attempts, ? AS lockedAt FROM deliveries
         WHERE (state = 'pending' AND next_at <= ?) OR (state = 'sending' AND locked_at < ?)
         ORDER BY next_at, created_at, run_key LIMIT ?`).all(now, now, now - deliveryLeaseMs, limit)
       const lock = this.db.prepare("UPDATE deliveries SET state = 'sending', locked_at = ? WHERE run_key = ?")
-      for (const { runKey } of rows) lock.run(now, runKey)
-      return rows as unknown as ClaimedDelivery[]
+      return (rows as unknown as ClaimedDelivery[]).filter(({ ticketId, runKey }) => {
+        // Legacy rows may already be stale, including when the recipient cannot be resolved.
+        if (!this.deliveryTarget(runKey)) {
+          this.withdrawDeliveries(ticketId, runKey)
+          return false
+        }
+        lock.run(now, runKey)
+        return true
+      })
     })
   }
 
-  deliveryStatus(ticketId: string, generation: number) {
-    return this.db.prepare(`SELECT title, json_extract(payload, '$.state') AS state,
-      trim(coalesce(json_extract(payload, '$.question.text'), '')) <> '' AS pending
-      FROM reports JOIN tickets ON tickets.id = reports.ticket_id
-      WHERE reports.ticket_id = ? AND reports.generation = ? ORDER BY reports.id LIMIT 1`)
-      .get(ticketId, generation) as { title: string; state: Report['state']; pending: number } | undefined
+  private withdrawDeliveries(ticketId: string, runKey?: string): void {
+    const rows = this.db.prepare(`UPDATE deliveries SET state = 'dropped', locked_at = NULL, last_error = 'withdrawn'
+      WHERE ticket_id = ? AND state IN ('pending', 'sending') AND run_key = COALESCE(?, run_key)
+      RETURNING report_id AS reportId, generation, attention_id AS attentionId`).all(ticketId, runKey ?? null)
+    if (rows.length && this.getTicket(ticketId)) {
+      for (const row of rows) this.insertAudit(ticketId, 'host', 'delivery_withdrawn', JSON.stringify(row))
+    }
   }
 
-  ownsDelivery({ runKey, lockedAt }: ClaimedDelivery): boolean {
-    return Date.now() - lockedAt <= deliveryLeaseMs && !!this.db.prepare(`SELECT 1 FROM deliveries
-      WHERE run_key = ? AND state = 'sending' AND locked_at = ?`).get(runKey, lockedAt)
+  private deliveryTarget(runKey: string) {
+    return this.db.prepare(`SELECT tickets.title, tickets.state, d.attention_id IS NOT NULL AS pending,
+        json_extract(r.payload, '$.configurationBlocked') AS configurationBlocked,
+        d.session_id = tickets.initiator_session AS sameSession
+      FROM deliveries d JOIN tickets ON tickets.id = d.ticket_id JOIN reports r ON r.id = d.report_id
+      LEFT JOIN attention ON ${pendingAttention}
+      WHERE d.run_key = ? AND d.report_id = ${latestReportId} AND d.generation = tickets.generation
+        AND r.generation = d.generation AND tickets.state = json_extract(r.payload, '$.state')
+        AND tickets.state IN ('ready', 'blocked', 'failed') AND d.attention_id IS attention.attention_id
+        AND (tickets.current_run_id IS NULL OR tickets.current_run_id = r.run_id)`)
+      .get(runKey) as {
+        title: string; state: Report['state']; pending: number; configurationBlocked: number | null; sameSession: number | null
+      } | undefined
+  }
+
+  deliveryStatus({ ticketId, runKey, lockedAt }: ClaimedDelivery) {
+    return this.write(() => {
+      if (Date.now() - lockedAt > deliveryLeaseMs || !this.db.prepare(`SELECT 1 FROM deliveries
+        WHERE run_key = ? AND state = 'sending' AND locked_at = ?`).get(runKey, lockedAt)) return
+      const target = this.deliveryTarget(runKey)
+      if (!target) this.withdrawDeliveries(ticketId, runKey)
+      return target
+    })
+  }
+
+  retryDelivery(ticketId: string, runKey: string): boolean {
+    return this.write(() => {
+      const delivery = this.latestDelivery(ticketId)
+      if (!delivery?.canRetry || delivery.runKey !== runKey) return false
+      return this.db.prepare(`UPDATE deliveries SET state = 'pending', next_at = ?, attempts = 0, last_error = NULL
+        WHERE run_key = ? AND ticket_id = ? AND state IN ('pending', 'dropped')`)
+        .run(Date.now(), runKey, ticketId).changes > 0
+    })
   }
 
   markDelivered(runKey: string, lockedAt?: number): void {
@@ -300,21 +369,23 @@ export class TicketStore {
   deliveryHealth(): DeliveryHealth {
     return this.db.prepare(`SELECT
       COUNT(*) FILTER (WHERE state IN ('pending', 'sending')) AS pendingDeliveries,
-      COUNT(*) FILTER (WHERE state IN ('pending', 'sending') AND attempts >= 3) AS stuckDeliveries,
-      COUNT(*) FILTER (WHERE state = 'dropped' AND rowid = (
-        SELECT MAX(latest.rowid) FROM deliveries latest WHERE latest.ticket_id = deliveries.ticket_id
-      )) AS droppedDeliveries
+      COUNT(*) FILTER (WHERE ${stuckDelivery}) AS stuckDeliveries,
+      COUNT(*) FILTER (WHERE ${droppedDelivery}) AS droppedDeliveries
       FROM deliveries`).get() as unknown as DeliveryHealth
   }
 
   latestDelivery(ticketId: string): DeliveryStatus | null {
-    const row = this.db.prepare(`SELECT state, attempts, last_error AS lastError, next_at AS nextAt,
+    const row = this.db.prepare(`SELECT run_key AS runKey, generation, state, attempts, last_error AS lastError, next_at AS nextAt,
       created_at AS createdAt, delivered_at AS deliveredAt FROM deliveries
-      WHERE ticket_id = ? ORDER BY rowid DESC LIMIT 1`).get(ticketId)
-    return row ? row as unknown as DeliveryStatus : null
+      WHERE ticket_id = ? ORDER BY rowid DESC LIMIT 1`).get(ticketId) as Omit<DeliveryStatus, 'canRetry'> | undefined
+    if (!row) return null
+    const canRetry = (row.state === 'pending' || row.state === 'dropped') && !!row.lastError &&
+      row.lastError !== 'withdrawn' && !permanentDeliveryErrors.has(row.lastError) &&
+      !!this.deliveryTarget(row.runKey)?.sameSession
+    return { ...row, canRetry }
   }
 
-  private enqueueResult(ticket: Ticket, runKey: string, report: Report): void {
+  private enqueueResult(ticket: Ticket, runKey: string, report: ResultReport): void {
     const delivery = this.deliveryForResult?.(ticket, runKey, report)
     if (delivery) this.enqueueDelivery(delivery)
   }
@@ -415,9 +486,10 @@ export class TicketStore {
       { ticketId: string; title: string; summary: string; at: number } | undefined
   }
 
-  queryTickets({ state, kind, q, needs, initiatorSession, cluster, offset = 0, limit = defaultTicketLimit }: TicketQuery = {}, ticketId?: string): {
+  queryTickets({ state, kind, q, needs, deliveryIssues, initiatorSession, cluster, offset = 0, limit = defaultTicketLimit }: TicketQuery = {}, ticketId?: string): {
     items: (Ticket & {
-      stage: TicketStage | null; summary: string | null; runModel: string | null; runEffort: string | null
+      usage: TokenSummary; stage: TicketStage | null; summary: string | null; runModel: string | null; runEffort: string | null
+      startedAt: number | null; finishedAt: number | null
     })[]
     total: number
     running: number
@@ -433,29 +505,32 @@ export class TicketStore {
     END`
     const rows = this.db.prepare(`
       WITH staged AS (
-        SELECT rowid, created_at, updated_at, state, ${stagePriority} AS priority FROM tickets
+        SELECT rowid, id AS pageId, created_at, updated_at, state, ${stagePriority} AS priority FROM tickets
         WHERE ${ticketId === undefined ? 'true' : 'id = $id'}
+          ${deliveryIssues ? `AND id IN (SELECT ticket_id FROM deliveries WHERE (${stuckDelivery}) OR (${droppedDelivery}))` : ''}
           AND ($states IS NULL OR state IN (SELECT value FROM json_each($states)))
           AND ($kind IS NULL OR kind = $kind)
           AND ($session IS NULL OR tickets.initiator_session = $session)
-          AND ($q IS NULL OR instr(fleet_lower(title), $q) > 0 OR instr(fleet_lower(${ticketSummary}), $q) > 0)
+          AND ($q IS NULL OR '#' || substr(id, 1, 8) = $q OR instr(fleet_lower(title), $q) > 0 OR instr(fleet_lower(${searchableSummary}), $q) > 0)
       ), matching AS (
         SELECT * FROM staged WHERE $needs = 0 OR priority > 0
       ), page AS (
-        SELECT rowid, priority, ${clusterPriority} AS cluster_priority FROM matching
+        SELECT rowid, pageId, priority, ${clusterPriority} AS cluster_priority FROM matching
         ORDER BY CASE WHEN $cluster = 1 THEN cluster_priority END,
           CASE WHEN $needs = 1 THEN priority END,
           CASE WHEN $session IS NOT NULL AND $needs = 0 THEN updated_at END DESC,
           created_at DESC, rowid DESC LIMIT $limit OFFSET $offset
       )
-      SELECT ${ticketColumns}, ${ticketSummary} AS summary, runModel, runEffort, priority, total, running
+      SELECT ${ticketColumns}, ${ticketSummary} AS summary, runModel, runEffort, startedAt, finishedAt, priority, total, running,
+        inputTokens, outputTokens, totalTokens
       FROM (SELECT count(*) AS total, count(*) FILTER (WHERE state = 'running') AS running FROM matching)
       LEFT JOIN page ON true
       LEFT JOIN tickets ON tickets.rowid = page.rowid
-      LEFT JOIN (SELECT run_id AS statusRunId, model AS runModel, effort AS runEffort FROM runs)
-        ON statusRunId = coalesce(tickets.current_run_id, (
-          SELECT run_id FROM runs WHERE ticket_id = tickets.id ORDER BY generation DESC LIMIT 1
-        ))
+      LEFT JOIN (SELECT ticket_id, ${tokenSums} FROM runs JOIN run_usage USING (run_id)
+        WHERE ticket_id IN (SELECT pageId FROM page) GROUP BY ticket_id) ON ticket_id = pageId
+      LEFT JOIN (SELECT ticket_id AS runTicket, generation AS runGeneration, model AS runModel, effort AS runEffort,
+        started_at AS startedAt, finished_at AS finishedAt FROM runs)
+        ON runTicket = tickets.id AND runGeneration = tickets.generation AND tickets.state != 'queued'
       ORDER BY CASE WHEN $cluster = 1 THEN cluster_priority END,
         CASE WHEN $needs = 1 THEN priority END,
         CASE WHEN $session IS NOT NULL AND $needs = 0 THEN tickets.updated_at END DESC,
@@ -473,9 +548,11 @@ export class TicketStore {
     })
     return {
       items: rows.filter(({ id }) => id !== null)
-        .map(({ total: _total, running: _running, priority, summary, runModel, runEffort, ...ticket }) => ({
+        .map(({ total: _total, running: _running, priority, summary, runModel, runEffort, startedAt, finishedAt, inputTokens, outputTokens, totalTokens, ...ticket }) => ({
           ...toTicket(ticket), stage: ticketStages[Number(priority)], summary: summary as string | null,
+          usage: { inputTokens, outputTokens, totalTokens } as TokenSummary,
           runModel: runModel as string | null, runEffort: runEffort as string | null,
+          startedAt: startedAt as number | null, finishedAt: finishedAt as number | null,
         })),
       total: Number(rows[0].total),
       running: Number(rows[0].running),
@@ -483,7 +560,9 @@ export class TicketStore {
   }
 
   private saveTicket(id: string, patch: TicketUpdate): Ticket {
-    const ticket = { ...this.requireTicket(id), ...patch, updatedAt: Date.now() }
+    const previous = this.requireTicket(id)
+    const ticket = { ...previous, ...patch, updatedAt: Date.now() }
+    if (previous.state !== ticket.state) this.withdrawDeliveries(id)
     this.db.prepare(`UPDATE tickets SET cwd = ?, branch = ?, state = ?, attempts = ?,
       external_id = ?, updated_at = ? WHERE id = ?`)
       .run(ticket.cwd, ticket.branch, ticket.state, ticket.attempts, ticket.externalId ?? null, ticket.updatedAt, id)
@@ -497,7 +576,7 @@ export class TicketStore {
   private queuedTicket(expected: Ticket): Ticket | undefined {
     const ticket = this.getTicket(expected.id)
     if (ticket?.state === 'queued' && ticket.generation === expected.generation && ticket.attempts === expected.attempts &&
-        ticket.kind === expected.kind && ticket.mode === expected.mode) return ticket
+        ticket.kind === expected.kind && ticket.mode === expected.mode && ticket.currentRunId === expected.currentRunId) return ticket
   }
 
   recordWriteScope(expected: Ticket, scope: WriteScope, reason: string): Ticket | undefined {
@@ -528,14 +607,15 @@ export class TicketStore {
       started_at AS startedAt, finished_at AS finishedAt, outcome, reason,
       model, effort, model_source AS modelSource, effort_source AS effortSource,
       prompt_version AS promptVersion, prompt_fragments AS promptFragments, package_version AS packageVersion,
-      prompt_revision AS promptRevision, prompt_overrides AS overrides, progress_summary AS progressSummary
+      prompt_revision AS promptRevision, prompt_overrides AS overrides, progress_summary AS progressSummary, ds_turn AS dsTurn
       FROM runs WHERE run_id = ?`)
-      .get(runId) as (Omit<ExecutionRun, 'promptFragments' | 'overrides'> & {
-        promptFragments: string | null; overrides: string | null
+      .get(runId) as (Omit<ExecutionRun, 'promptFragments' | 'overrides' | 'dsTurn'> & {
+        promptFragments: string | null; overrides: string | null; dsTurn: string | null
       }) | undefined
     if (!row) return
     return {
       ...row,
+      dsTurn: row.dsTurn === null ? null : JSON.parse(row.dsTurn) as DsTurn,
       promptFragments: row.promptFragments === null ? null : JSON.parse(row.promptFragments) as string[],
       overrides: row.overrides === null ? null : JSON.parse(row.overrides) as PromptMetadata['overrides'],
     }
@@ -546,9 +626,51 @@ export class TicketStore {
   }
 
   runForTicket(ticket: Ticket): ExecutionRun | undefined {
+    if (ticket.state === 'queued') return
     if (ticket.currentRunId) return this.getRun(ticket.currentRunId)
-    const run = this.db.prepare('SELECT run_id FROM runs WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1').get(ticket.id)
+    const run = this.db.prepare('SELECT run_id FROM runs WHERE ticket_id = ? AND generation = ?').get(ticket.id, ticket.generation)
     if (run) return this.getRun(String(run.run_id))
+  }
+
+  ticketUsage(ticketId: string) {
+    return this.db.prepare(`SELECT ${tokenSums} FROM runs LEFT JOIN run_usage USING (run_id)
+      WHERE ticket_id = ?`).get(ticketId) as TokenSummary
+  }
+
+  // A partial counter is a lower bound, even when the exact total is unknown.
+  knownTokens(ticketId: string): number | null {
+    return this.db.prepare(`SELECT sum(coalesce(total_tokens, input_tokens, output_tokens)) AS known
+      FROM runs JOIN run_usage USING (run_id) WHERE ticket_id = ?`).get(ticketId)!.known as number | null
+  }
+
+  usageByRun(ticketId: string) {
+    return this.db.prepare(`SELECT run_id AS runId, generation, kind, coalesce(source, 'executor') AS source,
+      ${tokenSums} FROM runs LEFT JOIN run_usage USING (run_id) WHERE ticket_id = ?
+      GROUP BY generation, source ORDER BY generation, source`).all(ticketId) as
+      (RunIdentity & TokenSummary & { kind: AgentKind; source: 'executor' | 'notification' })[]
+  }
+
+  recordUsage(runId: string, usage: Usage, source: 'executor' | 'notification' = 'executor', seq = -1) {
+    const count = (value?: number) => value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : null
+    const input = count(usage.inputTokens)
+    const output = count(usage.outputTokens)
+    const total = count(usage.totalTokens) ?? (input !== null && output !== null ? input + output : null)
+    if (input === null && output === null && total === null) return
+    // CLI events and final results repeat the same snapshot. DSH steps have distinct sequence numbers.
+    this.db.prepare(`INSERT INTO run_usage VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id, source, seq) DO UPDATE SET
+        input_tokens = coalesce(excluded.input_tokens, input_tokens),
+        output_tokens = coalesce(excluded.output_tokens, output_tokens),
+        total_tokens = coalesce(excluded.total_tokens, total_tokens,
+          coalesce(excluded.input_tokens, input_tokens) + coalesce(excluded.output_tokens, output_tokens))`)
+      .run(runId, source, seq, input, output, total)
+  }
+
+  notificationRun(session: string, message: string, ticketId: string, generation: number) {
+    const row = this.db.prepare(`SELECT r.run_id FROM deliveries d JOIN reports r ON r.id = d.report_id
+      WHERE d.ticket_id = ? AND d.generation = ? AND d.session_id = ? AND d.message_id = ?
+        AND d.state IN ('sending', 'delivered')`).get(ticketId, generation, session, message)
+    return row?.run_id as string | undefined
   }
 
   recordProgress(runId: string, summary: string): boolean {
@@ -561,7 +683,7 @@ export class TicketStore {
     })
   }
 
-  private hasRunInWorktree(ticket: Ticket, cwd = ticket.cwd, exceptRunId = ''): boolean {
+  hasRunInWorktree(ticket: Ticket, cwd = ticket.cwd, exceptRunId = ''): boolean {
     // Keep the lease for alive and unverified runs, even when their ticket is blocked.
     return !!this.db.prepare(`SELECT 1 FROM runs JOIN tickets ON tickets.id = runs.ticket_id
       WHERE (tickets.id = ? OR tickets.cwd = ?) AND runs.started_at IS NOT NULL AND runs.finished_at IS NULL
@@ -578,6 +700,7 @@ export class TicketStore {
   }
 
   private bindRun(ticket: Ticket, hostId: string, startedAt: number | null, generation = ticket.generation + 1): string {
+    this.withdrawDeliveries(ticket.id)
     const runId = this.insertRun(ticket, hostId, startedAt, generation)
     this.db.prepare('UPDATE tickets SET current_run_id = ?, generation = ? WHERE id = ?')
       .run(runId, generation, ticket.id)
@@ -607,8 +730,9 @@ export class TicketStore {
     })
   }
 
-  updateRun(runId: string, patch: Pick<TicketUpdate, 'cwd' | 'branch' | 'externalId'> &
-    Partial<Pick<ExecutionRun, 'pid' | 'pidStart' | keyof PromptMetadata | keyof ExecutionConfig>>): boolean {
+  updateRun(runId: string, patch: Pick<TicketUpdate, 'cwd' | 'branch' | 'externalId'> & Pick<Ticket, 'baseCommit'> &
+    Partial<Pick<ExecutionRun, 'pid' | 'pidStart' | 'dsTurn' | keyof PromptMetadata | keyof ExecutionConfig>>,
+    permissions?: RunPermissions): boolean {
     return this.write(() => {
       if (!this.isRunCurrent(runId)) return false
       const run = this.getRun(runId)!
@@ -617,18 +741,22 @@ export class TicketStore {
         pid = run.pid, pidStart = run.pidStart, promptVersion = run.promptVersion,
         promptFragments = run.promptFragments, packageVersion = run.packageVersion,
         model = run.model, effort = run.effort, modelSource = run.modelSource, effortSource = run.effortSource,
-        promptRevision = run.promptRevision, overrides = run.overrides, ...ticketPatch
+        promptRevision = run.promptRevision, overrides = run.overrides, dsTurn = run.dsTurn, baseCommit, ...ticketPatch
       } = patch
       if (patch.cwd !== undefined && patch.cwd !== ticket.cwd && this.hasRunInWorktree(ticket, patch.cwd, runId)) {
         throw new Error('无法安全绑定工作树：该路径已有未确认结束的执行')
       }
+      if (baseCommit && !ticket.baseCommit) {
+        this.db.prepare('UPDATE tickets SET base_commit = ? WHERE id = ?').run(baseCommit, ticket.id)
+      }
       const updated = this.saveTicket(ticket.id, ticketPatch)
       this.db.prepare(`UPDATE runs SET external_id = ?, pid = ?, pid_start = ?,
         prompt_version = ?, prompt_fragments = ?, package_version = ?, prompt_revision = ?, prompt_overrides = ?,
-        model = ?, effort = ?, model_source = ?, effort_source = ? WHERE run_id = ?`)
+        model = ?, effort = ?, model_source = ?, effort_source = ?, ds_turn = ?, permissions = coalesce(?, permissions) WHERE run_id = ?`)
         .run(updated.externalId ?? null, pid, pidStart, promptVersion,
           promptFragments === null ? null : JSON.stringify(promptFragments), packageVersion, promptRevision,
-          overrides === null ? null : JSON.stringify(overrides), model, effort, modelSource, effortSource, runId)
+          overrides === null ? null : JSON.stringify(overrides), model, effort, modelSource, effortSource,
+          dsTurn === null ? null : JSON.stringify(dsTurn), permissions ? redactedJson(permissions) : null, runId)
       return true
     })
   }
@@ -674,12 +802,20 @@ export class TicketStore {
   }
 
   deleteTicket(id: string): boolean {
-    return this.write(() => this.db.prepare('DELETE FROM tickets WHERE id = ?').run(id).changes > 0)
+    return this.write(() => {
+      this.withdrawDeliveries(id)
+      return this.db.prepare('DELETE FROM tickets WHERE id = ?').run(id).changes > 0
+    })
   }
 
-  private insertReport(ticketId: string, report: Report, run?: RunIdentity): void {
+  private insertReport(ticketId: string, report: ResultReport, run?: RunIdentity): void {
+    this.withdrawDeliveries(ticketId)
+    if (run && report.usage && !this.db.prepare("SELECT 1 FROM run_usage WHERE run_id = ? AND source = 'executor'").get(run.runId)) {
+      this.recordUsage(run.runId, report.usage)
+    }
+    const payload = redactedJson({ ...reportSchema.parse(report), configurationBlocked: report.configurationBlocked })
     this.db.prepare('INSERT INTO reports (ticket_id, payload, created_at, run_id, generation) VALUES (?, ?, ?, ?, ?)')
-      .run(ticketId, redactedJson(reportSchema.parse(report)), Date.now(), run?.runId ?? null, run?.generation ?? null)
+      .run(ticketId, payload, Date.now(), run?.runId ?? null, run?.generation ?? null)
   }
 
   appendReport(ticketId: string, report: Report): void {
@@ -751,48 +887,70 @@ export class TicketStore {
         .run(requestId, answer, now, attentionId)
       this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = 0, updated_at = ?
         WHERE id = ?`).run(generation, now, ticketId)
+      this.withdrawDeliveries(ticketId)
       this.insertAudit(ticketId, 'host', 'answer', JSON.stringify({ attentionId, requestId }))
       return { status: 200, result: { ticketId, attentionId, requestId, generation }, queued: this.requireTicket(ticketId) }
     })
   }
 
   answerForRun(runId: string): { question: string; answer: string } | undefined {
-    // A later answer replaces the input for new runs while older attempts retain theirs.
+    // An answer starts the next generation. Only automatic attempts inherit it.
     return this.db.prepare(`SELECT question, answer FROM attention JOIN runs ON attention.ticket_id = runs.ticket_id
       WHERE runs.run_id = ? AND attention.state = 'answered' AND attention.generation < runs.generation
+        AND NOT EXISTS (SELECT 1 FROM inputs WHERE inputs.ticket_id = runs.ticket_id
+          AND inputs.generation > attention.generation AND inputs.generation <= runs.generation)
       ORDER BY attention.generation DESC LIMIT 1`).get(runId) as { question: string; answer: string } | undefined
   }
 
-  retryTicket(ticketId: string, { requestId }: RetryRequest): ContinuationResult {
-    return this.continueTicket(ticketId, requestId, 'retry')
+  retryTicket(ticketId: string, request: RetryRequest & { overrides?: RetryModel },
+    validate?: (ticket: Ticket, overrides: RetryModel) => string | undefined): ContinuationResult {
+    return this.continueTicket(ticketId, request, 'retry', undefined, request.overrides, validate)
   }
 
-  appendInput(ticketId: string, { requestId, text }: AppendInputRequest): ContinuationResult {
-    return this.continueTicket(ticketId, requestId, 'input', text)
+  appendInput(ticketId: string, request: AppendInputRequest): ContinuationResult {
+    return this.continueTicket(ticketId, request, 'input', request.text)
   }
 
-  private continueTicket(ticketId: string, requestId: string, kind: TicketInput['kind'], text?: string): ContinuationResult {
+  private continueTicket(ticketId: string, request: RetryRequest, kind: TicketInput['kind'], text?: string,
+    overrides?: RetryModel, validate?: (ticket: Ticket, overrides: RetryModel) => string | undefined): ContinuationResult {
+    const { requestId } = request
     return this.write(() => {
       const ticket = this.getTicket(ticketId)
       if (!ticket) return { status: 404 }
-      const replay = this.db.prepare('SELECT ticket_id, generation, kind, text FROM inputs WHERE request_id = ?').get(requestId)
+      const retryModel = overrides ? JSON.stringify({ model: overrides.model, effort: overrides.effort }) : null
+      const replay = this.db.prepare('SELECT ticket_id, generation, kind, text, retry_model FROM inputs WHERE request_id = ?').get(requestId)
       if (replay) {
-        if (replay.ticket_id !== ticketId || replay.kind !== kind || (kind === 'input' && replay.text !== text)) return { status: 409 }
+        if (replay.ticket_id !== ticketId || replay.kind !== kind || replay.retry_model !== retryModel ||
+            (kind === 'input' && replay.text !== text) ||
+            (overrides && request.expectedGeneration !== Number(replay.generation) - 1)) return { status: 409 }
         return { status: 200, result: { ticketId, requestId, generation: Number(replay.generation) } }
       }
 
+      if (staleRun(ticket, request) || this.db.prepare('SELECT 1 FROM cancellations WHERE request_id = ?').get(requestId)) {
+        return { status: 409, currentGeneration: ticket.generation }
+      }
       const allowed = kind === 'retry' ? ticket.state === 'failed'
         : ticket.state === 'waiting' || ticket.state === 'ready' || (ticket.state === 'blocked' && !this.pendingAttention(ticketId))
       if (!allowed || this.hasRunInWorktree(ticket)) return { status: 409 }
 
       const generation = ticket.generation + 1
+      if (overrides) {
+        if (request.expectedGeneration === undefined || (ticket.kind === 'agy' && overrides.effort != null)) {
+          return { status: 409, code: 'invalid_retry_model' }
+        }
+        const code = validate?.(ticket, overrides)
+        if (code) return { status: 409, code }
+        this.db.prepare('UPDATE tickets SET model = ?, effort = ?, model_kind = kind WHERE id = ?')
+          .run(overrides.model?.trim() ?? null, overrides.effort ?? null, ticketId)
+      }
       const attempts = kind === 'retry' ? 0 : ticket.attempts
       const now = Date.now()
       const content = text ?? this.latestReport(ticketId)?.summary ?? '未知原因'
-      this.db.prepare(`INSERT INTO inputs (ticket_id, generation, request_id, kind, text, executor, attempts_before, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(ticketId, generation, requestId, kind, content, ticket.kind, attempts, now)
+      this.db.prepare(`INSERT INTO inputs (ticket_id, generation, request_id, kind, text, executor, attempts_before, created_at, retry_model)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(ticketId, generation, requestId, kind, content, ticket.kind, attempts, now, retryModel)
       this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = ?, updated_at = ?
         WHERE id = ?`).run(generation, attempts, now, ticketId)
+      this.withdrawDeliveries(ticketId)
       this.insertAudit(ticketId, 'host', kind, JSON.stringify({ requestId, generation }))
       return { status: 200, result: { ticketId, requestId, generation }, queued: this.requireTicket(ticketId) }
     })
@@ -807,6 +965,38 @@ export class TicketStore {
       ORDER BY generation DESC LIMIT 1`).get(ticket.id, ticket.generation, ticket.id, ticket.generation) as TicketInput | undefined
   }
 
+  permissionHistory(ticketId: string) {
+    // The raw audit window is capped. Find the last conclusive tool decision for each run independently.
+    const rows = this.db.prepare(`
+      WITH decisions AS (
+        SELECT generation, actor, detail, row_number() OVER (PARTITION BY generation ORDER BY id DESC) AS rank
+        FROM audit JOIN runs USING (ticket_id, generation)
+        WHERE ticket_id = ? AND actor IN ('policy', 'judge', 'l3')
+          AND json_valid(detail) AND json_extract(detail, '$.decision') IN ('allow', 'deny')
+          -- Agy notifications are advisory except when a write outside the worktree stops execution.
+          AND (kind != 'agy' OR actor != 'policy' OR action != 'tool_call' OR json_extract(detail, '$.rule') = 'write_outside_worktree')
+      )
+      SELECT runs.generation, kind, permissions, actor, detail FROM runs
+      LEFT JOIN decisions ON decisions.generation = runs.generation AND rank = 1
+      WHERE ticket_id = ? ORDER BY runs.generation DESC
+    `).all(ticketId, ticketId)
+    return rows.map(({ generation, kind, permissions, actor, detail }) => {
+      const snapshot: RunPermissions | null = permissions ? JSON.parse(String(permissions)) : null
+      const verdict = detail ? JSON.parse(String(detail)) as {
+        tool: string; decision: 'allow' | 'deny'; revision?: number | 'unknown'; reason?: string; reasonCode?: string; rule?: string
+      } : null
+      return {
+        generation: Number(generation), kind: kind as AgentKind, snapshot,
+        verdict: verdict && {
+          tier: actor === 'policy' ? 'L0' : actor === 'l3' ? 'L3' : 'L2',
+          tool: verdict.tool, decision: verdict.decision,
+          revision: typeof verdict.revision === 'number' ? verdict.revision : null,
+          reason: verdict.reason ?? verdict.reasonCode ?? verdict.rule,
+        },
+      }
+    })
+  }
+
   listAudit(ticketId: string, limit: number): AuditEntry[] {
     const rows = this.db.prepare(`SELECT actor, action, detail, created_at AS createdAt,
       CASE WHEN actor IN ('judge', 'l3') AND json_valid(detail) THEN json_extract(detail, '$.revision') END AS revision
@@ -817,15 +1007,16 @@ export class TicketStore {
   }
 
   private insertAudit(ticketId: string, actor: string, action: string, detail: string): void {
-    this.db.prepare('INSERT INTO audit (ticket_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(ticketId, redact(actor), redact(action), redactDetail(detail), Date.now())
+    this.db.prepare(`INSERT INTO audit (ticket_id, actor, action, detail, created_at, generation)
+      SELECT id, ?, ?, ?, ?, generation FROM tickets WHERE id = ?`)
+      .run(redact(actor), redact(action), redactDetail(detail), Date.now(), ticketId)
   }
 
   appendAudit(ticketId: string, actor: string, action: string, detail: string): void {
     this.write(() => this.insertAudit(ticketId, actor, action, detail))
   }
 
-  private saveResult(id: string, state: RunCompletionState, report: Report, detail: string, run: RunIdentity,
+  private saveResult(id: string, state: RunCompletionState, report: ResultReport, detail: string, run: RunIdentity,
     queuedGeneration?: number): void {
     const ticket = this.saveTicket(id, { state })
     this.insertReport(id, report, run)
@@ -844,9 +1035,10 @@ export class TicketStore {
     this.enqueueResult(ticket, queuedGeneration === undefined ? run.runId : `queued.${id}.${queuedGeneration}`, report)
   }
 
-  finishRun(runId: string, state: RunCompletionState, report: Report, detail: string): boolean {
+  finishRun(runId: string, state: RunCompletionState, report: ResultReport, detail: string, cancelId?: string): boolean {
     return this.write(() => {
       if (!this.isRunCurrent(runId)) return false
+      if (cancelId) this.finishCancellation(cancelId, true)
       this.endRun(runId, state, detail)
       const run = this.getRun(runId)!
       const { ticketId } = run
@@ -856,14 +1048,16 @@ export class TicketStore {
     })
   }
 
-  finishQueued(expected: Ticket, hostId: string, state: RunCompletionState, report: Report, detail: string): RunIdentity | undefined {
+  finishQueued(expected: Ticket, hostId: string, state: RunCompletionState, report: ResultReport, detail: string, cancelId?: string): RunIdentity | undefined {
     return this.write(() => {
       const ticket = this.queuedTicket(expected)
-      if (ticket) return this.saveQueuedResult(ticket, hostId, state, report, detail)
+      if (!ticket) return
+      if (cancelId) this.finishCancellation(cancelId, true)
+      return this.saveQueuedResult(ticket, hostId, state, report, detail)
     })
   }
 
-  private saveQueuedResult(ticket: Ticket, hostId: string, state: RunCompletionState, report: Report, detail: string): RunIdentity {
+  private saveQueuedResult(ticket: Ticket, hostId: string, state: RunCompletionState, report: ResultReport, detail: string): RunIdentity {
     const pending = this.pendingRun(ticket)
     const generation = pending?.generation ?? this.queuedGeneration(ticket)
     const runId = pending?.runId ?? this.insertRun(ticket, hostId, null, generation)
@@ -876,20 +1070,46 @@ export class TicketStore {
     return run
   }
 
-  cancelQueued(ticketId: string, hostId: string, reason: string): boolean {
+  requestCancellation(ticketId: string, hostId: string, reason: string, request: CancelRequest,
+    job?: { ticket: Ticket; runId?: string; stopping: boolean }): boolean | 'abort' | 'stale' | { currentGeneration: number } {
     return this.write(() => {
       const ticket = this.getTicket(ticketId)
-      if (ticket?.state !== 'queued' || ticket.currentRunId) return false
-      this.saveQueuedResult(ticket, hostId, 'cancelled', { state: 'dropped', summary: redact(reason).slice(0, 400) }, `cancelled: ${reason}`)
-      return true
+      if (!ticket) return false
+      const { requestId } = request
+      const conflict = { currentGeneration: ticket.generation }
+      if (requestId) {
+        const replay = this.db.prepare('SELECT ticket_id, cancelled FROM cancellations WHERE request_id = ?').get(requestId)
+        if (replay) return replay.ticket_id === ticketId && replay.cancelled !== null ? !!replay.cancelled : conflict
+        if (this.db.prepare('SELECT 1 FROM inputs WHERE request_id = ?').get(requestId)) return conflict
+      }
+      if (staleRun(ticket, request)) return conflict
+      if (job && (job.runId ? ticket.state !== 'running' || ticket.currentRunId !== job.runId
+        : !this.queuedTicket(job.ticket))) return 'stale'
+      // Reserve the ID before signalling the process. Settlement commits the result with the report.
+      if (requestId) this.db.prepare('INSERT INTO cancellations (ticket_id, request_id) VALUES (?, ?)').run(ticketId, requestId)
+      if (job && !job.stopping) return 'abort'
+      const cancelled = !job && ticket.state === 'queued' && !ticket.currentRunId
+      if (cancelled) {
+        this.saveQueuedResult(ticket, hostId, 'cancelled', { state: 'dropped', summary: redact(reason).slice(0, 400) }, `cancelled: ${reason}`)
+      }
+      if (requestId) this.finishCancellation(requestId, cancelled)
+      return cancelled
     })
+  }
+
+  finishCancellation(requestId: string, cancelled: boolean): void {
+    this.db.prepare('UPDATE cancellations SET cancelled = ? WHERE request_id = ? AND cancelled IS NULL').run(Number(cancelled), requestId)
+  }
+
+  hasLaunched(id: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM runs WHERE ticket_id = ? AND prompt_version IS NOT NULL LIMIT 1').get(id)
   }
 
   wasRecovered(id: string): boolean {
     return !!this.db.prepare("SELECT 1 FROM audit WHERE ticket_id = ? AND action = 'recovered' LIMIT 1").get(id)
   }
 
-  recoverRun(runId: string, result: RunProbe): boolean {
+  recoverRun(runId: string, result: RunProbe | ProbeDetails): boolean {
     return this.write(() => {
       if (!this.isRunCurrent(runId)) return false
       const run = this.getRun(runId)!
@@ -905,7 +1125,7 @@ export class TicketStore {
       ORDER BY created_at, rowid`).all().map(toTicket)
   }
 
-  recheckRun(ticketId: string, runId: string, result: RunProbe): { reason: string; queued?: Ticket } | undefined {
+  recheckRun(ticketId: string, runId: string, result: RunProbe | ProbeDetails): { reason: string; queued?: Ticket } | undefined {
     return this.write(() => {
       const ticket = this.getTicket(ticketId)
       if (ticket?.state !== 'blocked' || ticket.currentRunId !== runId || this.pendingAttention(ticketId)) return
@@ -916,14 +1136,21 @@ export class TicketStore {
     })
   }
 
-  private applyProbe(ticket: Ticket, run: ExecutionRun, result: RunProbe): { reason: string; queued?: Ticket } {
+  private applyProbe(ticket: Ticket, run: ExecutionRun, observation: RunProbe | ProbeDetails): { reason: string; queued?: Ticket } {
     const { id: ticketId } = ticket
     const { runId, pid } = run
     const rechecking = ticket.state === 'blocked'
+    const details = typeof observation === 'string' ? { probe: observation } : observation
+    const result = details.probe
     if (result === 'gone') {
+      if (run.dsTurn && details.endSeq !== undefined) {
+        this.db.prepare('UPDATE runs SET ds_turn = ? WHERE run_id = ?')
+          .run(JSON.stringify({ ...run.dsTurn, endSeq: details.endSeq }), runId)
+      }
       const reason = '已确认上一轮执行结束，安全重排'
       this.endRun(runId, 'recovered', reason)
       if (rechecking) {
+        this.withdrawDeliveries(ticketId)
         // With no current binding, beginRun uses the reserved generation.
         this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, updated_at = ?
           WHERE id = ?`).run(ticket.generation + 1, Date.now(), ticketId)
@@ -933,9 +1160,9 @@ export class TicketStore {
       this.insertAudit(ticketId, 'host', 'recovered', JSON.stringify({ runId, result, reason }))
       return { reason, queued: this.requireTicket(ticketId) }
     }
-    const reason = result === 'alive'
+    const reason = details.reason ?? (result === 'alive'
       ? `上一轮执行进程仍存活${pid === null ? '' : `（pid ${pid}）`}，请核查后再恢复`
-      : '无法确认上一轮是否结束，待核查'
+      : '无法确认上一轮是否结束，待核查')
     this.db.prepare('UPDATE runs SET outcome = ?, reason = ? WHERE run_id = ?').run(result, reason, runId)
     const blocked = this.saveTicket(ticketId, { state: 'blocked' })
     const report = { state: 'blocked', summary: reason } as const

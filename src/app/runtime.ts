@@ -12,14 +12,15 @@ import { CodexAdapter } from '../executors/codex.ts'
 import { DsAdapter, DsBindingError } from '../executors/ds.ts'
 import type { FleetHealth } from '../health.ts'
 import type { JudgeSettings, JudgeSettingsUpdate, JudgeSettingsView } from '../judge-settings.ts'
-import type {
-  ModelDefaults, ModelOverrides, ModelSettings, ModelSettingsUpdate, ModelSettingsView, SessionModelSettingsView,
+import {
+  modelEffortConflict, type ModelDefaults, type ModelOverrides, type ModelSettings, type ModelSettingsUpdate,
+  type ModelSettingsView, type SessionModelSettingsView,
 } from '../model-settings.ts'
 import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
 import { TicketStore, type AnswerRequest, type ContinuationResult, type Ticket, type TicketQuery } from '../store/db.ts'
-import type { AppendInputRequest } from '../ticket-input.ts'
+import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
-import { savedControlSchema, type FleetControlUpdate, type FleetLimits } from './control.ts'
+import { savedControlSchema, ticketAction, type FleetControlUpdate, type FleetLimits } from './control.ts'
 import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
 import { DshHost, type AgentPresets, type SessionController, type SessionQuery } from './ds-host.ts'
 import { createExternalRuns } from './external-runs.ts'
@@ -28,7 +29,10 @@ import { fleetRoute } from './http.ts'
 import { Judge, type ToolJudge } from './judge.ts'
 import { judgeSettingsUpdateSchema } from './judge-settings.ts'
 import { createModelCatalog } from './model-catalog.ts'
-import { collectModelSuggestions, resolveExecutionConfig, savedModelOverridesSchema, savedModelsSchema, updateModelGroups } from './model-settings.ts'
+import {
+  collectModelSuggestions, resolveExecutionConfig, retryModelSchema, savedModelOverridesSchema, savedModelsSchema,
+  ticketOverrides, updateModelGroups, type RetryModel,
+} from './model-settings.ts'
 import { defaultSections, defaultVersions } from './prompt.ts'
 import { savedPromptSchema } from './prompt-settings.ts'
 import { createQuotaService } from './quota.ts'
@@ -54,6 +58,15 @@ function promptView(settings: PromptSettings): PromptSettingsView {
 
 function fallbackLabel(kind: AgentKind, from: AgentKind): string {
   return `${kind}（from ${from}）`
+}
+
+function ticketTimes({ state, createdAt, updatedAt }: Pick<Ticket, 'state' | 'createdAt' | 'updatedAt'>,
+  run?: { startedAt: number | null; finishedAt: number | null }) {
+  const end = state === 'queued' || state === 'running' ? Date.now() : updatedAt
+  return {
+    elapsedMs: Math.max(0, end - createdAt),
+    runElapsedMs: run?.startedAt == null ? null : Math.max(0, (run.finishedAt ?? end) - run.startedAt),
+  }
 }
 
 export class FleetRuntime {
@@ -125,7 +138,8 @@ export class FleetRuntime {
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.scheduler = new Scheduler(this.store, adapters, {
-      maxConcurrent, pools, fallback, modelCatalog: this.modelCatalog,
+      maxConcurrent, pools, fallback, budget: config.budget, quota: this.quota, modelCatalog: this.modelCatalog,
+      judgeRevision: () => this.store.getVersionedSetting(judgeKey).revision,
       promptSettings: () => this.readPromptSettings(this.store.getVersionedSetting(promptKey)),
       modelSettings: () => this.readModelSettings(this.store.getVersionedSetting(modelsKey)),
       sessionModelSettings: (id) => this.readSessionModelOverrides(this.store.getSessionModels(id).value),
@@ -138,19 +152,37 @@ export class FleetRuntime {
         ['ds', { model: dsModel, effort: ds.reasoningEffort, timeoutMs, sandbox: 'workspace-write' }],
       ]),
       prepare: async (ticket, signal) => {
-        const { dir, branch } = await this.worktrees.create({
-          repo: ticket.repo, ticketId: ticket.id, slug: ticketSlug(ticket.title),
-        }, signal)
-        return { cwd: dir, branch }
+        const { repo, id: ticketId, title, baseCommit } = ticket
+        const spec = { repo, ticketId, slug: ticketSlug(title), baseCommit }
+        if (!baseCommit && (ticket.externalId || ticket.fallbackFrom || this.store.wasRecovered(ticketId) ||
+            this.store.hasLaunched(ticketId))) {
+          throw new Error('工作树缺失基准提交，请恢复原工单记录或重新派工')
+        }
+        if (baseCommit) {
+          const expected = this.worktrees.location(spec)
+          if (ticket.branch !== expected.branch || ticket.cwd !== expected.dir) {
+            throw new Error('工作树路径或分支记录不匹配，请恢复原工单记录后重试')
+          }
+        }
+        const { dir, branch, baseCommit: base } = await this.worktrees.create(spec, signal)
+        return { cwd: dir, branch, baseCommit: base }
       },
-      artifacts: async ({ id, cwd }, signal, runId) => {
+      artifacts: async ({ id, cwd, baseCommit }, signal, runId) => {
         try {
-          const { status, stat } = await this.worktrees.diff({ dir: cwd }, signal)
+          const diff = await this.worktrees.diff({ dir: cwd, baseCommit }, signal)
           const dir = join(stateDir, 'reports')
           await mkdir(dir, { recursive: true, mode: 0o700 })
           const path = join(dir, `${id}.${runId}.diff.txt`)
-          await writeFile(path, `git status --porcelain\n${status}\ngit diff --stat\n${stat}`, { signal, mode: 0o600 })
-          return [{ path, kind: 'diff' }]
+          const sections = [
+            'git status --porcelain', diff.status, `git log --oneline --stat ${baseCommit}..HEAD`, diff.commits,
+            'git diff --cached --stat', diff.staged, 'git diff --stat', diff.unstaged,
+            'git ls-files --others --exclude-standard', diff.untracked,
+          ]
+          await writeFile(path, redact(sections.join('\n')), { signal, mode: 0o600 })
+          return [{ path, kind: 'diff', diff: {
+            commits: diff.commits?.slice(0, 4_000) ?? null, staged: diff.staged.slice(0, 4_000),
+            unstaged: diff.unstaged.slice(0, 4_000), untracked: diff.untracked.slice(0, 4_000),
+          } }]
         } catch (error) {
           signal.throwIfAborted()
           this.ctx.logger.warn('Failed to collect Git diff for ticket %s: %s', id, redact(String(error)))
@@ -241,6 +273,31 @@ export class FleetRuntime {
         attached.get(agent)?.()
         attached.delete(agent)
       })
+      const usageTurns = new WeakMap<object, { runId: string; source: 'executor' | 'notification' } | null>()
+      this.ctx.on('session/event', (session, event) => {
+        if (cleanup.signal.aborted) return
+        if (event.type === 'turn/start' || event.type === 'turn/end') usageTurns.delete(session)
+        if (event.type === 'user/message') {
+          const { source, id } = event.data
+          if (source?.kind === 'dsh-fleet') {
+            const runId = this.store.notificationRun(session.id, id, source.ticketId, source.generation)
+            // A batched turn cannot be assigned to any one of its notices.
+            if (runId) usageTurns.set(session, usageTurns.has(session) ? null : { runId, source: 'notification' })
+          } else if (session.id.startsWith('fleet-')) {
+            const ticket = this.store.getTicket(session.id.slice('fleet-'.length))
+            const run = ticket?.currentRunId && this.store.getRun(ticket.currentRunId)
+            if (run && run.kind === 'ds' && run.dsTurn?.promptId === id && run.finishedAt === null) {
+              usageTurns.set(session, { runId: run.runId, source: 'executor' })
+            }
+          }
+        }
+        const turn = usageTurns.get(session)
+        if (!turn || (event.type !== 'assistant/message' && event.type !== 'assistant/attempt')) return
+        const chunk = event.data.stream?.findLast(item => item.type === 'chunk' && item.chunk.type === 'usage')
+        const usage = (event.type === 'assistant/message' && event.data.usage) ||
+          (chunk?.type === 'chunk' && chunk.chunk.type === 'usage' && chunk.chunk.usage)
+        if (usage) this.store.recordUsage(turn.runId, usage, turn.source, event.seq)
+      })
     } catch (error) {
       this.ctx.logger.warn('Fleet agent hooks unavailable; trying existing agents: %s', redact(String(error)))
     }
@@ -322,7 +379,8 @@ export class FleetRuntime {
     const ticket = this.store.createTicket({
       id, title, brief, kind, mode, repo, cwd: dir, branch,
       model: model?.trim(), effort: kind === 'agy' ? undefined : effort,
-      writeScope: this.scheduler.writeScope(kind, mode), initiatorSession, policyRevision: 0,
+      writeScope: this.scheduler.writeScope(kind, mode), initiatorSession,
+      policyRevision: this.store.getVersionedSetting(judgeKey).revision,
     }, note)
     this.recordTrace(id, { event: 'delegate', kind, mode, attempt: ticket.attempts })
     if (kind === 'agy' && effort) {
@@ -332,25 +390,36 @@ export class FleetRuntime {
     return { ticketId: id }
   }
 
+  private scopedTicket(id: string, session?: string) {
+    const ticket = this.store.getTicket(id)
+    if (ticket && session !== undefined && ticket.initiatorSession !== session) {
+      throw new Error('工单不属于当前会话，跨会话操作需显式指定 global: true')
+    }
+    return ticket
+  }
+
   status({ ticketId, ...query }: TicketQuery & { ticketId?: string } = {}) {
-    const { items, total, running } = this.store.queryTickets(ticketId ? {} : query, ticketId)
+    if (ticketId && query.initiatorSession !== undefined) this.scopedTicket(ticketId, query.initiatorSession)
+    const { items, total, running } = this.store.queryTickets(query, ticketId)
     return {
       total,
       ...(query.initiatorSession !== undefined && !ticketId && { running }),
       tickets: items.map(({
-        id, title, kind, mode, fallbackFrom, state, stage, initiatorSession, createdAt, updatedAt, summary, runModel, runEffort,
+        id, title, kind, mode, fallbackFrom, state, stage, generation, currentRunId, initiatorSession, createdAt, updatedAt,
+        startedAt, finishedAt, summary, runModel, runEffort, usage,
       }) => ({
-        id, title, kind, mode, state, stage, initiatorSession,
+        id, title, kind, mode, state, stage, generation, currentRunId, initiatorSession,
         ...(fallbackFrom && { fallbackFrom, kindLabel: fallbackLabel(kind, fallbackFrom) }),
-        elapsedMs: (state === 'queued' || state === 'running' ? Date.now() : updatedAt) - createdAt,
-        summary, model: runModel, effort: runEffort,
+        ...ticketTimes({ state, createdAt, updatedAt }, { startedAt, finishedAt }),
+        summary, model: runModel, effort: runEffort, usage,
       })),
     }
   }
 
-  control(update: FleetControlUpdate = {}) {
+  control(update: FleetControlUpdate = {}, session?: string) {
     const { codex, agy, ds } = update.pools ?? {}
     if ([update.paused, update.maxConcurrent, codex, agy, ds].some((value) => value !== undefined)) {
+      if (session !== undefined) throw new Error('修改全局调度设置需显式指定 global: true')
       const current = this.scheduler.load()
       const settings = savedControlSchema.parse({
         paused: update.paused ?? current.paused,
@@ -364,8 +433,8 @@ export class FleetRuntime {
       this.store.setSetting(controlKey, JSON.stringify(settings))
       this.applyControl(settings)
     }
-    const { paused, limits, ...load } = this.scheduler.load()
-    return { paused, limits, load }
+    const { paused, limits, ...load } = this.scheduler.load(session)
+    return { paused, limits, load, ...(session === undefined && { pressure: this.scheduler.pressure() }) }
   }
 
   async health(): Promise<FleetHealth> {
@@ -590,16 +659,22 @@ export class FleetRuntime {
     return { status: 200 as const, body: promptView(this.readPromptSettings(saved!)) }
   }
 
-  collect(ticketId: string) {
-    const ticket = this.store.getTicket(ticketId)
+  collect(ticketId: string, session?: string) {
+    const ticket = this.scopedTicket(ticketId, session)
     const view = this.store.latestReportView(ticketId)
     if (!ticket || !view) throw new Error(`No report for ticket ${ticketId}`)
     return { ...view.report, mode: ticket.mode, reportId: view.reportId,
       runId: view.runId, generation: view.generation }
   }
 
-  trace(ticketId: string, limit?: number) {
-    return { events: this.store.getTicket(ticketId) ? this.traces.read(ticketId, limit) : [] }
+  trace(ticketId: string, limit?: number, session?: string) {
+    return { events: this.scopedTicket(ticketId, session) ? this.traces.read(ticketId, limit) : [] }
+  }
+
+  private inheritedModel({ kind, initiatorSession }: Ticket) {
+    const panel = this.readModelSettings(this.store.getVersionedSetting(modelsKey))
+    const session = initiatorSession ? this.readSessionModelOverrides(this.store.getSessionModels(initiatorSession).value) : undefined
+    return resolveExecutionConfig(kind, this.modelDefaults[kind], panel[kind], session?.[kind])
   }
 
   detail(ticketId: string) {
@@ -608,8 +683,21 @@ export class FleetRuntime {
     const attention = this.store.pendingAttention(ticketId)
     const run = this.store.runForTicket(ticket)
     const reportView = this.store.latestReportView(ticketId)
+    const delivery = this.store.latestDelivery(ticketId)
+    const action = ticketAction(ticket.state, {
+      pending: !!attention,
+      canRecheck: !!run && ticket.currentRunId === run.runId && run.finishedAt === null &&
+        (run.outcome === 'alive' || run.outcome === 'unknown'),
+      busy: this.store.hasRunInWorktree(ticket),
+      canCancel: this.scheduler.canCancel(ticket) && (ticket.state !== 'running' || run?.finishedAt === null),
+    })
     return {
-      ticket,
+      action, ...ticketTimes(ticket, run),
+      ...(action?.kind === 'retry' && { retryModel: {
+        settings: ticketOverrides(ticket), inherited: this.inheritedModel(ticket),
+        catalog: this.modelCatalog.current()[ticket.kind], status: this.modelCatalog.status()[ticket.kind],
+      } }),
+      ticket, usage: this.store.ticketUsage(ticketId), usageByRun: this.store.usageByRun(ticketId),
       ...(run && {
         promptVersion: run.promptVersion, promptFragments: run.promptFragments, packageVersion: run.packageVersion,
         promptRevision: run.promptRevision, overrides: run.overrides,
@@ -620,9 +708,10 @@ export class FleetRuntime {
       ...(ticket.fallbackFrom && { kindLabel: fallbackLabel(ticket.kind, ticket.fallbackFrom) }),
       report: reportView ? { ...reportView.report, runId: reportView.runId, generation: reportView.generation } : null,
       reportId: reportView?.reportId ?? null,
-      delivery: this.store.latestDelivery(ticketId),
+      delivery: delivery && { ...delivery, canRetry: !!this.deliveries && delivery.canRetry },
       ...(ticket.state === 'running' && run?.progressSummary != null && { progressSummary: run.progressSummary }),
       ...(attention && { attention }),
+      permissions: this.store.permissionHistory(ticketId),
       audit: this.store.listAudit(ticketId, 100),
       trace: this.traces.read(ticketId),
     }
@@ -635,12 +724,24 @@ export class FleetRuntime {
     return { status: 200 as const, result: answer.result }
   }
 
-  retry(ticketId: string, requestId: string) {
-    return this.scheduleContinuation('retry', this.store.retryTicket(ticketId, { requestId }))
+  retry(ticketId: string, request: string | (RetryRequest & { overrides?: RetryModel })) {
+    const body = typeof request === 'string' ? { requestId: request } : request
+    return this.scheduleContinuation('retry', this.store.retryTicket(ticketId, body, (ticket, overrides) => {
+      if (!retryModelSchema.safeParse(overrides).success) return 'invalid_retry_model'
+      const inherited = this.inheritedModel(ticket)
+      if (modelEffortConflict(this.modelCatalog.current()[ticket.kind], overrides.model?.trim() ?? inherited.model,
+        overrides.effort ?? inherited.effort)) return 'model_effort_unsupported'
+    }))
   }
 
   appendInput(ticketId: string, body: AppendInputRequest) {
     return this.scheduleContinuation('input', this.store.appendInput(ticketId, body))
+  }
+
+  retryDelivery(ticketId: string, runKey: string) {
+    if (!this.deliveries || !this.store.retryDelivery(ticketId, runKey)) return false
+    void this.deliveries.flushDeliveries()
+    return true
   }
 
   recheck(ticketId: string) {
@@ -661,7 +762,9 @@ export class FleetRuntime {
     return this.store.markRead(ticketId, reportId)
   }
 
-  async cancel(ticketId: string, reason: string): Promise<{ cancelled: boolean }> {
-    return { cancelled: await this.scheduler.cancel(ticketId, reason) }
+  async cancel(ticketId: string, reason: string, request?: CancelRequest, session?: string) {
+    if (session !== undefined) this.scopedTicket(ticketId, session)
+    const result = await this.scheduler.cancel(ticketId, reason, request)
+    return typeof result === 'boolean' ? { cancelled: result } : result
   }
 }

@@ -38,10 +38,11 @@ function fixture(server = endpoint, runtime?: Pick<FleetRuntime, 'promptSettings
   const fleet = {
     status: vi.fn<Parameters<typeof fleetRoute>[1]['status']>(() => ({ tickets: [], total: 0 })),
     detail: vi.fn<Parameters<typeof fleetRoute>[1]['detail']>(),
-    cancel: vi.fn(async () => ({ cancelled: true })),
+    cancel: vi.fn<FleetRuntime['cancel']>(async () => ({ cancelled: true })),
     answer: vi.fn<Parameters<typeof fleetRoute>[1]['answer']>(),
     retry: vi.fn<Parameters<typeof fleetRoute>[1]['retry']>(),
     appendInput: vi.fn<Parameters<typeof fleetRoute>[1]['appendInput']>(),
+    retryDelivery: vi.fn<FleetRuntime['retryDelivery']>(),
     recheck: vi.fn<Parameters<typeof fleetRoute>[1]['recheck']>(),
     markRead: vi.fn<Parameters<typeof fleetRoute>[1]['markRead']>(),
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
@@ -152,6 +153,12 @@ it('serves cached or forced quota data with the same origin checks', async () =>
   expect(fleet.quota).toHaveBeenLastCalledWith(false)
   expect(await call(path, { method: 'POST' })).toEqual({ status: 200, payload })
   expect(fleet.quota).toHaveBeenLastCalledWith(true)
+  expect(await call(path + '?source=agy', { method: 'POST' })).toEqual({ status: 200, payload })
+  expect(fleet.quota).toHaveBeenLastCalledWith(true, 'agy')
+  for (const query of ['?source=other', '?source=', '?source=agy&source=ds']) {
+    expect((await call(path + query, { method: 'POST' })).status).toBe(400)
+  }
+  expect(fleet.quota).toHaveBeenCalledTimes(3)
 })
 
 it('serves only authorized GET requests for the global external-run counts', async () => {
@@ -355,7 +362,7 @@ it.each(['retry', 'input'] as const)('validates and protects the %s route and re
   }
   expect(handler).not.toHaveBeenCalled()
   expect(await call(url, { method, body })).toEqual({ status: 200, payload: result })
-  expect(handler).toHaveBeenCalledWith('ticket-a', action === 'retry' ? valid.requestId : valid)
+  expect(handler).toHaveBeenCalledWith('ticket-a', valid)
   expect(await call(url, { method, body })).toMatchObject({ status: 409,
     payload: { code: 'continuation_conflict', ticketId: 'ticket-a' } })
   expect((await call(`${prefix}/missing/${action}`, { method, body })).status).toBe(404)
@@ -367,7 +374,8 @@ it('returns the ticket list and looks up detail by decoded ticket ID', async () 
     id: 'ticket-a', title: 'Example', kind: 'codex', mode: 'implement', state: 'queued',
     brief: 'Example', repo: '/repo', cwd: '/repo', branch: 'fleet/example', attempts: 0, generation: 0, createdAt: 1, updatedAt: 1,
   } as const
-  const detail = { ticket, report: null, reportId: null, delivery: null, audit: [], trace: [] }
+  const detail = { ticket, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
+    usage: { inputTokens: null, outputTokens: null, totalTokens: null }, usageByRun: [] }
   fleet.detail.mockReturnValueOnce(detail)
   expect(await call(prefix)).toEqual({ status: 200, payload: { tickets: [], total: 0, offset: 0, limit: 50 } })
   expect(await call(`${prefix}/ticket%2Da`)).toEqual({
@@ -396,7 +404,8 @@ it('maps session to initiatorSession and combines it with needs, state and kind'
   const initiatorSession = 'session-示例+1'
   const ticket = {
     id: 'ticket-a', title: 'Example', kind: 'ds', mode: 'implement', state: 'blocked', stage: 'attention',
-    initiatorSession, elapsedMs: 0, summary: null, model: null, effort: null,
+    usage: { inputTokens: null, outputTokens: null, totalTokens: null },
+    initiatorSession, generation: 1, currentRunId: 'run', elapsedMs: 0, runElapsedMs: 0, summary: null, model: null, effort: null,
   } as const
   fleet.status.mockReturnValueOnce({ tickets: [ticket], total: 1, running: 0 })
   expect(await call(`${prefix}?session=${encodeURIComponent(initiatorSession)}&needs=true&state=blocked&kind=ds`)).toEqual({
@@ -433,9 +442,9 @@ it('cancels via POST with optional reason and rejects malformed JSON', async () 
   const url = `${prefix}/ticket-a/cancel`
   const post = { method: 'POST', headers: { ...headers, origin: 'http://127.0.0.1:3080' } }
   expect(await call(url, { ...post, body: '{"reason":"Done"}' })).toEqual({ status: 200, payload: { cancelled: true } })
-  expect(fleet.cancel).toHaveBeenLastCalledWith('ticket-a', 'Done')
+  expect(fleet.cancel).toHaveBeenLastCalledWith('ticket-a', 'Done', {})
   expect((await call(url, post)).status).toBe(200)
-  expect(fleet.cancel).toHaveBeenLastCalledWith('ticket-a', 'Cancelled from Fleet panel')
+  expect(fleet.cancel).toHaveBeenLastCalledWith('ticket-a', 'Cancelled from Fleet panel', {})
   expect((await call(url, { ...post, body: '{' })).status).toBe(400)
   expect((await call(url)).status).toBe(404)
   expect(fleet.cancel).toHaveBeenCalledTimes(2)
@@ -688,6 +697,172 @@ it('updates, restores and resets versioned prompt settings through the guarded A
     }
   } finally {
     for (const close of cleanup.reverse()) await close()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('only accepts generation-bound model corrections on retry and keeps the next run separate', async () => {
+  const stateDir = await tempDir('retry-model')
+  let stop: (() => Promise<void>) | undefined
+  const ctx = {
+    effect: (setup: () => () => Promise<void>) => { stop = setup() },
+    agents: { list: () => [] }, on() {}, logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+  const now = vi.spyOn(Date, 'now').mockReturnValue(100)
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, deliver: { enabled: false } }))
+    runtime.control({ paused: true })
+    runtime.mount()
+    const { fleet, call } = fixture()
+    fleet.retry.mockImplementation(runtime.retry.bind(runtime))
+    fleet.detail.mockImplementation(runtime.detail.bind(runtime))
+    const path = `${prefix}/correct`
+    const post = (body: object) => call(path + '/retry', { method: 'POST', body: JSON.stringify(body) })
+    const ticket = store.createTicket({ id: 'correct', title: 'Test', brief: 'Test', kind: 'ds',
+      model: 'bad', effort: 'high', repo: stateDir, cwd: stateDir, branch: 'fixture' })
+    const first = store.beginRun(ticket, 'first')!
+    store.appendAudit(ticket.id, 'policy', 'tool_call', JSON.stringify({ tool: 'bash', rule: 'command_review', decision: 'review' }))
+    store.appendAudit(ticket.id, 'judge', 'tool_call', JSON.stringify({ tool: 'bash', decision: 'escalate', revision: 4 }))
+    store.appendAudit(ticket.id, 'l3', 'tool_call', JSON.stringify({ tool: 'bash', decision: 'allow', revision: 4 }))
+    store.appendAudit(ticket.id, 'l3', 'stale_verdict', JSON.stringify({
+      tool: 'bash', decision: 'deny', revision: 4, reasonCode: 'stale_verdict',
+    }))
+    store.finishRun(first, 'failed', { state: 'failed', summary: 'Old failure' }, 'error')
+    const overrides = { model: 'fixed', effort: null }
+    const body = { requestId: 'correction', expectedGeneration: 1, expectedRunId: first, overrides }
+    for (const invalid of [{ ...body, expectedGeneration: undefined }, { ...body, overrides: { ...overrides, repo: '/' } },
+      { ...body, overrides: { model: '  ' } }, { ...body, overrides: { model: null, effort: 'invalid' } }]) {
+      expect(await post(invalid)).toMatchObject({ status: 400, payload: { code: 'invalid_continuation' } })
+    }
+    expect(await post({ ...body, expectedGeneration: 0 })).toMatchObject({ status: 409, payload: { currentGeneration: 1 } })
+    expect(store.getTicket(ticket.id)).toMatchObject({ model: 'bad', effort: 'high', state: 'failed' })
+    const accepted = await post(body)
+    expect(accepted).toMatchObject({ status: 200, payload: { generation: 2 } })
+    expect(await post(body)).toEqual(accepted)
+    expect((await post({ ...body, overrides: { model: null } })).status).toBe(409)
+    expect(store.getTicket(ticket.id)).toMatchObject({ model: 'fixed', effort: undefined, state: 'queued' })
+    expect(runtime.status().tickets[0]).toMatchObject({ generation: 2, summary: null, runElapsedMs: null })
+    expect(runtime.detail(ticket.id)?.executionConfig).toBeUndefined()
+    now.mockReturnValue(500)
+    const second = store.beginRun(store.getTicket(ticket.id)!, 'second')!
+    now.mockReturnValue(800)
+    expect(runtime.status().tickets[0]).toMatchObject({ summary: null, runElapsedMs: 300, elapsedMs: 700 })
+    store.recordProgress(second, 'Current progress')
+    store.appendAudit(ticket.id, 'policy', 'tool_call', JSON.stringify({ tool: 'read', decision: 'allow', rule: 'default_allow' }))
+    expect(runtime.status().tickets[0].summary).toBe('Current progress')
+    expect(await call(path)).toMatchObject({ status: 200, payload: {
+      runElapsedMs: 300, elapsedMs: 700, progressSummary: 'Current progress', report: { generation: 1, summary: 'Old failure' },
+      permissions: [
+        { generation: 2, verdict: { tier: 'L0', decision: 'allow', reason: 'default_allow' } },
+        { generation: 1, verdict: { tier: 'L3', decision: 'deny', reason: 'stale_verdict', revision: 4 } },
+      ],
+    } })
+  } finally {
+    now.mockRestore()
+    await stop?.()
+    store.close()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it.each(['retry', 'input'] as const)('rejects stale %s and cancel across tabs but replays the accepted request', async action => {
+  const stateDir = await tempDir('ticket-binding')
+  let stop: (() => Promise<void>) | undefined
+  const ctx = {
+    effect: (setup: () => () => Promise<void>) => { stop = setup() },
+    agents: { list: () => [] }, on() {},
+    logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, deliver: { enabled: false } }))
+    runtime.control({ paused: true })
+    runtime.mount()
+    const { fleet, call } = fixture()
+    fleet.retry.mockImplementation(runtime.retry.bind(runtime))
+    fleet.appendInput.mockImplementation(runtime.appendInput.bind(runtime))
+    fleet.cancel.mockImplementation(runtime.cancel.bind(runtime))
+    const ticket = store.createTicket({ id: 'tabs', title: 'Test', brief: 'Test', kind: 'codex',
+      repo: stateDir, cwd: stateDir, branch: 'fixture' })
+    const post = (path: string, body: object) => call(`${prefix}/tabs/${path}`, { method: 'POST', body: JSON.stringify(body) })
+    const state = action === 'retry' ? 'failed' : 'ready'
+    const report = { state, summary: 'Result' } as const
+    const run = store.beginRun(ticket, 'first')!
+    store.finishRun(run, state, report, report.summary)
+    const firstTab = runtime.detail(ticket.id)!.ticket
+    const secondTab = runtime.status().tickets[0]
+    expect(secondTab).toMatchObject({ generation: 1, currentRunId: run })
+    const request = { requestId: 'first', expectedGeneration: firstTab.generation, expectedRunId: firstTab.currentRunId,
+      ...(action === 'input' && { text: 'Continue' }) }
+    const accepted = await post(action, request)
+    expect(accepted).toMatchObject({ status: 200, payload: { generation: 2 } })
+    const stale = { status: 409, payload: { currentGeneration: 2 } }
+    expect(await post('cancel', { expectedRunId: secondTab.currentRunId })).toMatchObject(stale)
+    const run2 = store.beginRun(store.getTicket(ticket.id)!, 'second')!
+    expect(await post('cancel', { expectedGeneration: 2, expectedRunId: null })).toMatchObject(stale)
+    expect(store.finishRun(run2, state, report, report.summary)).toBe(true)
+    expect(await post(action, { ...request, requestId: 'second', expectedRunId: undefined })).toMatchObject(stale)
+    expect(await post(action, { ...request, requestId: 'third', expectedGeneration: 2 })).toMatchObject(stale)
+    expect(await post(action, request)).toEqual(accepted)
+    expect(store.getTicket(ticket.id)).toMatchObject({ state, generation: 2, currentRunId: run2 })
+  } finally {
+    await stop?.()
+    store.close()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('only requeues matching current deliveries from the local panel and preserves the original message ID', async () => {
+  const stateDir = await tempDir('http-delivery')
+  let stop: (() => Promise<void>) | undefined
+  const root = { id: 'root', session: { header: {} }, followup: vi.fn() }
+  const ctx = {
+    effect: (setup: () => () => Promise<void>) => { stop = setup() },
+    agents: { list: () => [], get: () => root },
+    on() {},
+    logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.mount()
+    const { fleet, call } = fixture()
+    fleet.detail.mockImplementation(runtime.detail.bind(runtime))
+    fleet.status.mockImplementation(runtime.status.bind(runtime))
+    fleet.retryDelivery.mockImplementation(runtime.retryDelivery.bind(runtime))
+    for (const id of ['current', 'expired']) {
+      const ticket = store.createTicket({ id, title: 'Example', brief: 'Example', kind: 'codex',
+        repo: stateDir, cwd: stateDir, branch: 'fixture', initiatorSession: root.id })
+      store.finishQueued(ticket, 'test-host', 'ready', { state: 'ready', summary: 'Ready' }, 'Ready')
+      store.enqueueDelivery({ ticketId: id, runKey: id, sessionId: root.id, messageId: 'original-' + id, text: 'summary' })
+      const [claim] = store.claimDueDeliveries(Date.now(), 1)
+      store.markDropped(id, 'ECONNRESET', claim.lockedAt, true)
+    }
+    const path = `${prefix}/current/redeliver`
+    const post = { method: 'POST', body: JSON.stringify({ runKey: 'current' }) }
+    expect((await call(path)).status).toBe(404)
+    expect((await call(path, { ...post, headers: { host: headers.host } })).status).toBe(403)
+    expect((await call(path, { ...post, headers: { ...headers, origin: 'http://localhost:3080' } })).status).toBe(403)
+    expect((await call(path, { ...post, remoteAddress: '192.0.2.1' })).status).toBe(403)
+    expect((await call(path, { ...post, body: '{"runKey":"current","messageId":"replacement"}' })).status).toBe(400)
+    expect(fleet.retryDelivery).not.toHaveBeenCalled()
+    expect((await call(`${prefix}/expired/redeliver`, post)).status).toBe(409)
+    store.appendInput('expired', { requestId: 'next', text: 'Continue' })
+    expect((await call(`${prefix}/expired/redeliver`, { ...post, body: '{"runKey":"expired"}' }))).toMatchObject({
+      status: 409, payload: { code: 'delivery_conflict' },
+    })
+    expect((await call(`${prefix}/expired`)).payload.delivery.canRetry).toBe(false)
+    expect((await call(`${prefix}/current`)).payload.delivery).toMatchObject({ canRetry: true, runKey: 'current' })
+    expect((await call(`${prefix}?deliveryIssues=true`)).payload.total).toBe(2)
+    expect(await call(path, post)).toEqual({ status: 200, payload: { queued: true } })
+    await vi.waitFor(() => expect(root.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'original-current' })))
+    expect(store.latestDelivery('current')).toMatchObject({ state: 'delivered', canRetry: false })
+    expect((await call(path, post)).status).toBe(409)
+    expect((await call(`${prefix}?deliveryIssues=true`)).payload).toMatchObject({ total: 1, tickets: [{ id: 'expired' }] })
+  } finally {
+    await stop?.()
+    store.close()
     await rm(stateDir, { recursive: true, force: true })
   }
 })

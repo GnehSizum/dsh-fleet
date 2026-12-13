@@ -1,33 +1,41 @@
 import { defaultPools, type DeploymentConfig } from '../deployment.ts'
-import type { AgentAdapter, AgentKind, RunHandle, RunProbe, RunResult, StartSpec, TicketMode, WriteScope } from '../executors/adapter.ts'
+import type { AgentAdapter, AgentKind, ProbeDetails, RunHandle, RunProbe, RunResult, StartSpec, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
 import { executorFailure, providerHint, resumeUnavailable } from '../executors/errors.ts'
 import { executionHostId, ProcessStop } from '../executors/process.ts'
 import type { FleetHealth } from '../health.ts'
 import { modelEffortConflict, type ExecutionConfig, type ModelOverrides, type ModelSource } from '../model-settings.ts'
+import { temporaryRoots } from '../permissions/policy.ts'
 import type { PromptSettings } from '../prompt-settings.ts'
 import { describeInvalidReport } from '../reports/parse.ts'
 import type { Report } from '../reports/schema.ts'
-import type { ExecutionRun, RunIdentity, Ticket, TicketStore } from '../store/db.ts'
+import type { ExecutionRun, ResultReport, RunIdentity, Ticket, TicketStore } from '../store/db.ts'
+import type { CancelRequest } from '../ticket-input.ts'
 import type { FleetLimits } from './control.ts'
 import type { createModelCatalog } from './model-catalog.ts'
-import { resolveExecutionConfig } from './model-settings.ts'
+import { resolveExecutionConfig, ticketOverrides } from './model-settings.ts'
 import { buildRunPrompt } from './prompt.ts'
+import { quotaWarning, type createQuotaService } from './quota.ts'
 import { redact } from './redact.ts'
 import type { TraceDetails, TraceEntry } from './trace.ts'
 
 export type AdapterDefaults = Pick<StartSpec, 'sandbox' | 'model' | 'effort' | 'timeoutMs' | 'autoReview'>
 
+type Catalog = ReturnType<typeof createModelCatalog>
+
 interface Options {
   maxConcurrent: number
   pools?: Readonly<Record<AgentKind, number>>
   fallback?: DeploymentConfig['fallback']
+  budget?: DeploymentConfig['budget']
+  quota?: ReturnType<typeof createQuotaService>
   defaults: ReadonlyMap<AgentKind, AdapterDefaults>
-  modelCatalog?: Pick<ReturnType<typeof createModelCatalog>, 'current' | 'refresh'>
+  modelCatalog?: Pick<Catalog, 'current' | 'refresh'> & Partial<Pick<Catalog, 'status'>>
   modelSettings?(): ModelOverrides
   sessionModelSettings?(sessionId: string): ModelOverrides
+  judgeRevision?(): number
   promptSettings?(): PromptSettings
-  prepare?(ticket: Ticket, signal: AbortSignal): Promise<Pick<Ticket, 'cwd' | 'branch'>>
+  prepare?(ticket: Ticket, signal: AbortSignal): Promise<Pick<Ticket, 'cwd' | 'branch' | 'baseCommit'>>
   artifacts?(ticket: Ticket, signal: AbortSignal, runId: string): Promise<Report['artifacts']>
   trace?(ticketId: string, entry: TraceEntry): void
   flushDeliveries?(): void
@@ -69,7 +77,9 @@ interface Job {
   runId?: string
   controller: AbortController
   cancellation?: ProcessStop
+  cancelId?: string
   slot?: AgentKind
+  backoffCode?: string
   promise: Promise<RunResult>
   resolve(result: RunResult): void
   reject(error: unknown): void
@@ -77,6 +87,7 @@ interface Job {
 
 interface Dispatch {
   job: Job
+  catalog?: 'pending' | 'ready'
   resume?: () => void
 }
 
@@ -121,7 +132,7 @@ export class Scheduler {
         const result = await this.probe(ticket, run, signal)
         if (!signal.aborted && this.store.recoverRun(run.runId, result)) {
           count++
-          if (result !== 'gone') this.options.flushDeliveries?.()
+          if (result.probe !== 'gone') this.options.flushDeliveries?.()
         }
       } catch (error) {
         this.recordRecoveryError(ticket, error)
@@ -197,24 +208,25 @@ export class Scheduler {
     const probe = await this.probe(ticket, run, signal)
     if (signal.aborted) return
     const checked = this.store.recheckRun(ticket.id, run.runId, probe)
-    if (checked) return { ...checked, probe }
+    if (checked) return { ...checked, probe: probe.probe }
   }
 
-  private async probe(ticket: Ticket, run: ExecutionRun, signal: AbortSignal): Promise<RunProbe> {
+  private async probe(ticket: Ticket, run: ExecutionRun, signal: AbortSignal): Promise<ProbeDetails> {
     const adapter = this.adapters.get(run.kind)
-    if (signal.aborted || !adapter?.probe) return 'unknown'
+    if (signal.aborted || !adapter?.probe) return { probe: 'unknown' }
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(5_000)])
-    const timedOut = Promise.withResolvers<RunProbe>()
-    const onAbort = () => timedOut.resolve('unknown')
+    const timedOut = Promise.withResolvers<ProbeDetails>()
+    const onAbort = () => timedOut.resolve({ probe: 'unknown', reason: '上一轮执行核查超时，待重新核查' })
     deadline.addEventListener('abort', onAbort, { once: true })
     try {
-      return await Promise.race([adapter.probe({ cwd: ticket.cwd, hostId: run.hostId, pid: run.pid,
+      const result = await Promise.race([adapter.probe({ dsTurn: run.dsTurn, cwd: ticket.cwd, hostId: run.hostId, pid: run.pid,
         pidStart: run.pidStart, signal: deadline }, run.externalId), timedOut.promise])
+      return typeof result === 'string' ? { probe: result } : result
     } catch (error) {
       // Missing or inaccessible host metadata is insufficient to release the worktree.
       this.options.onTicketError?.(ticket.id, 'probe', error)
       this.recordError(ticket, 'probe_error', run)
-      return 'unknown'
+      return { probe: 'unknown' }
     } finally {
       deadline.removeEventListener('abort', onAbort)
     }
@@ -238,11 +250,43 @@ export class Scheduler {
     if (!paused) this.pump()
   }
 
-  load() {
+  load(session?: string) {
     const { maxConcurrent, pools } = this.limits
+    let active = this.active
+    let queued = this.queue.length
+    let byKind = { ...this.activeByKind }
+    if (session !== undefined) {
+      active = 0
+      byKind = { codex: 0, agy: 0, ds: 0 }
+      for (const { ticket, slot } of this.jobs.values()) {
+        if (slot && ticket.initiatorSession === session) {
+          active++
+          byKind[slot]++
+        }
+      }
+      queued = this.queue.filter(({ job }) => job.ticket.initiatorSession === session).length
+    }
     return {
-      active: this.active, byKind: { ...this.activeByKind }, queued: this.queue.length,
+      active, byKind, queued,
       paused: this.paused, limits: { maxConcurrent, pools: { ...pools } },
+    }
+  }
+
+  pressure() {
+    const { maxConcurrent, pools } = this.limits
+    const reasons = { paused: 0, catalog: 0, global: 0, codex: 0, agy: 0, ds: 0, dispatch: 0 }
+    for (const { job: { ticket: { kind } }, catalog } of this.queue) {
+      const reason = this.paused ? 'paused' : catalog === 'pending' ? 'catalog' : this.active >= maxConcurrent ? 'global'
+        : this.activeByKind[kind] >= pools[kind] ? kind : 'dispatch'
+      reasons[reason]++
+    }
+    const backoff = new Map<string, number>()
+    for (const { backoffCode } of this.jobs.values()) {
+      if (backoffCode !== undefined) backoff.set(backoffCode, (backoff.get(backoffCode) ?? 0) + 1)
+    }
+    return {
+      remaining: Math.max(0, maxConcurrent - this.active), reasons, circuit: this.circuitState(),
+      backoff: [...backoff].map(([code, count]) => ({ code, count })),
     }
   }
 
@@ -274,7 +318,7 @@ export class Scheduler {
       : ticket.kind !== 'codex' && (ticket.writeScope === 'read-only' || currentScope === 'read-only')
         ? '当前执行器无法保证工单的只读权限，无法安全恢复' : undefined
     if (blocked) {
-      const report = { state: 'blocked', summary: blocked } as const
+      const report = { state: 'blocked', summary: blocked, configurationBlocked: true } as const
       this.settle(job, { ok: true, finalText: JSON.stringify(report), report })
       return promise
     }
@@ -302,18 +346,37 @@ export class Scheduler {
     return promise
   }
 
-  async cancel(ticketId: string, reason = 'Cancelled'): Promise<boolean> {
+  private stopping(job: Job): boolean {
+    return !!job.cancellation || (job.controller.signal.aborted && !this.fallbackFor(job.ticket))
+  }
+
+  canCancel(ticket: Ticket): boolean {
+    const job = this.jobs.get(ticket.id)
+    if (!job) return !this.closed && ticket.state === 'queued' && !ticket.currentRunId
+    if (this.stopping(job)) return false
+    return job.runId ? ticket.state === 'running' && job.runId === ticket.currentRunId
+      : ticket.state === 'queued' && ticket.generation === job.ticket.generation && ticket.currentRunId === job.ticket.currentRunId
+  }
+
+  async cancel(ticketId: string, reason = 'Cancelled', request: CancelRequest = {}): Promise<boolean | { currentGeneration: number }> {
     const job = this.jobs.get(ticketId)
-    if (!job) return !this.closed && this.store.cancelQueued(ticketId, executionHostId, reason)
+    if (!job && this.closed) return false
+    if (job && request.requestId && job.cancelId === request.requestId) {
+      const result = await job.promise
+      return result.ok || result.error.code !== 'stale_result'
+    }
     // A Codex timeout can still hand off the ticket after the old process exits.
-    if (job.cancellation || (job.controller.signal.aborted && !this.fallbackFor(job.ticket))) return false
-    const current = this.store.getTicket(ticketId)
-    if (job.runId ? !this.store.isRunCurrent(job.runId)
-      : current?.state !== 'queued' || current.generation !== job.ticket.generation ||
-        current.attempts !== job.ticket.attempts) {
-      this.recordStale(job, 'cancel', job.runId ?? job.ticket.currentRunId)
+    const decision = this.store.requestCancellation(ticketId, executionHostId, reason, request, job && {
+      ticket: job.ticket, runId: job.runId,
+      stopping: this.stopping(job),
+    })
+    if (decision === 'stale') {
+      if (job) this.recordStale(job, 'cancel', job.runId ?? job.ticket.currentRunId)
       return false
     }
+    if (decision !== 'abort') return decision
+    if (!job) return false
+    job.cancelId = request.requestId
     job.cancellation = new ProcessStop('cancelled', reason)
     job.controller.abort(job.cancellation)
     const queued = this.queue.findIndex((entry) => entry.job === job && !entry.resume)
@@ -345,13 +408,42 @@ export class Scheduler {
     }))
   }
 
+  // A dispatch can stop waiting without cancelling the shared refresh for other consumers.
+  private refreshCatalog(job: Job): Promise<void> | undefined {
+    const catalog = this.options.modelCatalog
+    const { kind } = job.ticket
+    if (!catalog || kind === 'agy') return
+    const pending = catalog.refresh(kind).catch(() => {})
+    const status = catalog.status?.()[kind]
+    if (status ? status.updatedAt !== null : catalog.current()[kind].length > 0) return
+    const stop = new AbortController()
+    const signal = AbortSignal.any([stop.signal, job.controller.signal, this.shutdown.signal])
+    if (signal.aborted) return
+    return Promise.race([pending, waitForRetry(1_000, signal)]).finally(() => stop.abort())
+  }
+
   private pump(): void {
     while (!this.closed && !this.paused && this.active < this.limits.maxConcurrent) {
-      const index = this.queue.findIndex(({ job: { slot, ticket: { kind } } }) =>
-        slot === undefined && this.activeByKind[kind] < this.limits.pools[kind])
+      const index = this.queue.findIndex(({ job: { slot, ticket: { kind } }, catalog }) =>
+        catalog !== 'pending' && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind])
       if (index < 0) return
-      const [{ job, resume }] = this.queue.splice(index, 1)
+      const entry = this.queue[index]
+      const { job, resume } = entry
       const { kind } = job.ticket
+      const settings = this.options.defaults.get(kind)
+      if (!resume && !entry.catalog && kind !== 'agy' && this.options.modelCatalog && settings) {
+        // Leave the slot available to unrelated jobs while the first lookup is pending.
+        const waiting = this.resolveConfig(job.ticket, settings).model && this.refreshCatalog(job)
+        if (waiting) {
+          entry.catalog = 'pending'
+          void waiting.then(() => {
+            entry.catalog = 'ready'
+            this.pump()
+          })
+          continue
+        }
+      }
+      this.queue.splice(index, 1)
       job.slot = kind
       this.active++
       this.activeByKind[kind]++
@@ -382,6 +474,7 @@ export class Scheduler {
     const backoff = waitForRetry(delay, signal)
     this.releaseSlot(job)
     await backoff
+    job.backoffCode = undefined
     signal.throwIfAborted()
 
     const { promise, resolve } = Promise.withResolvers<void>()
@@ -438,9 +531,8 @@ export class Scheduler {
   private resolveConfig(ticket: Ticket, settings: AdapterDefaults): ExecutionConfig {
     const { kind, initiatorSession } = ticket
     const session = initiatorSession ? this.options.sessionModelSettings?.(initiatorSession) : undefined
-    // A ticket override belongs to the original executor, including after a retry of a fallback run.
     return resolveExecutionConfig(kind, settings, this.options.modelSettings?.()[kind],
-      session?.[kind], ticket.fallbackFrom ? undefined : ticket)
+      session?.[kind], ticketOverrides(ticket))
   }
 
   private invalidConfig(kind: AgentKind, config: ExecutionConfig) {
@@ -449,6 +541,15 @@ export class Scheduler {
     if (conflict && modelSource && effortSource) {
       return failure('model_effort_unsupported', `${kind} 模型 ${model}（来源 ${sourceLabel[modelSource]}）` +
         `不支持推理强度 ${effort}（来源 ${sourceLabel[effortSource]}）。可用档位 ${conflict.choices.join('、')}。`, 'config')
+    }
+  }
+
+  private tokenLimit(ticketId: string) {
+    const limit = this.options.budget?.maxTicketTokens
+    if (!limit) return
+    const totalTokens = this.store.knownTokens(ticketId)
+    if (totalTokens !== null && totalTokens >= limit) {
+      return failure('ticket_token_limit', `工单已知用量 ${totalTokens} token，达到单票上限 ${limit}，请调整预算后重试`)
     }
   }
 
@@ -463,18 +564,13 @@ export class Scheduler {
       this.settle(job, failure('unsupported_kind', `No adapter configured for ${kind}`))
       return
     }
-    const catalog = kind === 'agy' ? undefined : this.options.modelCatalog
     let initial = this.resolveConfig(ticket, settings)
-    if (catalog && initial.model) {
-      await catalog.refresh()
-      initial = this.resolveConfig(ticket, settings)
-    }
     if (signal.aborted) {
       const reason: ProcessStop = signal.reason
       this.settle(job, failure(reason.code, reason.message, reason.code))
       return
     }
-    const invalid = this.invalidConfig(kind, initial)
+    const invalid = this.tokenLimit(ticket.id) ?? this.invalidConfig(kind, initial)
     if (invalid || this.isCircuitOpen(kind)) {
       this.settle(job, invalid ?? circuitFailure(kind))
       return
@@ -505,7 +601,9 @@ export class Scheduler {
       try {
         handle = await launch()
         if (signal.aborted) stop()
-        return await handle.done
+        const outcome = await handle.done
+        if (outcome.usage && this.store.isRunCurrent(runId)) this.store.recordUsage(runId, outcome.usage)
+        return outcome
       } finally {
         await stopping
         handle = undefined
@@ -519,11 +617,13 @@ export class Scheduler {
     try {
       const recovered = !!ticket.externalId || this.store.wasRecovered(ticket.id)
       const worktree = await prepare?.(ticket, signal) ?? ticket
+      const checkpoint = { cwd: worktree.cwd, branch: worktree.branch, baseCommit: worktree.baseCommit }
       signal.throwIfAborted()
-      if (!this.store.updateRun(runId, { cwd: worktree.cwd, branch: worktree.branch })) {
+      if (!this.store.updateRun(runId, checkpoint)) {
         this.discard(job, 'prepare', runId)
         return
       }
+      const prepared = job.ticket = { ...ticket, ...checkpoint }
       // Settings saved while the worktree was being prepared must apply to this launch.
       initial = this.resolveConfig(ticket, settings)
       const promptOptions = {
@@ -554,16 +654,20 @@ export class Scheduler {
           }
           const reportedModel = kind === 'codex' && event.type === 'usage' && event.model !== config.model ? event.model : undefined
           const patch = event.type === 'spawned' ? { pid: event.pid, pidStart: event.pidStart }
-            : event.type === 'started' ? { externalId: event.externalId }
-              : event.type === 'model_fallback' ? { model: event.model, modelSource: 'config' as const }
-                : reportedModel ? { model: reportedModel } : undefined
+            : event.type === 'ds_turn' ? { dsTurn: event.turn }
+              : event.type === 'started' ? { externalId: event.externalId }
+                : event.type === 'model_fallback' ? { model: event.model, modelSource: 'config' as const }
+                  : reportedModel ? { model: reportedModel } : undefined
           const current = patch ? this.store.updateRun(boundRunId, patch) : this.store.isRunCurrent(boundRunId)
           if (!current) {
             this.recordStale(job, event.type, boundRunId)
             if (runId === boundRunId) controller.abort(new ProcessStop('cancelled', 'Execution generation changed'))
             return
           }
+          const usage = event.type === 'usage' ? event : event.type === 'error' ? event.usage : undefined
+          if (usage) this.store.recordUsage(boundRunId, usage)
           if (event.type === 'started') {
+            if (kind === 'agy') resumeFailed = false
             this.record(job, { event: 'started' })
           } else if (event.type === 'model_fallback') {
             this.record(job, { event: 'warning', message: 'model selection failed; using executor default', model: event.model, modelSource: 'config' })
@@ -577,22 +681,48 @@ export class Scheduler {
       })
       const resumeId = ticket.externalId
       const resume = adapter.resume
-      const launch = (config: ExecutionConfig, run: (spec: StartSpec) => Promise<RunHandle>, fresh = false): Promise<RunResult> => {
+      const launch = async (config: ExecutionConfig, run: (spec: StartSpec) => Promise<RunHandle>, fresh = false): Promise<RunResult> => {
+        const { quota, budget } = this.options
+        if (quota && budget) {
+          const snapshot = await quota(false, kind, budget.pauseOnLowQuota ? 'wait' : 'cached')
+          signal.throwIfAborted()
+          const message = quotaWarning(snapshot, kind, budget.lowQuotaPercent)
+          if (message) {
+            this.record(job, { event: 'warning', message })
+            if (budget.pauseOnLowQuota) return failure('low_quota', `${message}，暂停启动，请在额度恢复后重试`)
+          }
+        }
+        if ((runId !== claimed || budget?.pauseOnLowQuota) && prepared.baseCommit) {
+          await prepare?.(prepared, signal)
+          signal.throwIfAborted()
+        }
+        const limit = this.tokenLimit(ticket.id)
+        if (limit) return limit
         const { prompt, metadata } = buildRunPrompt(ticket.brief, worktree.cwd, recovered, {
           ...promptOptions, promptSettings: this.options.promptSettings?.(),
         })
-        if (!this.store.updateRun(runId, { ...metadata, ...config, ...(fresh && { externalId: undefined }) })) {
-          return Promise.resolve(failure('stale_result', 'Execution generation changed'))
+        const spec = makeSpec(runId, prompt, config)
+        const autoReview = kind === 'codex' && fresh && (spec.autoReview ?? true)
+        const sandbox = kind !== 'codex' ? 'tool-policy' : autoReview ? 'workspace-write' : spec.sandbox
+        if (!this.store.updateRun(runId, { ...metadata, ...config, ...(fresh && { externalId: undefined }) }, {
+          writeScope: ticket.writeScope, sandbox,
+          codexMode: kind !== 'codex' ? undefined : !fresh ? 'resume' : autoReview ? 'auto-review' : 'explicit',
+          temporaryRoots: sandbox === 'read-only' ? [] : sandbox === 'tool-policy' ? temporaryRoots : null,
+          judgeRevision: this.options.judgeRevision?.() ?? ticket.policyRevision ?? 0,
+        })) {
+          return failure('stale_result', 'Execution generation changed')
         }
         this.record(job, { event: 'launch', ...metadata, ...config })
-        return execute(() => run(makeSpec(runId, prompt, config)))
+        return execute(() => run(spec))
       }
       const start = async (config: ExecutionConfig, tryResume: boolean): Promise<RunResult> => {
         if (tryResume && resumeId && resume) {
-          resumeFailed = kind === 'codex'
+          resumeFailed = kind === 'codex' || kind === 'agy'
           const outcome = await launch(config, (spec) => resume.call(adapter, spec, resumeId))
           if (outcome.ok || outcome.error.code !== resumeUnavailable) return outcome
-          if (catalog) await catalog.refresh()
+          const limit = this.tokenLimit(ticket.id)
+          if (limit) return limit
+          await this.refreshCatalog(job)
           signal.throwIfAborted()
           config = this.resolveConfig(ticket, settings)
           const invalid = this.invalidConfig(kind, config)
@@ -610,7 +740,7 @@ export class Scheduler {
       const attemptsBefore = continuation?.executor === kind ? continuation.attemptsBefore : 0
       let retryCode: string | undefined
       for (let attempts = ticket.attempts + 1; ; attempts++) {
-        if (retryCode !== undefined && catalog) await catalog.refresh()
+        if (retryCode !== undefined) await this.refreshCatalog(job)
         signal.throwIfAborted()
         const first = attempts === ticket.attempts + 1
         const config = first ? initial : this.resolveConfig(ticket, settings)
@@ -644,15 +774,21 @@ export class Scheduler {
         }
         const delay = retryDelays[attempts - attemptsBefore - 1]
         if (result.ok || result.error.category !== 'transient' || delay === undefined || signal.aborted || resumeFailed) break
+        const limit = this.tokenLimit(ticket.id)
+        if (limit) {
+          result = limit
+          break
+        }
         const { code, category } = result.error
         retryCode = code
         this.store.appendAudit(ticket.id, 'scheduler', 'retry', JSON.stringify({ attempt: attempts + 1, delay, code, category }))
         this.record(job, { event: 'retry', delayMs: delay, code: code.slice(0, 200), category })
+        job.backoffCode = redact(code).slice(0, 200)
         await this.waitForRetrySlot(job, delay)
       }
       if (result.ok && result.report?.state !== 'progress' && ticket.mode === 'implement' && artifacts &&
           !signal.aborted && this.store.isRunCurrent(runId)) {
-        reportArtifacts = await artifacts({ ...ticket, cwd: worktree.cwd, branch: worktree.branch }, signal, runId)
+        reportArtifacts = await artifacts(prepared, signal, runId)
       }
     } catch (error) {
       result = failure('execution_error', error instanceof Error ? error.message : String(error))
@@ -671,19 +807,38 @@ export class Scheduler {
         result = failure(reason.code, reason.message, reason.code)
       }
     }
-    if (!result.ok && !this.closed && !resumeFailed && !answerInput) {
+    if (!result.ok && !this.closed) {
       const { code, category } = result.error
       const fallback = this.fallbackFor(ticket)
       if (fallback && !fallbackExclusions.has(code) &&
           (category === 'transient' || category === 'provider' || (category === 'timeout' && result.error.processStopped))) {
         try {
           const { from, to } = fallback
-          if (ticket.writeScope === 'read-only') {
-            const reason = '降级会放宽写权限'
+          const reason = answerInput ? '回答续跑及其自动重试须保留原执行器'
+            : resumeFailed ? '原会话恢复失败，保留原执行器'
+              : ticket.writeScope === 'read-only' ? '降级会放宽写权限' : undefined
+          if (reason) {
             this.store.appendAudit(ticket.id, 'scheduler', 'fallback_denied', JSON.stringify({ from, to, code, category, reason }))
             this.record(job, { event: 'fallback_denied', from, to, code, category, reason })
-            this.settle(job, failure(code, `${reason}。${result.error.message}`, category))
+            this.settle(job, answerInput || resumeFailed ? result : failure(code, `${reason}。${result.error.message}`, category))
             return
+          }
+          const limit = this.tokenLimit(ticket.id)
+          if (limit) {
+            this.settle(job, limit)
+            return
+          }
+          if (job.ticket.baseCommit && prepare) {
+            try {
+              await prepare(job.ticket, this.shutdown.signal)
+            } catch (error) {
+              this.settle(job, failure('worktree_checkpoint', String(error)))
+              return
+            }
+            if (job.cancellation || this.closed) {
+              this.settle(job, failure('cancelled', job.cancellation?.message ?? 'Plugin shutting down'))
+              return
+            }
           }
           const next = this.store.handoffRun(runId, executionHostId, { from, to, code, category })
           if (!next) {
@@ -719,6 +874,7 @@ export class Scheduler {
 
   private discard(job: Job, phase: string, runId?: string): void {
     this.jobs.delete(job.ticket.id)
+    if (job.cancelId) this.store.finishCancellation(job.cancelId, false)
     this.recordStale(job, phase, runId)
     job.resolve(failure('stale_result', 'Execution generation changed'))
   }
@@ -727,9 +883,9 @@ export class Scheduler {
     const { id } = job.ticket
     this.jobs.delete(id)
     let queuedRun: RunIdentity | undefined
-    const finish = (state: Parameters<TicketStore['finishRun']>[1], report: Report, detail: string) => {
-      if (job.runId) return this.store.finishRun(job.runId, state, report, detail)
-      queuedRun = this.store.finishQueued(job.ticket, executionHostId, state, report, detail)
+    const finish = (state: Parameters<TicketStore['finishRun']>[1], report: ResultReport, detail: string) => {
+      if (job.runId) return this.store.finishRun(job.runId, state, report, detail, job.cancelId)
+      queuedRun = this.store.finishQueued(job.ticket, executionHostId, state, report, detail, job.cancelId)
       if (queuedRun) job.runId = queuedRun.runId
       return !!queuedRun
     }
@@ -756,8 +912,9 @@ export class Scheduler {
         const message = redact(failed.error.message)
         const cancelled = code === 'cancelled'
         const state = cancelled ? 'cancelled' : 'failed'
-        const report: Report = {
+        const report: ResultReport = {
           state: cancelled ? 'dropped' : 'failed', summary: message.slice(0, 400),
+          ...(failed.error.category === 'config' && { configurationBlocked: true }),
         }
         if (!finish(state, report, `${code}: ${message}`)) {
           this.discard(job, 'settle', job.runId ?? job.ticket.currentRunId)

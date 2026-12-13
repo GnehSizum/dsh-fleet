@@ -47,25 +47,28 @@ const delegateSchema = z.strictObject({
 export type Delegation = z.input<typeof delegateSchema>
 
 export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
+  const global = z.boolean().optional().describe('Use global administration across sessions. Defaults to the initiating session.')
+  const session = (all?: boolean) => all ? undefined : agent.id
   const disposers: (() => void)[] = []
   const detach = () => { for (const dispose of disposers.splice(0).reverse()) dispose() }
   try {
     disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, Antigravity and DeepSeek. Use mode="plan" with Codex for read-only planning. Optionally override the model and, for Codex or DeepSeek, reasoning effort.',
       delegateSchema, (args, signal) => fleet.delegate(args, signal, agent.id)))
     disposers.push(register(agent, 'fleet_status', 'Read a fleet ticket or list up to 50 tickets and the total count. Set needs to true for tickets that require attention.',
-      z.strictObject({ ticketId: ticketId.optional(), needs: z.literal(true).optional() }), ({ ticketId, needs }) => {
-        const status = fleet.status({ ticketId, needs })
+      z.strictObject({ global, ticketId: ticketId.optional(), needs: z.literal(true).optional() }), ({ ticketId, needs, global }) => {
+        const status = fleet.status({ ticketId, needs, initiatorSession: session(global) })
         return ticketId ? { tickets: status.tickets } : status
       }))
-    disposers.push(register(agent, 'fleet_control', 'Read Fleet load and controls. Optionally pause dispatch or change concurrency limits without interrupting running tickets.',
-      controlUpdateSchema, (args) => fleet.control(args)))
+    disposers.push(register(agent, 'fleet_control', 'Read session load and shared limits. Set global=true to read global load or change dispatch and concurrency.',
+      controlUpdateSchema.extend({ global }), ({ global, ...args }) => fleet.control(args, session(global))))
     disposers.push(register(agent, 'fleet_collect', 'Read the latest full report and mode for a fleet ticket.',
-      z.strictObject({ ticketId }), ({ ticketId }) => fleet.collect(ticketId)))
+      z.strictObject({ ticketId, global }), ({ ticketId, global }) => fleet.collect(ticketId, session(global))))
     disposers.push(register(agent, 'fleet_trace', 'Read structured ticket events, newest first. Defaults to 50, up to 500.',
-      z.strictObject({ ticketId: z.string(), limit: z.number().int().optional() }),
-      ({ ticketId, limit }) => fleet.trace(ticketId, limit)))
+      z.strictObject({ ticketId: z.string(), global, limit: z.number().int().optional() }),
+      ({ ticketId, limit, global }) => fleet.trace(ticketId, limit, session(global))))
     disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running fleet ticket.',
-      z.strictObject({ ticketId, reason: z.string().min(1) }), ({ ticketId, reason }) => fleet.cancel(ticketId, reason)))
+      z.strictObject({ ticketId, global, reason: z.string().min(1) }),
+      ({ ticketId, reason, global }) => fleet.cancel(ticketId, reason, undefined, session(global))))
   } catch (error) {
     detach()
     throw error

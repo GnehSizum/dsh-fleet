@@ -14,7 +14,7 @@ const { LlmAdapter } = await import(pathToFileURL(fromDsh.resolve('@deepseek-ai/
 export const inject = ['sessionController', 'agentPresets', 'llm', 'tools', 'webServer']
 
 const preset = process.env.PRESET
-const inPtc = preset === 'ptc'
+const rootPtc = preset === 'ptc'
 const live = process.env.LIVE_DS === '1'
 const state = process.env.FLEET_ACCEPTANCE_STATE
 const fleetTools = ['fleet_delegate', 'fleet_status', 'fleet_control', 'fleet_collect', 'fleet_trace', 'fleet_cancel']
@@ -42,7 +42,7 @@ class FixtureModel extends LlmAdapter {
     const result = messages.findLast(({ role }) => role === 'tool')
     if (!result) {
       const nativeTools = tools.map(({ name }) => name)
-      if (inPtc) {
+      if (rootPtc) {
         assert.deepEqual(nativeTools, ['run_code'], 'PTC exposes only the native transport')
         const system = messages.filter(({ role }) => role === 'system').map(textOf).join('\n')
         for (const name of fleetTools) {
@@ -57,13 +57,13 @@ class FixtureModel extends LlmAdapter {
 
       const tool = live ? 'fleet_delegate' : 'fleet_status'
       const args = live ? {
-        kind: 'ds', repo: process.cwd(), title: 'PTC worker acceptance',
+        kind: 'ds', repo: process.cwd(), title: 'DS worker acceptance',
         brief: 'Use the write tool to create ptc-worker.txt in this worktree with exactly two bytes: ok. '
           + 'Read the file back to verify the contents. Return a ready JSON report after verifying it. Do not commit.',
       } : {}
-      const name = inPtc ? 'run_code' : tool
-      const input = JSON.stringify(inPtc ? { code: `return await tools.${tool}(${JSON.stringify(args)})`,
-        description: live ? 'Delegate the PTC acceptance task' : 'Read Fleet status' } : args)
+      const name = rootPtc ? 'run_code' : tool
+      const input = JSON.stringify(rootPtc ? { code: `return await tools.${tool}(${JSON.stringify(args)})`,
+        description: live ? 'Delegate the worker acceptance task' : 'Read Fleet status' } : args)
       yield { type: 'block-start', blockType: 'tool-call', index: 0 }
       yield { type: 'tool-call-delta', index: 0, id: toolCallId, name, argumentsDelta: input }
       yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: toolCallId, name, arguments: input } }
@@ -110,7 +110,7 @@ async function run(ctx, fixture) {
   for (const name of fleetTools) {
     assert.ok(ctx.tools.get(name, agent), `Root ${preset} scope is missing ${name}; tools service is loaded`)
   }
-  const text = live ? 'Delegate the PTC acceptance task to a DS worker.' : 'Read Fleet status.'
+  const text = live ? 'Delegate the worker acceptance task to a DS worker.' : 'Read Fleet status.'
   agent.followup({ id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
   await agent.whenIdle()
   if (fixture.failure) throw fixture.failure
@@ -132,6 +132,7 @@ async function verifyWorker(ctx, root, ticketId) {
   const report = reportSchema.parse(await call('fleet_collect'))
   const db = new DatabaseSync(join(state, 'fleet.sqlite'), { readOnly: true })
   let decisions
+  let turn
   try {
     if (ticket.state !== 'ready') {
       const { reason } = db.prepare('SELECT reason FROM runs WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1')
@@ -140,6 +141,8 @@ async function verifyWorker(ctx, root, ticketId) {
       if (detail) return { skipped: true, reason: `${detail} (ticket ${ticketId})` }
       return { reason: `Worker ticket ${ticketId} reached ${ticket.state}; see Fleet report` }
     }
+    const row = db.prepare('SELECT ds_turn FROM runs WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1').get(ticketId)
+    turn = JSON.parse(row.ds_turn)
     decisions = db.prepare("SELECT detail FROM audit WHERE ticket_id = ? AND actor = 'policy' AND action = 'tool_call'")
       .all(ticketId).map(({ detail }) => JSON.parse(detail))
   } finally {
@@ -151,15 +154,28 @@ async function verifyWorker(ctx, root, ticketId) {
   assert.equal(await readFile(join(state, 'work', ticketId, 'ptc-worker.txt'), 'utf8'), 'ok')
   const { agent } = await ctx.sessionController.resolveAgent(`fleet-${ticketId}`)
   assert.ok(agent, 'Worker session is unavailable')
-  assert.equal(ctx.agentPresets.composedPreset(agent.ctx), 'ptc', 'Worker session preset')
-
-  assert.ok(decisions.some(({ tool, rule, decision }) => tool === 'run_code' && rule === 'ptc_sdk_call' && decision === 'allow'),
-    'Worker audit is missing an allowed PTC transport call')
-  const dispatched = agent.session.snapshotEvents().filter(({ type, data }) => type === 'tool/ptc-dispatch' && !data.isError)
-  const tool = decisions.find(({ tool, decision }) => decision === 'allow' && ['write', 'write_file', 'bash'].includes(tool)
-    && dispatched.some(({ data }) => data.name === tool))?.tool
-  assert.ok(tool, 'Worker audit and session are missing a successful PTC bash or write call')
-  return { detail: `ticket=${ticketId} tool=${tool} run_code=true` }
+  const worker = ctx.agentPresets.composedPreset(agent.ctx)
+  assert.equal(worker, process.env.WORKER_PRESET ?? 'standard', 'Worker session preset')
+  assert.equal(turn.preset, worker, 'Recorded worker preset')
+  assert.ok(turn.promptId && Number.isInteger(turn.endSeq), 'Missing worker turn evidence')
+  const workerPtc = ctx.agentPresets.inspectCompositions(agent.ctx).some(({ modules }) =>
+    modules.some(({ moduleName }) => /tool-(registry|executor)-ptc$/.test(moduleName)))
+  assert.equal(turn.capability, workerPtc ? 'ptc' : 'native')
+  const allowed = decisions.filter(({ decision }) => decision === 'allow')
+  const transport = allowed.filter(({ tool, rule }) => tool === 'run_code' && rule === 'ptc_sdk_call')
+  if (workerPtc) {
+    assert.ok(turn.ptcReason && transport.length, 'Missing guarded PTC fallback evidence')
+  } else {
+    for (const name of ['read', 'write']) assert.ok(ctx.tools.get(name, agent), `Worker is missing native ${name}`)
+    assert.equal(transport.length, 0, 'Native worker unexpectedly used PTC')
+  }
+  const events = agent.session.snapshotEvents()
+  const tool = allowed.find(({ tool }) => ['write', 'write_file', 'bash'].includes(tool) &&
+    events.some(({ type, data }) => workerPtc
+      ? type === 'tool/ptc-dispatch' && !data.isError && data.name === tool
+      : type === 'tool/result' && !data.message.isError && data.message.name === tool))?.tool
+  assert.ok(tool, 'Worker audit and session are missing a successful bash or write call')
+  return { detail: `ticket=${ticketId} root=${preset} worker=${worker} tool=${tool} run_code=${workerPtc}` }
 }
 
 function providerFailure(reason) {

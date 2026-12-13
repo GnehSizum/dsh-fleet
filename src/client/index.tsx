@@ -10,6 +10,7 @@ import type { PropsRuntime, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react'
 import type { FleetControlUpdate } from '../app/control.ts'
 import type { ExternalRuns } from '../app/external-runs.ts'
+import type { RetryModel } from '../app/model-settings.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 import type { TraceEvent } from '../app/trace.ts'
 import type { FleetHealth } from '../health.ts'
@@ -30,12 +31,13 @@ import { maxInputLength, type AppendInputRequest, type RetryRequest } from '../t
 import {
   adjacentPanelTab, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
   initialTicketFilters, kinds, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketFiltersForTab, ticketQueryString,
+  ticketError, ticketOutcome, type TicketAction,
   type LimitDraft, type PanelTab, type TicketFilters, type TicketFilterState,
 } from './control.ts'
 import { judgeNameFields, parseJudgeDraft, type JudgeDraft } from './judge-settings.ts'
 import { ModelInput } from './model-input.tsx'
 import {
-  executionConfigFields, modelDraftConflict, modelEfforts, parseModelDraft, parseSessionModelDraft,
+  executionConfigFields, modelDraftConflict, modelEfforts, parseModelDraft, parseSessionModelDraft, retryPreview,
   type ModelDraft, type ModelParent, type SessionModelDraft,
 } from './model-settings.ts'
 import { AgentLogo, agentLogos } from './agent-logos.tsx'
@@ -44,7 +46,7 @@ import { isStalePromptOverride, parsePromptDraft } from './prompt-settings.ts'
 import { decorateConversationTabs } from './conversation-tabs.ts'
 import { QuotaFooter, quotaEn, quotaZh } from './quota.tsx'
 import { FleetCluster, clusterEn, clusterStatusLabel, clusterZh } from './fleet-pulse.tsx'
-import { clusterConfig, clusterElapsed, clusterStatus } from './fleet-pulse-state.ts'
+import { clusterConfig, clusterElapsed, clusterStatus, historicalReport } from './fleet-pulse-state.ts'
 import { PlanDetails, ticketModeLabel, ticketReportEn, ticketReportZh } from './ticket-report.tsx'
 
 const ns = 'dshFleet'
@@ -69,6 +71,22 @@ const zh = {
   ...quotaZh,
   ...clusterZh,
   ...ticketReportZh,
+  retryUnchanged: '按原覆盖重试', retryModel: '修正本票模型后重试', clearOverride: '清除单次覆盖', nextConfig: '下一轮预览（继承值以启动时为准）',
+  noCatalogModel: '能力未知，目录未收录此模型。', noCatalogEffort: '能力未知，目录未提供推理档位。',
+  noCatalogData: '能力未知，尚无可用目录。', noModelId: '能力未知，执行器将在启动时选择模型。',
+  modelRetryConflict: '模型与推理档位不兼容，请按最新目录调整。',
+  slots: '全局占用 {used}/{limit}，剩余 {free} 槽', queueCounts: '排队 {queued} · 退避 {backoff}',
+  queuePaused: '已暂停', queueCatalog: '等待模型目录', queueGlobal: '全局已满', queuePool: '{kind} 池已满',
+  queueDispatch: '等待派工', transient: '临时错误',
+  limitsHint: '默认全局 4 槽，各池最多 2 槽。例如 Codex 和 DS 各占 2 槽时，Agy 也要等待。暂停或调低上限不会中断在途任务，只限制后续启动。',
+  backoffHint: '临时错误退避期间仍显示运行中，但会释放槽位，到期重新排队。熔断不终止在途任务，后续启动或重试会被拒绝，符合条件时可降级。',
+  permissions: '权限摘要', scope: '派工上限', writable: '可写', readOnly: '只读', sandbox: '实际沙箱',
+  toolPolicy: '工具策略（无独立沙箱保证）', tempRoots: '可写临时目录', noWrites: '不可写', executorManaged: '由执行器管理，范围未知',
+  judgeRevision: '启动时审查修订号', delegateRevision: '派工时审查修订号', latestVerdict: '最近一次最终裁决',
+  allow: '允许', deny: '拒绝', staleVerdict: '审查期间设置变更，原裁决失效', noVerdict: '暂无工具裁决记录',
+  autoReview: 'L1 自动审查（--approve-for-me）', explicitSandbox: '显式沙箱（-s）', resumeSandbox: '续跑（approval_policy=never）',
+  codexVerdict: 'Codex 自行执行沙箱策略，Fleet 没有逐次裁决记录。', ruleAllowed: '通过工具规则检查', ruleDenied: '命中禁止规则',
+  history: '历史报告', runTime: '本轮执行', totalTime: '累计历时', noProgress: '本轮暂无进度',
   panel: 'Agent Fleet', title: '派工台',
   refresh: '刷新', loading: '加载中…', empty: '没有需要处理的工单', emptyAll: '没有匹配的工单',
   noTickets: '还没有工单', dispatchHelp: '如何派工', dispatchSteps: '在会话中描述任务并请助手派给 Codex、Antigravity 或 DeepSeek。派出后，工单会出现在这里。',
@@ -77,7 +95,17 @@ const zh = {
   backToTickets: '返回工单列表', selectTicket: '从左侧选择一张工单', tickets: '工单', detail: '工单详情',
   loadError: '无法加载任务数据。', noReport: '暂无报告', report: '报告', audit: '审计', trace: 'Trace',
   reportRun: '代次 {generation} · 运行 {runId}', error: '错误',
-  noEvents: '暂无事件', cancel: '取消任务', cancelling: '正在取消…', cancelError: '无法取消任务。',
+  noEvents: '暂无事件', cancel: '取消任务', cancelling: '正在取消…', cancelError: '无法取消任务，请刷新后检查运行状态。',
+  cancelConflict: '运行代次或取消请求已变化，请确认当前运行后再取消。',
+  cancelRejected: '取消未生效。任务可能已结束或正在停止，请刷新确认状态。',
+  cancelUnavailable: '当前调度器无法取消此运行，请等待停止或回到原宿主检查。',
+  worktreeBusy: '工作树中仍有运行未确认结束，请等待结束或核查相关工单。',
+  noRecoveryRun: '没有可自动核查的旧运行，请查看报告并人工核实执行状态或配置。',
+  recheckConflict: '当前运行无法核查。请刷新详情，确认仍有待核查的旧运行。',
+  recheckEnqueueFailed: '核查后入队失败，请刷新详情，在失败工单中重试。',
+  recheckBlocked: '请确认旧运行结束后再核查。', recheckQueued: '已重新排队。',
+  operationError: '服务端操作失败，请刷新确认是否已生效后再试。',
+  accessError: '请从本机宿主页面重新打开派工。', ticketMissing: '工单已失效，请刷新工单列表。',
   queued: '排队中', running: '运行中', waiting: '等待中', ready: '就绪', blocked: '阻塞',
   open: '进行中', progress: '进度', waitingInput: '等待后续输入', appendInput: '追加说明并继续',
   input: '追加说明', continuing: '正在提交…', continuationConflict: '当前状态不允许。请刷新详情后再试。',
@@ -95,11 +123,17 @@ const zh = {
   healthProbeFailed: '{kind} 不可用，请检查 CLI', healthNoSession: 'ds 不可用，请检查宿主会话服务',
   healthCircuit: '{kind} 暂停派工，请检查模型配置与连接', healthCircuitUntil: '暂停派工至 {until}',
   healthQueue: '最久排队 {wait}，查看进行中的工单', healthFailure: '最近失败 · {title}',
-  healthDelivery: '{count} 条通知待补发',
   healthDeliveryStuck: '{count} 条通知已至少失败 3 次，仍待补发',
   healthDeliveryDropped: '{count} 条通知投递已终止',
   delivery: '结果投递', deliveryPending: '待发送', deliverySending: '发送中',
-  deliveryDelivered: '已送达', deliveryDropped: '投递已终止',
+  deliveryIssues: '投递异常', deliveryNext: '下次重试', deliveryReason: '终止原因',
+  deliveryWithdrawn: '通知已撤回', deliverySessionGone: '目标会话不存在或已删除', deliveryWorker: '不能向子会话投递',
+  deliveryExhausted: '已用尽自动重试次数',
+  deliveryRetry: '立即重投', deliveryQueued: '已重新排队，请查看投递状态。',
+  deliveryConflict: '通知已失效、已在投递或无法重投。请刷新状态，必要时复制当前摘要。',
+  deliveryError: '重投失败，请刷新确认投递状态后再试。', copySummary: '复制当前摘要',
+  copySummaryError: '复制失败，请手动选择报告摘要复制。',
+  deliveryDelivered: '已送达（宿主已接收）', deliveryDropped: '投递已终止',
   deliveryAttempts: '失败计数 {count}', deliveryLastError: '末次错误',
   controlLoadError: '无法加载派工控制。',
   controlSaveError: '无法更新派工控制。', invalidLimits: '并发上限须为大于等于 1 的整数。',
@@ -142,9 +176,9 @@ const zh = {
   promptConflict: '提示词设置已在另一个窗口更新。请确认草稿后使用最新修订号。',
   promptUseRevision: '使用最新修订号', promptOverrideError: '请输入非空白文本，最多 {max} 字符。',
   promptTeamError: '团队约定最多 {max} 字符。',
-  all: '全部', filterState: '状态', filterKind: '执行器', search: '搜索标题或摘要', pageSize: '每页条数',
+  all: '全部', filterState: '状态', filterKind: '执行器', search: '搜索 #短ID、标题或摘要', pageSize: '每页条数',
   needs: '待处理', attention: '待回答', failedUnreviewed: '待复查', readyUnreviewed: '待阅读', blockedLegacy: '待核查',
-  missingQuestion: '缺少问题', answerLabel: '你的回答', answerAction: '回答并继续',
+  answerLabel: '你的回答', answerAction: '回答并继续',
   answerConflict: '该问题已处理、已撤回或回答有冲突。请刷新详情查看当前状态。',
   answerError: '无法提交回答。可以重试。',
   answerSaved: '回答已提交，第 {generation} 代已排队。', generation: '执行代次 {generation}',
@@ -159,6 +193,22 @@ const en: Record<keyof typeof zh, string> = {
   ...quotaEn,
   ...clusterEn,
   ...ticketReportEn,
+  retryUnchanged: 'Retry with unchanged overrides', retryModel: 'Correct ticket model and retry', clearOverride: 'Clear ticket overrides', nextConfig: 'Next run preview (defaults resolve at launch)',
+  noCatalogModel: 'Capabilities unknown. Model missing from catalog.', noCatalogEffort: 'Capabilities unknown. No effort levels listed.',
+  noCatalogData: 'Capabilities unknown. No catalog available.', noModelId: 'Capabilities unknown. The executor chooses the model at launch.',
+  modelRetryConflict: 'Model and effort are incompatible. Check the latest catalog.',
+  slots: 'Global slots {used}/{limit} · {free} free', queueCounts: 'Queued {queued} · Backing off {backoff}',
+  queuePaused: 'Paused', queueCatalog: 'Waiting for catalog', queueGlobal: 'Global limit reached', queuePool: '{kind} pool full',
+  queueDispatch: 'Awaiting dispatch', transient: 'Transient error',
+  limitsHint: 'By default there are 4 shared slots and a limit of 2 per pool. If Codex and DS each use 2, Agy must wait. Pausing or lowering limits leaves active tasks running and limits new starts.',
+  backoffHint: 'Backoff releases the slot while the ticket still shows as running. Retries rejoin the queue. An open circuit leaves active tasks running and rejects new starts and retries. Eligible tasks may fall back.',
+  permissions: 'Permissions', scope: 'Dispatch limit', writable: 'Writable', readOnly: 'Read only', sandbox: 'Effective sandbox',
+  toolPolicy: 'Tool policy (no separate sandbox guaranteed)', tempRoots: 'Writable temporary paths', noWrites: 'None', executorManaged: 'Executor-managed, scope unknown',
+  judgeRevision: 'Judge revision at launch', delegateRevision: 'Judge revision at dispatch', latestVerdict: 'Latest final verdict',
+  allow: 'Allowed', deny: 'Denied', staleVerdict: 'Settings changed during review. Verdict expired.', noVerdict: 'No recorded tool verdict',
+  autoReview: 'L1 auto-review (--approve-for-me)', explicitSandbox: 'Explicit sandbox (-s)', resumeSandbox: 'Resume (approval_policy=never)',
+  codexVerdict: 'Codex enforces its own sandbox. Fleet has no per-tool verdicts.', ruleAllowed: 'Passed tool policy', ruleDenied: 'Blocked by policy',
+  history: 'Historical report', runTime: 'Run time', totalTime: 'Total elapsed', noProgress: 'No progress yet for this run',
   panel: 'Agent Fleet', title: 'Agent Fleet',
   refresh: 'Refresh', loading: 'Loading…', empty: 'No tickets need attention', emptyAll: 'No matching tickets',
   noTickets: 'No tickets yet', dispatchHelp: 'How to dispatch', dispatchSteps: 'Describe the task in a conversation and ask the assistant to delegate it to Codex, Antigravity, or DeepSeek. The ticket will appear here.',
@@ -167,7 +217,17 @@ const en: Record<keyof typeof zh, string> = {
   backToTickets: 'Back to tickets', selectTicket: 'Select a ticket from the list', tickets: 'Tickets', detail: 'Ticket details',
   loadError: 'Could not load ticket data.', noReport: 'No report yet', report: 'Report', audit: 'Audit', trace: 'Trace',
   reportRun: 'Generation {generation} · Run {runId}', error: 'Error',
-  noEvents: 'No events yet', cancel: 'Cancel ticket', cancelling: 'Cancelling…', cancelError: 'Could not cancel the ticket.',
+  noEvents: 'No events yet', cancel: 'Cancel ticket', cancelling: 'Cancelling…', cancelError: 'Cancellation failed. Refresh to check the run.',
+  cancelConflict: 'The run or request changed. Confirm the current run before cancelling.',
+  cancelRejected: 'Cancellation did not take effect. Refresh to see if the run has stopped or is stopping.',
+  cancelUnavailable: 'This scheduler cannot cancel the run. Wait for it to stop or check the original host.',
+  worktreeBusy: 'A run in this worktree may still be active. Wait for it to finish or check the related ticket.',
+  noRecoveryRun: 'No run can be rechecked automatically. Review the report, run status and configuration.',
+  recheckConflict: 'Refresh and confirm that the previous run still needs a recheck.',
+  recheckEnqueueFailed: 'Queueing failed after recheck. Refresh and retry the failed ticket.',
+  recheckBlocked: 'Recheck after the previous run stops.', recheckQueued: 'Queued again.',
+  operationError: 'Server operation failed. Refresh to check the result before retrying.',
+  accessError: 'Reopen Fleet from the local host page.', ticketMissing: 'Ticket unavailable. Refresh the list.',
   queued: 'Queued', running: 'Running', waiting: 'Waiting', ready: 'Ready', blocked: 'Blocked',
   open: 'In progress', progress: 'Progress', waitingInput: 'Waiting for follow-up input',
   appendInput: 'Add instructions and continue', input: 'Follow-up instructions', continuing: 'Submitting…',
@@ -186,11 +246,17 @@ const en: Record<keyof typeof zh, string> = {
   healthProbeFailed: '{kind} unavailable. Check the CLI.', healthNoSession: 'ds unavailable. Check the host session service.',
   healthCircuit: '{kind} dispatch paused. Check model settings and connectivity.', healthCircuitUntil: 'Dispatch paused until {until}',
   healthQueue: 'Longest wait {wait}. View in-progress tickets.', healthFailure: 'Recent failure · {title}',
-  healthDelivery: '{count} notices awaiting delivery',
   healthDeliveryStuck: '{count} notices still awaiting delivery after at least 3 failures',
   healthDeliveryDropped: '{count} notices will no longer be delivered',
   delivery: 'Result delivery', deliveryPending: 'Pending', deliverySending: 'Sending',
-  deliveryDelivered: 'Delivered', deliveryDropped: 'Delivery stopped',
+  deliveryIssues: 'Delivery issues', deliveryNext: 'Next retry', deliveryReason: 'Stopped because',
+  deliveryWithdrawn: 'Notice withdrawn', deliverySessionGone: 'Session missing or deleted', deliveryWorker: 'Cannot deliver to a child session',
+  deliveryExhausted: 'Automatic retries exhausted',
+  deliveryRetry: 'Retry delivery now', deliveryQueued: 'Queued again. Check delivery status.',
+  deliveryConflict: 'This notice expired, is being sent or cannot be retried. Refresh or copy the current summary.',
+  deliveryError: 'Retry failed. Refresh the delivery status before trying again.', copySummary: 'Copy current summary',
+  copySummaryError: 'Copy failed. Select and copy the report summary manually.',
+  deliveryDelivered: 'Delivered (accepted by host)', deliveryDropped: 'Delivery stopped',
   deliveryAttempts: '{count} recorded failures', deliveryLastError: 'Last error',
   controlLoadError: 'Could not load dispatch controls.',
   controlSaveError: 'Could not update dispatch controls.', invalidLimits: 'Limits must be whole numbers of at least 1.',
@@ -234,10 +300,10 @@ const en: Record<keyof typeof zh, string> = {
   promptConflict: 'Prompt settings changed in another window. Review your draft before using the latest revision.',
   promptUseRevision: 'Use latest revision', promptOverrideError: 'Enter nonblank text of up to {max} characters.',
   promptTeamError: 'Team notes can contain up to {max} characters.',
-  all: 'All', filterState: 'State', filterKind: 'Executor', search: 'Search titles or summaries', pageSize: 'Tickets per page',
+  all: 'All', filterState: 'State', filterKind: 'Executor', search: 'Search #ID, title or summary', pageSize: 'Tickets per page',
   needs: 'Needs attention', attention: 'Needs answer', failedUnreviewed: 'Needs review',
   readyUnreviewed: 'Unread', blockedLegacy: 'Needs investigation',
-  missingQuestion: 'Missing question', answerLabel: 'Your answer', answerAction: 'Answer and continue',
+  answerLabel: 'Your answer', answerAction: 'Answer and continue',
   answerConflict: 'The question was handled or withdrawn, or the answer conflicts. Refresh to see the current state.',
   answerError: 'Could not submit the answer. You can retry.',
   answerSaved: 'Answer submitted. Generation {generation} was queued.', generation: 'Generation {generation}',
@@ -272,11 +338,11 @@ type T = TranslateNS<typeof ns>
 type TicketList = ReturnType<FleetRuntime['status']>
 type TicketRow = TicketList['tickets'][number]
 type TicketDetailData = NonNullable<ReturnType<FleetRuntime['detail']>>
-type TicketActionBody = AnswerRequest | RetryRequest | AppendInputRequest | { reportId: string }
+type TicketActionBody = AnswerRequest | (RetryRequest & { overrides?: RetryModel }) | AppendInputRequest | { reportId: string } | { runKey: string }
 type ControlView = ReturnType<FleetRuntime['control']>
 
 class FleetHttpError extends Error {
-  constructor(readonly status: number, readonly code?: string) { super(`Fleet HTTP ${status}`) }
+  constructor(readonly status: number, readonly code?: string, readonly reason?: string) { super(`Fleet HTTP ${status}`) }
 }
 
 async function request<T>(path: string, signal: AbortSignal, method = 'GET',
@@ -287,8 +353,11 @@ async function request<T>(path: string, signal: AbortSignal, method = 'GET',
   if (body !== undefined) headers['content-type'] = 'application/json'
   const response = await fetch(path, { method, signal, headers, body: JSON.stringify(body) })
   if (!response.ok) {
-    const payload = response.status === 409 ? await response.json().catch(() => undefined) : undefined
-    throw new FleetHttpError(response.status, typeof payload?.error === 'string' ? payload.error : undefined)
+    const payload = await response.json().catch(() => undefined)
+    const code = payload?.code ?? payload?.error
+    const reason = code === 'recheck_conflict' ? payload.reason ?? payload.error : undefined
+    throw new FleetHttpError(response.status, typeof code === 'string' && /^[a-z_]+$/.test(code) ? code : undefined,
+      typeof reason === 'string' ? reason : undefined)
   }
   return response.json() as Promise<T>
 }
@@ -503,12 +572,34 @@ function SavedNotice({ saved, t }: { saved: boolean; t: T }) {
   </span>
 }
 
+function DispatchLoad({ t, data: { load, pressure, limits } }: { t: T; data: ControlView }) {
+  if (!pressure) return null
+  const { reasons, backoff, remaining, circuit } = pressure
+  const queue = [
+    [t('queuePaused'), reasons.paused], [t('queueCatalog'), reasons.catalog], [t('queueGlobal'), reasons.global],
+    ...kinds.map(kind => [t('queuePool', { kind }), reasons[kind]]), [t('queueDispatch'), reasons.dispatch],
+  ]
+  return <div className="fleet-wrap">
+    <p>{t('slots', { used: load.active, limit: limits.maxConcurrent, free: remaining })}
+      {' · '}{kinds.map(kind => `${kind} ${load.byKind[kind]}/${limits.pools[kind]}`).join(' · ')}</p>
+    <p>{t('queueCounts', { queued: load.queued, backoff: backoff.reduce((sum, item) => sum + item.count, 0) })}
+      {queue.filter(([, count]) => count).map(([label, count]) => ` · ${label} ×${count}`)}
+      {backoff.map(({ code, count }) => ` · ${t('transient')} ${code} ×${count}`)}</p>
+    {kinds.map(kind => circuit[kind].open && <p key={kind}>{kind} · {t('healthCircuitUntil', {
+      until: new Date(circuit[kind].until!).toLocaleString(),
+    })}</p>)}
+    <p className="fleet-muted">{t('limitsHint')}</p>
+    <p className="fleet-muted">{t('backoffHint')}</p>
+  </div>
+}
+
 function DispatchSettings({ t, control }: { t: T; control: ReturnType<typeof useDispatchControl> }) {
   const { data, error, draft, setDraft, saving, saveError, setSaveError, saved, save } = control
   const paused = data?.paused
   const pauseLabel = t(paused ? 'resumeDispatch' : 'pauseDispatch')
   return <section className="fleet-settings-section">
     <h2>{t('dispatchControl')}</h2>
+    {data && <DispatchLoad t={t} data={data} />}
     {error && <p className="fleet-error" role="alert">{t('controlLoadError')}</p>}
     {!data && !error && <p role="status">{t('loading')}</p>}
     {saveError === 'pause' && <p className="fleet-error" role="alert">{t('controlSaveError')}</p>}
@@ -665,6 +756,9 @@ function ModelFields({ t, settings, draft, inherited, hasEffort, invalid, edit, 
   const effort = draft?.effort ?? settings?.effort ?? ''
   const effectiveModel = model.trim() || inherited.model
   const efforts = modelEfforts(catalog, effectiveModel)
+  const unknown = !effectiveModel ? 'noModelId' : !catalog?.length ? 'noCatalogData'
+    : !catalog.some(entry => entry.id === effectiveModel) ? 'noCatalogModel'
+    : !catalogEfforts(catalog, effectiveModel) ? 'noCatalogEffort' : null
   const conflict = hasEffort && modelDraftConflict(catalog, inherited, settings, draft)
   const inheritUnavailable = modelDraftConflict(catalog, inherited, settings, { ...draft, effort: '' })
   const inheritLabel = inheritUnavailable ? 'modelEffortInheritUnavailable'
@@ -696,6 +790,7 @@ function ModelFields({ t, settings, draft, inherited, hasEffort, invalid, edit, 
         <option value="">{inherited.effort ? t(inheritLabel, { value: inherited.effort }) : t('modelDefault')}</option>
         {efforts.map((choice) => <option key={choice} value={choice}>{choice}</option>)}
       </select>
+      {unknown && <small className="fleet-muted">{t(unknown)}</small>}
       {conflict ? <p id={`${id}-effort-note`} className="fleet-error" role="alert">{t('modelEffortConflict', {
         model: conflict.model, value: conflict.effort, choices: conflict.choices.join(', '),
       })}</p> : adjustmentNotice && <p id={`${id}-effort-note`} className="fleet-muted" role="status">
@@ -710,8 +805,13 @@ function CatalogStatusNote({ t, status }: { t: T; status?: CatalogSourceStatus }
   const label = status.state === 'ok' ? 'catalogOk' : status.state === 'stale' ? 'catalogStale' : 'catalogError'
   const updated = status.updatedAt === null ? undefined
     : t('catalogUpdatedAt', { time: new Date(status.updatedAt).toLocaleString() })
-  return <small className="fleet-catalog-status" data-stale={status.state !== 'ok' || undefined}
-    title={[updated, status.error].filter(Boolean).join(' · ') || undefined}>{t(label)}</small>
+  return <small className="fleet-catalog-status fleet-wrap" data-stale={status.state !== 'ok' || undefined}>
+    {[t(label), updated, status.error].filter(Boolean).join(' · ')}
+  </small>
+}
+
+function httpCode(cause: unknown) {
+  return cause instanceof FleetHttpError ? cause.code ?? `HTTP ${cause.status}` : 'network_error'
 }
 
 function ModelSettingsGroup({ t, kind, data, replaceData }: {
@@ -726,12 +826,16 @@ function ModelSettingsGroup({ t, kind, data, replaceData }: {
   const settings = data.settings[kind]
   const defaults = data.defaults[kind]
   const hasEffort = 'effort' in defaults
+  const [code, setCode] = useState<string>()
   const revisionConflict = error === 'modelsConflict' || error === 'modelsReloadError'
   const conflict = hasEffort && modelDraftConflict(data.catalog?.[kind], defaults, settings, draft?.fields)
 
   function edit(changes: ModelDraft) {
     setDraft((current) => ({ revision: current?.revision ?? data.revision, fields: { ...current?.fields, ...changes } }))
-    if (!revisionConflict) setError(undefined)
+    if (!revisionConflict) {
+      setCode(undefined)
+      setError(undefined)
+    }
   }
 
   async function update(changes?: NonNullable<ModelSettingsUpdate[AgentKind]> | null) {
@@ -753,6 +857,7 @@ function ModelSettingsGroup({ t, kind, data, replaceData }: {
       }
     } catch (cause) {
       if (controller.signal.aborted) return
+      setCode(httpCode(cause))
       if (changes === undefined) setError('modelsReloadError')
       else if (cause instanceof FleetHttpError && cause.status === 409) setError('modelsConflict')
       else setError('modelsSaveError')
@@ -775,7 +880,7 @@ function ModelSettingsGroup({ t, kind, data, replaceData }: {
       <ModelFields t={t} settings={settings} draft={draft?.fields} inherited={defaults} hasEffort={hasEffort}
         catalog={data.catalog?.[kind]} suggestions={data.suggestions?.[kind]}
         invalid={error === 'modelLengthError' ? 'model' : error === 'effortError' ? 'effort' : undefined} edit={edit} />
-      {error && <p className="fleet-error" role="alert">{error === 'modelLengthError' ? t(error, { max: String(maxModelLength) }) : t(error)}</p>}
+      {error && <p className="fleet-error" role="alert">{error === 'modelLengthError' ? t(error, { max: String(maxModelLength) }) : t(error)} {code}</p>}
       <div className="fleet-form-actions">
         <button className="fleet-primary" type="submit" disabled={!draft || revisionConflict || !!conflict}>{t('judgeSave')}</button>
         <button type="button" disabled={revisionConflict || (!settings && !draft)}
@@ -815,6 +920,7 @@ function SessionModelSettingsControl({ t, sessionId, revision }: { t: T; session
     opened ? `${sessionModelsApi}?${query}` : undefined, revision, true,
   )
   const [draft, setDraft] = useState<{ revision: number; groups: SessionModelDraft }>()
+  const [code, setCode] = useState<string>()
   const [saveError, setSaveError] = useState<'sessionModelsConflict' | 'modelsReloadError' | 'sessionModelsSaveError' | 'modelLengthError' | 'effortError'>()
   const [invalidKind, setInvalidKind] = useState<AgentKind>()
   const [saving, setSaving] = useState(false)
@@ -828,7 +934,10 @@ function SessionModelSettingsControl({ t, sessionId, revision }: { t: T; session
       revision: current?.revision ?? data.revision,
       groups: { ...current?.groups, [kind]: { ...current?.groups[kind], ...changes } },
     }))
-    if (!conflict) setSaveError(undefined)
+    if (!conflict) {
+      setCode(undefined)
+      setSaveError(undefined)
+    }
     setInvalidKind(undefined)
   }
 
@@ -853,6 +962,7 @@ function SessionModelSettingsControl({ t, sessionId, revision }: { t: T; session
       }
     } catch (cause) {
       if (controller.signal.aborted) return
+      setCode(httpCode(cause))
       if (changes === undefined) setSaveError('modelsReloadError')
       else if (cause instanceof FleetHttpError && cause.status === 409) setSaveError('sessionModelsConflict')
       else setSaveError('sessionModelsSaveError')
@@ -898,7 +1008,7 @@ function SessionModelSettingsControl({ t, sessionId, revision }: { t: T; session
           </fieldset>)}
       </div>
       {saveError && <p className="fleet-error" role="alert">{saveError === 'modelLengthError'
-        ? t(saveError, { max: String(maxModelLength) }) : t(saveError)}</p>}
+        ? t(saveError, { max: String(maxModelLength) }) : t(saveError)} {code}</p>}
       <div className="fleet-form-actions">
         <button className="fleet-primary" type="submit" disabled={!draft || saving || conflict || incompatibleDraft}>{t('judgeSave')}</button>
         <button type="button" disabled={saving || conflict || (!draft && !Object.keys(data.settings).length)}
@@ -1044,7 +1154,7 @@ function reportRunLabel(t: T, { generation, runId }: { generation: number | null
   return t('reportRun', { generation: generation == null ? t('unknownVersion') : String(generation), runId: runId ?? t('unknownVersion') })
 }
 
-function ReportCard({ report, t }: { report: TicketDetailData['report']; t: T }) {
+function ReportCard({ report, t, historical }: { report: TicketDetailData['report']; t: T; historical?: boolean }) {
   const [copyResult, setCopyResult] = useState<'copied' | 'copyError'>()
 
   async function copyPath(path: string) {
@@ -1061,7 +1171,7 @@ function ReportCard({ report, t }: { report: TicketDetailData['report']; t: T })
       <h3>{t('report')}</h3>
       {report ? <>
         <p className="fleet-muted fleet-wrap">{reportRunLabel(t, report)}</p>
-        <p className="fleet-wrap">{report.summary}</p>
+        {historical && <p className="fleet-wrap">{report.summary}</p>}
       </> : <p className="fleet-muted">{t('noReport')}</p>}
     </div>
     {report && <>
@@ -1093,7 +1203,7 @@ function ReportCard({ report, t }: { report: TicketDetailData['report']; t: T })
           {copyResult && t(copyResult)}
         </div>
       </section>}
-      {report.next && <section className="fleet-report-section"><h4>{t('next')}</h4><p className="fleet-wrap">{report.next}</p></section>}
+      {historical && report.next && <section className="fleet-report-section"><h4>{t('next')}</h4><p className="fleet-wrap">{report.next}</p></section>}
       <details className="fleet-raw-report">
         <summary><Icon name="chevron" />{t('reportJson')}</summary>
         <pre className="fleet-wrap">{JSON.stringify(report, null, 2)}</pre>
@@ -1109,9 +1219,6 @@ function Events({ title, count, t, children }: { title: string; count: number; t
   </details>
 }
 
-type TicketAction = 'cancel' | 'answer' | 'read' | 'retry' | 'input' | 'recheck'
-type TicketActionError = 'cancelError' | 'answerConflict' | 'answerError' | 'readError' | 'readConflict' |
-  'continuationConflict' | 'continuationError' | 'recheckError'
 type QueuedNotice = { generation: number; continuation: boolean }
 
 const deliveryLabels = {
@@ -1119,7 +1226,7 @@ const deliveryLabels = {
 } as const
 
 function AnswerCard({ attention, answer, saving, actionError, onEdit, onSubmit, t }: {
-  attention: PendingAttention; answer: string; saving: boolean; actionError?: TicketActionError
+  attention: PendingAttention; answer: string; saving: boolean; actionError?: string
   onEdit: (answer: string) => void; onSubmit: () => void; t: T
 }) {
   return <form className="fleet-question" data-tone="warning" onSubmit={(event) => {
@@ -1142,25 +1249,94 @@ function AnswerCard({ attention, answer, saving, actionError, onEdit, onSubmit, 
           }
         }} />
     </label>
-    <div className="fleet-error" aria-live="polite">{actionError && t(actionError)}</div>
+    <div className="fleet-error" aria-live="polite">{actionError}</div>
     <div className="fleet-form-actions">
       <button className="fleet-primary" type="submit" disabled={saving || !answer.trim()}>{t('answerAction')}</button>
     </div>
   </form>
 }
 
+function RetryModelForm({ t, kind, config, disabled, submit }: {
+  t: T; kind: AgentKind; config: NonNullable<TicketDetailData['retryModel']>; disabled: boolean
+  submit: (overrides: RetryModel) => void
+}) {
+  const { settings, inherited, catalog, status } = config
+  const [draft, setDraft] = useState<ModelDraft>({ model: settings.model ?? '', effort: settings.effort ?? '' })
+  const [open, setOpen] = useState(() => !!modelDraftConflict(catalog, inherited, settings))
+  const { changes, invalid } = parseModelDraft(kind, draft)
+  const overrides = changes && { model: changes.model ?? null, effort: changes.effort }
+  const conflict = kind !== 'agy' && modelDraftConflict(catalog, inherited, settings, draft)
+  return <details className="fleet-follow-up" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{t('retryModel')}</summary>
+    <form onSubmit={event => {
+      event.preventDefault()
+      if (overrides && !conflict && !disabled) submit(overrides)
+    }}>
+      <fieldset className="fleet-fields fleet-model-group" disabled={disabled}>
+        <legend>{kind}</legend>
+        <CatalogStatusNote t={t} status={status} />
+        <ModelFields t={t} draft={draft} inherited={inherited} catalog={catalog} hasEffort={kind !== 'agy'}
+          invalid={invalid} edit={changes => setDraft({ ...draft, ...changes })} />
+        {overrides && <p className="fleet-wrap">{t('nextConfig')} · {executionConfigLabel(t, retryPreview(inherited, overrides))}</p>}
+        <div className="fleet-form-actions">
+          <button type="button" onClick={() => setDraft({ model: '', effort: '' })}>{t('clearOverride')}</button>
+          <button type="submit" className="fleet-primary" disabled={!overrides || !!conflict}>{t('retryModel')}</button>
+        </div>
+      </fieldset>
+    </form>
+  </details>
+}
+
+function PermissionSummary({ t, data: { ticket, permissions } }: { t: T; data: TicketDetailData }) {
+  const [selected, setSelected] = useState<number>()
+  const generation = selected ?? ticket.generation
+  const run = permissions.find(entry => entry.generation === generation)
+  const snapshot = run?.snapshot
+  const verdict = run?.verdict
+  const scope = snapshot?.writeScope ?? (generation === ticket.generation ? ticket.writeScope : undefined)
+  const roots = snapshot?.temporaryRoots
+  const mode = snapshot?.codexMode
+  const modeLabels = { 'auto-review': 'autoReview', explicit: 'explicitSandbox', resume: 'resumeSandbox' } as const
+  return <section className="fleet-report">
+    <div className="fleet-report-summary fleet-wrap">
+      <h3>{t('permissions')}</h3>
+      <label className="fleet-field">{t('clusterGeneration')}
+        <select value={generation} onChange={event => {
+          const value = Number(event.currentTarget.value)
+          setSelected(value === ticket.generation ? undefined : value)
+        }}>
+          {[...new Set([ticket.generation, ...permissions.map(entry => entry.generation)])].map(value =>
+            <option key={value} value={value}>{t('generation', { generation: String(value) })}</option>)}
+        </select>
+      </label>
+      <p>{run?.kind ?? ticket.kind} · {t('scope')} · {scope ? t(scope === 'read-only' ? 'readOnly' : 'writable') : t('noExecutionConfig')}</p>
+      <p>{t('sandbox')} · {snapshot?.sandbox === 'tool-policy' ? t('toolPolicy') : snapshot?.sandbox ?? t('noExecutionConfig')}
+        {mode && ` · Codex ${t(modeLabels[mode])}`}</p>
+      <p>{t('tempRoots')} · {roots === null ? t('executorManaged') : roots ? roots.join(' · ') || t('noWrites') : t('noExecutionConfig')}</p>
+      <p>{t('delegateRevision')} · {ticket.policyRevision ?? t('unknownRevision')}
+        {' · '}{t('judgeRevision')} · {snapshot?.judgeRevision ?? t('unknownRevision')}</p>
+      <p>{t('latestVerdict')} · {verdict ? <>
+        {verdict.tier} · {verdict.tool} · <strong>{t(verdict.decision)}</strong>
+        {verdict.revision != null && ` · ${t('promptRevision', { revision: String(verdict.revision) })}`}
+        {verdict.tier === 'L0' && ` · ${t(verdict.decision === 'allow' ? 'ruleAllowed' : 'ruleDenied')}`}
+        {' · '}{verdict.reason === 'stale_verdict' ? t('staleVerdict') : verdict.reason}
+      </> : t(mode ? 'codexVerdict' : 'noVerdict')}</p>
+    </div>
+  </section>
+}
+
 function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
-  row: TicketRow; t: T; onChange: (notice?: QueuedNotice) => void; revision: number; visibleOnly?: boolean
+  row: TicketRow; t: T; onChange: (notice?: QueuedNotice, keepDetail?: boolean) => void; revision: number; visibleOnly?: boolean
 }) {
   const path = `${api}/${encodeURIComponent(row.id)}`
   const { data, error, refresh } = usePolling<TicketDetailData>(path, revision, visibleOnly)
   const [saving, setSaving] = useState<TicketAction>()
-  const [actionError, setActionError] = useState<TicketActionError>()
+  const [feedback, setFeedback] = useState<{ action: TicketAction; text: string; error?: boolean }>()
   const [draft, setDraft] = useState<{ attentionId: string; answer: string }>()
   const [inputDraft, setInputDraft] = useState<{ generation: number; text: string }>()
   const [continuedGeneration, setContinuedGeneration] = useState<number>()
   const lastAnswer = useRef<AnswerRequest | undefined>(undefined)
-  const lastContinuation = useRef<{ action: 'retry' | 'input'; generation: number; requestId: string; text?: string } | undefined>(undefined)
+  const lastContinuation = useRef<{ action: 'retry' | 'input'; generation: number; requestId: string; payload: string } | undefined>(undefined)
   const pending = useRef<AbortController | undefined>(undefined)
   useEffect(() => () => { pending.current?.abort() }, [])
 
@@ -1169,28 +1345,28 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
     const controller = new AbortController()
     pending.current = controller
     setSaving(action)
-    setActionError(undefined)
+    setFeedback(undefined)
     const continuation = action === 'retry' || action === 'input'
     try {
-      const result = await request<{ generation?: number }>(`${path}/${action}`, controller.signal, 'POST', body)
+      const result = await request<{
+        generation?: number; cancelled?: boolean; state?: string; reason?: string
+      }>(`${path}/${action}`, controller.signal, 'POST', body)
       if (!controller.signal.aborted) {
+        const outcome = ticketOutcome(action, result)
+        if (outcome) setFeedback({ action, text: [result.reason, t(outcome)].filter(Boolean).join(' ') })
         if (action === 'answer') setDraft(undefined)
         if (continuation) {
           setInputDraft(undefined)
           setContinuedGeneration(result.generation)
         }
-        onChange(result.generation === undefined ? undefined : { generation: result.generation, continuation })
+        onChange(result.generation === undefined ? undefined : { generation: result.generation, continuation }, !!outcome)
       }
     } catch (error) {
       if (!controller.signal.aborted) {
-        const conflict = error instanceof FleetHttpError && error.status === 409
-        if (action === 'answer') setActionError(conflict ? 'answerConflict' : 'answerError')
-        else if (continuation) setActionError(conflict ? 'continuationConflict' : 'continuationError')
-        else if (action === 'recheck') setActionError(conflict ? 'continuationConflict' : 'recheckError')
-        else if (action === 'read') {
-          setActionError(conflict ? 'readConflict' : 'readError')
-          if (conflict) onChange()
-        } else setActionError('cancelError')
+        const http = error instanceof FleetHttpError ? error : undefined
+        const hint = ticketError(action, http?.status, http?.code)
+        setFeedback({ action, error: true, text: [action === 'retry' ? httpCode(error) : http?.code, http?.reason, t(hint)].filter(Boolean).join(' · ') })
+        if (http?.status === 409 || http?.code === 'recheck_enqueue_failed') onChange(undefined, true)
       }
     } finally {
       pending.current = undefined
@@ -1199,7 +1375,7 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
   }
 
   function submitAnswer() {
-    if (pending.current || !attention || !answer.trim()) return
+    if (pending.current || disabled || !attention || !answer.trim()) return
     const previous = lastAnswer.current
     const requestId = previous?.attentionId === attention.attentionId && previous.answer === answer
       ? previous.requestId : crypto.randomUUID()
@@ -1208,30 +1384,52 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
     void mutate('answer', body)
   }
 
-  function submitContinuation(action: 'retry' | 'input', text?: string) {
+  function submitContinuation(action: 'retry' | 'input', text?: string, overrides?: RetryModel) {
     if (pending.current || continuationDisabled || !data) return
     if (action === 'input' && (!text?.trim() || text.length > maxInputLength)) return
     const { generation } = data.ticket
     const previous = lastContinuation.current
-    const requestId = previous?.action === action && previous.generation === generation && previous.text === text
+    const payload = JSON.stringify({ text, overrides })
+    const requestId = previous?.action === action && previous.generation === generation && previous.payload === payload
       ? previous.requestId : crypto.randomUUID()
-    lastContinuation.current = { action, generation, requestId, text }
-    void mutate(action, text === undefined ? { requestId } : { requestId, text })
+    lastContinuation.current = { action, generation, requestId, payload }
+    void mutate(action, { ...expectedRun, requestId, text, overrides })
   }
 
-  const latestState = data?.ticket.state ?? row.state
+  const current = data?.ticket ?? row
+  const expectedRun = { expectedGeneration: current.generation, expectedRunId: current.currentRunId ?? null }
+  const latestState = current.state
   const attention = latestState === 'blocked' ? data?.attention : undefined
   const stage = data && latestState === 'blocked'
     ? attention ? 'attention' : 'blockedLegacy'
     : latestState === row.state ? row.stage : null
   const answer = draft && draft.attentionId === attention?.attentionId ? draft.answer : ''
-  const canCancel = latestState === 'queued' || latestState === 'running'
+  const action = data?.action
+  const disabled = !!saving || !!action?.disabledReason
   const reportIdToRead = latestState === 'ready' && stage === 'readyUnreviewed' ? data?.reportId : undefined
-  const canRecheck = latestState === 'blocked' && !attention && !!data?.ticket.currentRunId
-  const canAppend = latestState === 'waiting' || latestState === 'ready' || (latestState === 'blocked' && !attention)
   const input = inputDraft && inputDraft.generation === data?.ticket.generation ? inputDraft.text : ''
-  const continuationDisabled = !!saving || (continuedGeneration !== undefined && (data?.ticket.generation ?? -1) < continuedGeneration)
-  const continuationError = actionError === 'continuationConflict' || actionError === 'continuationError'
+  const continuationDisabled = disabled || (continuedGeneration !== undefined && (data?.ticket.generation ?? -1) < continuedGeneration)
+
+  const delivery = data?.delivery
+  const historical = data && historicalReport(current, data.report)
+  const summary = historical ? undefined : data?.report?.summary
+  const stopReason = delivery?.lastError === 'withdrawn' ? 'deliveryWithdrawn'
+    : delivery?.lastError === 'session/worker' ? 'deliveryWorker'
+    : delivery?.lastError === 'session/deleted' || delivery?.lastError === 'session/not-found' ? 'deliverySessionGone'
+    : 'deliveryExhausted'
+  const message = feedback && <p className={feedback.error ? 'fleet-error fleet-wrap' : 'fleet-wrap'} role="status">{feedback.text}</p>
+  const answerFeedback = attention && feedback?.action === 'answer'
+  const deliveryFeedback = delivery && feedback?.action === 'redeliver'
+
+  async function copySummary(summary: string) {
+    setFeedback(undefined)
+    try {
+      await navigator.clipboard.writeText(summary)
+      setFeedback({ action: 'redeliver', text: t('copied') })
+    } catch {
+      setFeedback({ action: 'redeliver', error: true, text: t('copySummaryError') })
+    }
+  }
 
   return <div className="fleet-detail-body">
     <header className="fleet-detail-header">
@@ -1246,8 +1444,8 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
           </div>
         </div>
       </div>
-      {(canCancel || saving === 'cancel') && <button className="fleet-danger-button" type="button"
-        onClick={() => void mutate('cancel')} disabled={!!saving}>
+      {action?.kind === 'cancel' && <button className="fleet-danger-button" type="button"
+        onClick={() => void mutate('cancel', { ...expectedRun, requestId: crypto.randomUUID() })} disabled={disabled}>
         {saving === 'cancel' ? t('cancelling') : t('cancel')}
       </button>}
       {reportIdToRead && <button type="button" disabled={!!saving} onClick={() => void mutate('read', { reportId: reportIdToRead })}>
@@ -1255,31 +1453,35 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
       </button>}
     </header>
     <div className="fleet-detail-content">
-      {actionError && (!attention || continuationError) && <p className="fleet-error" role="status">{t(actionError)}</p>}
+      {!answerFeedback && !deliveryFeedback && message}
+      {action?.disabledReason && <p className="fleet-missing" data-tone="warning">{t(action.disabledReason)}</p>}
       {error && <ErrorBanner t={t} onRetry={() => void refresh()} />}
       {!data && !error && <p role="status">{t('loading')}</p>}
       {data && <>
         <div className="fleet-detail-context">
-          <span>{ticketModeLabel(data.ticket.mode, t)}</span>
-          {data.ticket.branch && <span>{t('branch')} <code>{data.ticket.branch}</code></span>}
           <span>{t('generation', { generation: String(data.ticket.generation) })}</span>
-          <p className="fleet-execution-config">{t('executionConfig')} · {data.executionConfig
-            ? executionConfigLabel(t, data.executionConfig) : t('noExecutionConfig')}</p>
-          {data.ticket.generation > 0 && <p className="fleet-prompt">{promptMetadataLabel(t, data)}</p>}
+          <span>{t('runTime')} {data.runElapsedMs == null ? '—' : elapsed(data.runElapsedMs)}</span>
+          <span>{t('totalTime')} {elapsed(data.elapsedMs)}</span>
         </div>
-        {data.ticket.kind === 'agy' && <p className="fleet-missing" data-tone="warning">{t('agyBoundary')}</p>}
-        {latestState === 'blocked' && !attention && <p className="fleet-missing" data-tone="neutral">{t('missingQuestion')}</p>}
-        {canRecheck && <div className="fleet-form-actions">
-          <button type="button" disabled={!!saving} onClick={() => void mutate('recheck')}>
+        {(latestState === 'running' || latestState === 'queued') && <p className="fleet-wrap">
+          {t('progress')} · {data.progressSummary || (latestState === 'queued' ? t('queued') : t('noProgress'))}
+        </p>}
+        {summary && <p className="fleet-wrap">{summary}</p>}
+        {!historical && data.report?.next && <p className="fleet-wrap">{t('next')} · {data.report.next}</p>}
+        {action?.kind === 'recheck' && <div className="fleet-form-actions">
+          <button type="button" disabled={disabled} onClick={() => void mutate('recheck')}>
             {saving === 'recheck' ? t('rechecking') : t('recheck')}
           </button>
         </div>}
-        {latestState === 'failed' && <div className="fleet-form-actions">
+        {action?.kind === 'retry' && <div className="fleet-form-actions">
           <button className="fleet-primary" type="button" disabled={continuationDisabled} onClick={() => submitContinuation('retry')}>
-            {saving === 'retry' ? t('continuing') : t('retry')}
+            {saving === 'retry' ? t('continuing') : t('retryUnchanged')}
           </button>
         </div>}
-        {canAppend && <form className="fleet-follow-up" data-tone={latestState === 'waiting' ? 'warning' : 'neutral'}
+        {action?.kind === 'retry' && data.retryModel && <RetryModelForm key={data.ticket.generation}
+          t={t} kind={data.ticket.kind} config={data.retryModel} disabled={continuationDisabled}
+          submit={overrides => submitContinuation('retry', undefined, overrides)} />}
+        {action?.kind === 'input' && <form className="fleet-follow-up" data-tone={latestState === 'waiting' ? 'warning' : 'neutral'}
           onSubmit={(event) => { event.preventDefault(); submitContinuation('input', input) }}>
           {latestState === 'waiting' && <p>{t('waitingInput')}</p>}
           <label className="fleet-field">
@@ -1293,21 +1495,40 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
             </button>
           </div>
         </form>}
-        {attention && <AnswerCard attention={attention} answer={answer} saving={!!saving} actionError={continuationError ? undefined : actionError}
+        {attention && <AnswerCard attention={attention} answer={answer} saving={disabled} actionError={answerFeedback ? feedback.text : undefined}
           onEdit={(text) => setDraft({ attentionId: attention.attentionId, answer: text })} onSubmit={submitAnswer} t={t} />}
-        {data.progressSummary !== undefined && <section className="fleet-report">
-          <div className="fleet-report-summary">
-            <h3>{t('progress')}</h3><p className="fleet-wrap">{data.progressSummary}</p>
-          </div>
-        </section>}
-        {(data.report || data.progressSummary === undefined) && <ReportCard report={data.report} t={t} />}
-        {data.delivery && <section className="fleet-report">
+        <div className="fleet-detail-context">
+          <code>#{row.id.slice(0, 8)}</code>
+          <span>{ticketModeLabel(data.ticket.mode, t)}</span>
+          {data.ticket.branch && <span>{t('branch')} <code>{data.ticket.branch}</code></span>}
+          <p className="fleet-execution-config">{t('executionConfig')} · {data.executionConfig
+            ? executionConfigLabel(t, data.executionConfig) : t('noExecutionConfig')}</p>
+          {data.promptVersion && <p className="fleet-prompt">{promptMetadataLabel(t, data)}</p>}
+        </div>
+        {data.ticket.kind === 'agy' && <p className="fleet-missing" data-tone="warning">{t('agyBoundary')}</p>}
+        {!historical && data.report && <ReportCard report={data.report} t={t} />}
+        {historical && data.report && <details className="fleet-events">
+          <summary>{t('history')} · {reportRunLabel(t, data.report)}</summary>
+          <ReportCard report={data.report} t={t} historical />
+        </details>}
+        {delivery && <section className="fleet-report">
           <div className="fleet-report-summary">
             <h3>{t('delivery')}</h3>
-            <p>{t(deliveryLabels[data.delivery.state])} · {t('deliveryAttempts', { count: data.delivery.attempts })}</p>
-            {data.delivery.lastError && <p className="fleet-wrap">{t('deliveryLastError')} · <code>{data.delivery.lastError}</code></p>}
+            <p>{t(deliveryLabels[delivery.state])} · {t('deliveryAttempts', { count: delivery.attempts })}</p>
+            {delivery.generation != null && <p>{t('generation', { generation: String(delivery.generation) })}</p>}
+            {delivery.state === 'pending' && <p>{t('deliveryNext')} · {time(delivery.nextAt)}</p>}
+            {delivery.lastError && <p className="fleet-wrap">
+              {delivery.state === 'dropped' ? `${t('deliveryReason')} · ${t(stopReason)}` : t('deliveryLastError')}
+              {' · '}<code>{delivery.lastError}</code>
+            </p>}
+            {delivery.canRetry ? <button type="button" disabled={!!saving}
+              onClick={() => void mutate('redeliver', { runKey: delivery.runKey })}>{t('deliveryRetry')}</button>
+              : delivery.state === 'dropped' && summary && <button type="button"
+                disabled={!!saving} onClick={() => void copySummary(summary)}>{t('copySummary')}</button>}
+            {deliveryFeedback && message}
           </div>
         </section>}
+        <PermissionSummary t={t} data={data} />
         <Events title={t('audit')} count={data.audit.length} t={t}>
           {data.audit.map((entry, index) => <li key={`${entry.createdAt}-${data.audit.length - index}`} className="fleet-wrap">
             {time(entry.createdAt)} · {entry.actor} · {entry.action}{entry.revision === 'unknown' && ` · ${t('unknownRevision')}`}{entry.detail && ` · ${entry.detail}`}
@@ -1359,7 +1580,10 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
   }
 
   function ticketOption(row: TicketRow) {
-    const { id, title, state, stage, elapsedMs, summary } = row
+    const { id, title, state, stage, elapsedMs, runElapsedMs, summary } = row
+    const next = stage === 'attention' ? t('answerAction') : state === 'failed' ? t('retry')
+      : state === 'waiting' ? t('appendInput') : state === 'blocked' ? t('recheck') : undefined
+    const description = [next, summary || (state === 'running' ? t('noProgress') : undefined)].filter(Boolean).join(' · ')
     const selected = selectedId === id
     return <div key={id} id={optionId(id)} role="option" aria-selected={selected} className="fleet-ticket"
       data-cursor={narrow && id === activeId || undefined}
@@ -1378,9 +1602,12 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, narrow, t }: {
         <span className={state === 'waiting' ? 'fleet-state fleet-pill' : 'fleet-state'} data-tone={stateTones[state]}>
           {t(state)}{row.fallbackFrom && <span className="fleet-fallback">{executorLabel(row)}</span>}
         </span>
-        <span className="fleet-elapsed">{elapsed(elapsedMs)}</span>
-        {summary && <span className="fleet-ticket-summary fleet-ellipsis" title={summary}>{summary}</span>}
+        <span>#{id.slice(0, 8)}</span>
+        <span>{t('clusterGeneration')} {row.generation}</span>
+        <span className="fleet-elapsed">{t('runTime')} {runElapsedMs == null ? '—' : elapsed(runElapsedMs)}</span>
+        <span className="fleet-elapsed">{t('totalTime')} {elapsed(elapsedMs)}</span>
       </div>
+      {description && <span className="fleet-ticket-summary fleet-ellipsis" title={description}>{description}</span>}
     </div>
   }
 
@@ -1449,12 +1676,11 @@ function HealthNotice({ health, t, onFilter }: {
           if (issue.failure.summary) label += ` · ${issue.failure.summary}`
           break
         case 'delivery':
-          label = issue.dropped > 0
-            ? t('healthDeliveryDropped', { count: issue.dropped }) : t('healthDelivery', { count: issue.pending })
-          title = issue.stuck > 0 ? `${label} · ${t('healthDeliveryStuck', { count: issue.stuck })}` : label
-          return <span key="delivery" className="fleet-health-issue" title={title}>
-            <span className="fleet-ellipsis">{label}</span>
-          </span>
+          label = [
+            issue.dropped > 0 && t('healthDeliveryDropped', { count: issue.dropped }),
+            issue.stuck > 0 && t('healthDeliveryStuck', { count: issue.stuck }),
+          ].filter(Boolean).join(' · ')
+          break
       }
       return <button key={'kind' in issue ? `${issue.type}-${issue.kind}` : issue.type} className="fleet-health-issue"
         type="button" title={title ?? label} onClick={() => onFilter(healthTicketFilters(issue))}>
@@ -1599,9 +1825,10 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
     setFilters((current) => ({ ...current, ...update }))
   }
 
-  function refresh(notice?: QueuedNotice) {
+  function refresh(notice?: QueuedNotice, keepDetail = false) {
     setQueuedNotice(notice)
-    if (notice?.continuation || mobileDetail) setContinuedRow(selectedRow)
+    if (keepDetail || notice?.continuation || mobileDetail) setContinuedRow(selectedRow)
+    if (keepDetail && filters.state === 'deliveryIssues') void refreshHealth()
     setRevision((value) => value + 1)
   }
 
@@ -1854,7 +2081,8 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
 }) {
   const { data, error, refresh } = usePolling<TicketDetailData>(
     ticketId ? `${api}/${encodeURIComponent(ticketId)}` : undefined, 0, true)
-  const report = data?.report
+  const historical = data && historicalReport(data.ticket, data.report)
+  const report = historical ? null : data?.report
   const recent = data ? [
     ...data.trace.slice(0, 5).map((event, index) => ({
       at: event.at, key: `trace-${event.at}-${index}`, label: t(event.event), detail: traceMetadata(event, t),
@@ -1865,12 +2093,14 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
     })),
   ].sort((a, b) => b.at - a.at).slice(0, 5) : []
   const ticket = data?.ticket
-  const end = ticket && (ticket.state === 'queued' || ticket.state === 'running' ? Date.now() : ticket.updatedAt)
+  const nextAction = data?.action && data.action.kind !== 'cancel'
+    ? data.action.disabledReason ?? (data.action.kind === 'input' ? 'appendInput'
+      : data.action.kind === 'answer' ? 'answerAction' : data.action.kind) : null
   const status = ticket ? clusterStatus({ state: ticket.state, stage: data?.attention ? 'attention' : null }) : undefined
-  const facts = ticket && end !== undefined ? [
-    { label: t('clusterExecutor'), value: `${agentLogos[ticket.kind].name} · ${clusterConfig(data.executionConfig, t('clusterInherited'))}` },
-    { label: t('clusterElapsed'), value: clusterElapsed(end - ticket.createdAt) },
+  const facts = ticket && data ? [
     { label: t('clusterGeneration'), value: String(ticket.generation) },
+    { label: t('runTime'), value: data.runElapsedMs == null ? '—' : clusterElapsed(data.runElapsedMs) },
+    { label: t('totalTime'), value: clusterElapsed(data.elapsedMs) },
     ...(ticket.fallbackFrom ? [{ label: t('clusterFallback'), value: agentLogos[ticket.fallbackFrom].name }] : []),
   ] : []
 
@@ -1882,7 +2112,7 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
       {ticketId && !data && !error && <div className="fleet-cluster-skeleton" role="status" aria-label={t('loading')}>
         <span /><span /><span />
       </div>}
-      {data && ticket && end !== undefined && <>
+      {data && ticket && <>
         <header className="fleet-cluster-detail-hero">
           <span className="fleet-cluster-avatar fleet-cluster-avatar-lg" data-kind={ticket.kind}
             data-running={ticket.state === 'running' || undefined} aria-hidden="true">
@@ -1903,6 +2133,19 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
             <span>{fact.label}</span><strong>{fact.value}</strong>
           </div>)}
         </div>
+        {(ticket.state === 'running' || ticket.state === 'queued') && <section className="fleet-cluster-card">
+          <h3>{t('progress')}</h3>
+          <p className="fleet-cluster-summary">{data.progressSummary || (ticket.state === 'queued' ? t('queued') : t('noProgress'))}</p>
+        </section>}
+        {(nextAction || report?.next) && <section className="fleet-cluster-card">
+          <h3>{t('next')}{nextAction && ` · ${t(nextAction)}`}</h3>
+          {data.attention && <p className="fleet-cluster-summary">{data.attention.question}</p>}
+          {report?.next && <p className="fleet-cluster-summary">{report.next}</p>}
+        </section>}
+        {historical && data.report && <details className="fleet-cluster-card">
+          <summary>{t('history')} · {reportRunLabel(t, data.report)}</summary>
+          <p className="fleet-cluster-summary">{data.report.summary}</p>
+        </details>}
         {report && <section className="fleet-cluster-card">
           <h3>{t('report')}</h3>
           <p className="fleet-muted fleet-wrap">{reportRunLabel(t, report)}</p>

@@ -96,7 +96,69 @@ function addReportRunIdentity(db: DatabaseSync): void {
   if (!columns.has('generation')) db.exec('ALTER TABLE reports ADD COLUMN generation INTEGER')
 }
 
-const migrations = [migrateUnversioned, addReportRunIdentity]
+function addDsTurn(db: DatabaseSync): void {
+  if (!db.prepare('PRAGMA table_info(runs)').all().some(({ name }) => name === 'ds_turn')) {
+    db.exec('ALTER TABLE runs ADD COLUMN ds_turn TEXT')
+  }
+}
+
+function addTicketBindings(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS cancellations (
+    request_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    cancelled INTEGER
+  )`)
+  const columns = new Set(db.prepare('PRAGMA table_info(deliveries)').all().map(({ name }) => name))
+  for (const [name, type] of Object.entries({ report_id: 'INTEGER', generation: 'INTEGER', attention_id: 'TEXT' })) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE deliveries ADD COLUMN ${name} ${type}`)
+  }
+  // Legacy keys identify the first report of a run. Queued keys used the generation before settlement.
+  db.exec(`UPDATE deliveries AS d SET (report_id, generation, attention_id) = (
+    SELECT r.id, r.generation, a.attention_id FROM reports r
+      JOIN runs ON runs.run_id = r.run_id
+      LEFT JOIN attention a ON a.run_id = r.run_id
+      WHERE r.ticket_id = d.ticket_id AND (d.run_key = r.run_id OR (runs.started_at IS NULL AND
+        d.run_key IN ('queued.' || d.ticket_id || '.' || r.generation, 'queued.' || d.ticket_id || '.' || (r.generation - 1))))
+      ORDER BY r.id LIMIT 1
+  ) WHERE report_id IS NULL`)
+}
+
+function addCheckpointAndUsage(db: DatabaseSync): void {
+  if (!db.prepare('PRAGMA table_info(tickets)').all().some(({ name }) => name === 'base_commit')) {
+    db.exec('ALTER TABLE tickets ADD COLUMN base_commit TEXT')
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS run_usage (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    source TEXT NOT NULL, seq INTEGER NOT NULL,
+    input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+    PRIMARY KEY (run_id, source, seq)
+  );
+  INSERT OR IGNORE INTO run_usage
+    SELECT r.run_id, 'executor', -1,
+      json_extract(payload, '$.usage.inputTokens'), json_extract(payload, '$.usage.outputTokens'),
+      coalesce(json_extract(payload, '$.usage.totalTokens'),
+        json_extract(payload, '$.usage.inputTokens') + json_extract(payload, '$.usage.outputTokens'))
+    FROM reports r JOIN runs ON runs.run_id = r.run_id AND runs.ticket_id = r.ticket_id
+    WHERE json_type(payload, '$.usage') = 'object' ORDER BY r.id DESC`)
+}
+
+function addRunContext(db: DatabaseSync): void {
+  for (const [table, column, type] of [
+    ['tickets', 'model_kind', 'TEXT'], ['inputs', 'retry_model', 'TEXT'],
+    ['runs', 'permissions', 'TEXT'], ['audit', 'generation', 'INTEGER'],
+  ]) {
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
+    }
+  }
+  // Older audit rows lack a generation. Only attribute them when a single run covers the timestamp.
+  db.exec(`UPDATE audit SET generation = (
+    SELECT min(generation) FROM runs WHERE ticket_id = audit.ticket_id
+      AND started_at <= audit.created_at AND (finished_at IS NULL OR finished_at >= audit.created_at)
+    HAVING count(*) = 1
+  ) WHERE generation IS NULL AND actor IN ('policy', 'judge', 'l3')`)
+}
+
+const migrations = [migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext]
 
 function version(db: DatabaseSync): number {
   const current = Number(db.prepare('PRAGMA user_version').get()?.user_version)

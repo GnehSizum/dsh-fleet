@@ -1,18 +1,26 @@
 # Web 预设验收
 
-验收环境为 dsh-fleet `0.21.0`、DSH `0.3.0-rc.1` 和 Node.js 24。三个根会话均使用独立 Web profile、Fleet 状态目录和随机 loopback 端口。
+适用于 dsh-fleet `0.21.1`、DSH `0.3.0-rc.1` 和 Node.js 24。根会话决定 Fleet 工具的调用方式，worker 使用自己绑定的预设。下表列出验收条件。
 
-| 预设 | 根会话 Fleet 工具 | PTC 投影 | DS worker |
-| --- | --- | --- | --- |
-| `standard` | 通过。六个原生 schema 均出现在首轮请求，`fleet_status({})` 的空工单结果回到模型 | 不适用 | 已有多轮真实宿主验证，本轮未重跑 |
-| `ptc` | 通过。首轮请求声明六个 Fleet SDK 绑定，`run_code` 调用 `fleet_status({})` 后空工单结果回到模型 | 通过 | 修复前真实模型调用复现外层 `run_code` 被拒。修复后隔离 Web fixture 验证了 worktree 内写入与越界拒绝，真实模型复验待授权 |
-| `minimal` | 通过。六个原生 schema 均出现在首轮请求，`fleet_status({})` 的空工单结果回到模型 | 不适用 | 未运行真实 worker。原生 `read`、`write` 和 `edit` 关闭，依赖这些能力的任务使用 `standard` |
+| 根会话预设 | 首轮请求与工具回传 | 新建 DS worker |
+| --- | --- | --- |
+| `standard` | 六个 Fleet 原生工具可用，直接调用 `fleet_status` | 优先使用具备读写能力的 `standard` |
+| `ptc` | 六个 Fleet SDK 绑定可用，通过 `run_code` 调用 `fleet_status` | 同样优先使用 `standard`，不要求出现 `run_code` |
+| `minimal` | 六个 Fleet 原生工具可用，文件工具 `read`、`write`、`edit` 关闭 | 跳过缺少读写能力的预设 |
 
-`0.1.30` 的真实 PTC worker 收到 `Tool scope could not be verified`。审计显示 Fleet 将外层 `run_code` 归为 `unknown_tool`。默认 PTC 运行时能调用 Node API，因此 Fleet worker 只接受 `return await tools.name({...})` 形式的一条已声明的 SDK 调用，参数须为 JSON 对象，程序级权限升级会被拒绝。实际的内层工具调用仍逐次经过 Fleet 策略。根会话使用 DSH 的常规 PTC 规则。自定义预设若关闭 Fleet 依赖的 `tools` 服务，或隔离了根会话所需的工具作用域，Fleet 工具不可用。
+每次新建 worker 都重新读取可用预设和插件组合。文档读取失败记为 `unknown`。优先选启用了 `tool-fs` 读写能力的 `standard`，其次选其他符合条件的原生预设。只有 PTC 可用时，采用受限 PTC 并记录原因。如果注册表中只有能力不足或无法核实的预设，停止创建。续跑沿用已有会话的实际预设，包括旧 PTC 会话。
 
-## 复现
+受限 PTC 仅接受 `return await tools.name({...})` 形式的单次已声明 SDK 调用，参数须为 JSON 对象。程序级权限升级会被拒绝，内层工具调用仍逐次经过 Fleet 策略。根会话遵循 DSH 的常规 PTC 规则。
 
-在源码目录完成 `pnpm build`，并把 `dsh` 放到 `PATH`。也可通过 `DSH_BIN` 指定 DSH CLI 的 Node 入口。
+## 无凭据验收
+
+在源码目录运行以下测试。它们使用模拟宿主，覆盖原生优先、仅 PTC、minimal、文档不可读、列表与文档更新、旧会话续跑，以及受限 PTC 内外两层策略。核查测试还验证本轮 prompt、真实结束事件和工作树绑定。
+
+```sh
+pnpm exec vitest run tests/ds-host.test.ts tests/ds.test.ts tests/scheduler.test.ts
+```
+
+要验证真实 Web 宿主的根会话，将 `dsh` 放在 `PATH`，或通过 `DSH_BIN` 指定 DSH CLI 的 Node 入口。
 
 ```sh
 pnpm build
@@ -21,13 +29,10 @@ for preset in standard ptc minimal; do
 done
 ```
 
-脚本默认在 `/tmp` 创建独立的 `DSH_HOME`，Fleet 状态放在其 `state` 子目录。可通过 `PROFILE_DIR` 和 `STATE_DIR` 分别指定空目录，避免跨验收复用状态。脚本在本地注册 fixture 适配器，校验工具调用 ID 和模型收到的 `{"tickets":[],"total":0}`，打印 `PRESET_ACCEPTANCE_PASSED <id>` 或 `PRESET_ACCEPTANCE_FAILED <id> <reason>`。Web 进程在完成或超时后退出，隔离目录保留用于排查。
+脚本默认在 `/tmp` 创建独立的 `DSH_HOME`，Fleet 状态放在其 `state` 子目录。可通过 `PROFILE_DIR` 和 `STATE_DIR` 分别指定空目录。脚本在本地注册 fixture 适配器，校验工具调用 ID 和模型收到的 `{"tickets":[],"total":0}`，打印 `PRESET_ACCEPTANCE_PASSED <id>` 或 `PRESET_ACCEPTANCE_FAILED <id> <reason>`。Web 进程在完成或超时后退出，隔离目录保留用于排查。
 
-真实模型验收使用已有的 DSH 登录，需有可用的 DeepSeek 账户及模型额度。给 `DSH_CREDENTIALS_FILE` 传入账户凭据文件的路径。脚本只把副本放进独立 profile，退出时移除副本。
+## 可选的真实模型验收
 
-```sh
-PRESET=ptc LIVE_DS=1 DSH_CREDENTIALS_FILE=/path/to/.credentials.yaml \
-  node tests/presets-acceptance.mjs
-```
+在已授权的独立环境中设置 `PRESET=ptc LIVE_DS=1`，运行 `node tests/presets-acceptance.mjs`。该模式需要可用的 DeepSeek 账户与额度。根会话通过 fixture 发出 `fleet_delegate`。默认预期 worker 为 `standard`，自定义环境可用 `WORKER_PRESET` 单独指定预期的 worker 预设。
 
-根会话发出的 `fleet_delegate` 由 fixture 固定，worker 通过真实 provider 执行。脚本验证工单为 `ready`、报告符合 schema、`ptc-worker.txt` 内容为 `ok`、worker 采用 PTC 预设，并在该工单审计中核对 `write` 或 `bash` 的允许记录。成功时输出 `PTC_WORKER_ACCEPTANCE_PASSED`，并附工单 ID、工具名和 `run_code` 调用证据。可识别的 provider 不可用会输出 `PTC_WORKER_ACCEPTANCE_SKIPPED` 及原因，其余失败输出 `PTC_WORKER_ACCEPTANCE_FAILED`。
+脚本检查工单为 `ready`、报告符合 schema、`ptc-worker.txt` 内容为 `ok`，并核对实际组合、`runs.ds_turn` 中的预设和本轮证据、策略审计及工具成功事件。原生 worker 应提供 `read` 和 `write`。仅在 worker 实际挂载 PTC 时，才要求受限回退原因、获准的 `run_code` 与内层派发证据。输出沿用 `PTC_WORKER_ACCEPTANCE` 前缀，成功详情分别列出 `root`、`worker`、`tool` 和 `run_code`。

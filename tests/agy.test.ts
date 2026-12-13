@@ -162,7 +162,7 @@ it.each(['load', 'resume', 'new'] as const)('uses %s to recover an ACP turn', as
       if (frame.method === `session/${via}`) {
         mock.send(mock.message('Historical message'), { id: frame.id, result: { sessionId: 'mock-session', models: {} } })
       } else {
-        mock.send({ id: frame.id, error: { code: -32602, message: 'Session unavailable' } })
+        mock.send({ id: frame.id, error: { code: -32602, message: 'Session not found' } })
       }
     } else if (frame.method === 'session/prompt') {
       mock.send(mock.message(text), { id: frame.id, result: { stopReason: 'end_turn' } })
@@ -180,7 +180,7 @@ it.each(['load', 'resume', 'new'] as const)('uses %s to recover an ACP turn', as
   expect(server.frames[1].params).toEqual({ sessionId: 'mock-session', cwd: dir, mcpServers: [] })
   if (via === 'new') {
     expect(fresh.frames.map(({ method }) => method)).toEqual(['initialize', 'session/new', 'session/set_model', 'session/prompt'])
-    expect(audit).toHaveBeenCalledWith(target.id, 'scheduler', 'resume_fallback', 'Session unavailable')
+    expect(audit).toHaveBeenCalledWith(target.id, 'scheduler', 'resume_fallback', 'Antigravity 不支持续跑或原会话不存在')
   } else {
     expect(server.frames.find(({ method }) => method === 'session/set_model')?.params)
       .toEqual({ sessionId: 'mock-session', modelId: model })
@@ -344,11 +344,12 @@ it('sends session/cancel and stores cancelled after ACP returns stopReason cance
 
 it('reports an ACP cancelled result when there is no local stop reason', async () => {
   const server = new MockAcpServer((frame, mock) => {
-    if (frame.method === 'session/prompt') mock.send({ id: frame.id, result: { stopReason: 'cancelled' } })
+    if (frame.method === 'session/prompt') mock.send({ id: frame.id, result: { stopReason: 'cancelled', usage: { totalTokens: 9 } } })
   })
   const result = await schedule(new AgyAdapter(store, () => server.transport)).enqueue(ticket('remote-cancel'))
   expect(result).toMatchObject({ ok: false, error: { code: 'cancelled' } })
   expect(store.getTicket('remote-cancel')?.state).toBe('cancelled')
+  expect(store.ticketUsage('remote-cancel')).toEqual({ inputTokens: null, outputTokens: null, totalTokens: 9 })
 })
 
 it('escalates a timed-out prompt from ACP cancel to SIGTERM and SIGKILL at five-second intervals', async () => {
@@ -498,4 +499,44 @@ it.each(['L2', 'L3'] as const)('rejects a stale %s allow through ACP request_per
   } }))
   const audit = store.listAudit(target.id, 10).find(({ action }) => action === 'stale_verdict')
   expect(JSON.parse(audit!.detail)).toMatchObject({ revision: 0, currentRevision: 1, tier, reasonCode: 'stale_verdict' })
+})
+
+const unsupported = { code: -32601, message: 'Method not found' }
+const missing = { code: -32602, message: 'Invalid params', data: { code: 'SESSION_NOT_FOUND' } }
+it.each([
+  [unsupported, unsupported, 'unsupported', 'unsupported', true],
+  [{ code: -32602, message: 'Session/load not supported' }, missing, 'unsupported', 'missing', true],
+  [{ code: -32603, message: 'Unknown session error' }, missing, 'unknown', 'missing', false],
+  [missing, unsupported, 'missing', 'unsupported', true],
+  [unsupported, { code: 503, message: 'Unavailable' }, 'unsupported', 'transient', false],
+  [{ code: -32000, message: 'ECONNRESET' }, missing, 'transient', 'missing', false],
+  [{ code: 403, message: 'Denied' }, unsupported, 'permission', 'unsupported', false],
+  [missing, { code: -32000, message: 'Access denied' }, 'missing', 'permission', false],
+  [{ code: -32602, message: 'Session unavailable' }, unsupported, 'unknown', 'unsupported', false],
+  [unsupported, { code: -32603, message: 'Unexpected failure' }, 'unsupported', 'unknown', false],
+  [{ code: 404, message: 'Not found' }, { code: -32602, message: 'Invalid params' }, 'unknown', 'unknown', false],
+] as const)('classifies load %j and resume %j before deciding to open another session', async (first, second, load, resume, fresh) => {
+  const target = ticket('classify')
+  const queued = store.updateTicket(target.id, { externalId: 'original' })
+  const methods: string[] = []
+  const transport = vi.fn(() => new MockAcpServer((frame, mock) => {
+    methods.push(frame.method!)
+    if (frame.method === 'session/prompt') {
+      mock.send(mock.message(text), { id: frame.id, result: { stopReason: 'end_turn' } })
+    } else {
+      mock.send({ id: frame.id, error: frame.method === 'session/load' ? first : second })
+    }
+  }).transport)
+  const result = await schedule(new AgyAdapter(store, transport)).enqueue(queued)
+  expect(store.listAudit(target.id, 10)).toContainEqual(expect.objectContaining({
+    action: 'resume_failed', detail: JSON.stringify({ load, resume }),
+  }))
+  expect(transport).toHaveBeenCalledTimes(fresh ? 2 : 1)
+  expect(result.ok).toBe(fresh)
+  if (!fresh) {
+    expect(methods).toEqual(['session/load', 'session/resume'])
+    expect(result).toMatchObject({ error: { code: 'agy_resume_failed', message: expect.stringContaining('重试') } })
+    expect(store.getTicket(target.id)).toMatchObject({ externalId: 'original', generation: 1, state: 'failed' })
+    expect(store.latestReport(target.id)?.summary).toContain('保留原会话')
+  }
 })

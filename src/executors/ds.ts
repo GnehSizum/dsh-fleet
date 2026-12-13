@@ -1,7 +1,7 @@
 import { redact } from '../app/redact.ts'
 import { reportContract } from '../app/prompt.ts'
 import { describeInvalidReport, parseFinalReport } from '../reports/parse.ts'
-import { failure, type AgentAdapter, type ProbeSpec, type RunProbe, type RunHandle, type RunResult, type StartSpec } from './adapter.ts'
+import { failure, type AgentAdapter, type ProbeDetails, type ProbeSpec, type RunProbe, type RunHandle, type RunResult, type StartSpec } from './adapter.ts'
 import { ProcessStop } from './process.ts'
 import type { ModelOptions } from '../model-settings.ts'
 
@@ -12,9 +12,9 @@ export class DsBindingError extends Error {
 }
 
 export interface DsHost {
-  probe?(spec: ProbeSpec, sessionId: string): Promise<RunProbe>
+  probe?(spec: ProbeSpec, sessionId: string): Promise<RunProbe | ProbeDetails>
   ensure(sessionId: string, cwd: string, title: string, selection?: ModelOptions): Promise<void>
-  prompt(sessionId: string, text: string, signal: AbortSignal, cwd: string): Promise<void>
+  prompt(sessionId: string, text: string, signal: AbortSignal, cwd: string, onEvent?: StartSpec['onEvent']): Promise<void>
   transcript(sessionId: string): Promise<string>
   /** Best-effort diagnostic text for an empty or broken turn. */
   diagnose?(sessionId: string): Promise<string>
@@ -31,7 +31,7 @@ export class DsAdapter implements AgentAdapter {
     private readonly audit?: (ticketId: string, action: string, detail: string) => void,
   ) {}
 
-  async probe(spec: ProbeSpec, externalId: string | null): Promise<RunProbe> {
+  async probe(spec: ProbeSpec, externalId: string | null): Promise<RunProbe | ProbeDetails> {
     return externalId && await this.host.probe?.(spec, externalId) || 'unknown'
   }
 
@@ -67,7 +67,7 @@ export class DsAdapter implements AgentAdapter {
         prompting = true
         try {
           // TODO: Emit progress if DsHost exposes live assistant messages during prompt().
-          await this.host.prompt(sessionId, text, turn.signal, cwd)
+          await this.host.prompt(sessionId, text, turn.signal, cwd, onEvent)
         } finally {
           prompting = false
         }

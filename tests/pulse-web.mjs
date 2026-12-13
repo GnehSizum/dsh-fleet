@@ -77,6 +77,7 @@ function fixtureOperation(operation, response = operation) {
 
 
 const ticket = (id, kind, state, title, elapsedMs, stage = null, model = null, effort = null) => ({
+  generation: 2, runElapsedMs: state === 'queued' ? null : elapsedMs - 5_000,
   id: id + '-a3d1-49c9-9000-000000000001', kind, state, title, elapsedMs, stage, model, effort, mode: 'implement', initiatorSession: 'pulse-activity',
 })
 // The preview fixture follows the endpoint's priority and recency order.
@@ -161,9 +162,12 @@ try {
       attention: row.stage === 'attention' ? {
         attentionId: 'time-base', question: '回放时间戳应以哪个时钟为准？', options: ['传感器时钟', '主机时钟'],
       } : null,
+      elapsedMs: row.elapsedMs, runElapsedMs: row.runElapsedMs, permissions: [],
+      progressSummary: row.state === 'running' ? '正在检查末段轨迹' : undefined,
+      action: row.state === 'running' ? { kind: 'cancel' } : row.stage === 'blockedLegacy' ? { kind: 'recheck' } : null,
       executionConfig: { model: row.model, effort: row.effort, modelSource: 'ticket' },
       report: {
-        state: 'ready',
+        state: 'ready', generation: 1, runId: 'previous',
         summary: '已完成首轮地图回放，时间戳检查通过，继续检查末段轨迹。',
         tests: [{ command: 'pnpm check', exitCode: 0 }, { command: 'pnpm build', exitCode: 0 }],
       },
@@ -331,7 +335,8 @@ try {
   await row('817b').getByText('gemini-3.1-pro · 继承', { exact: true }).waitFor()
   await row('11ca').getByText('继承', { exact: true }).waitFor()
   assert.equal(await row('3f2a').locator('.fleet-cluster-row-title').innerText(), active.title)
-  assert.equal(await row('7aa1').getByText('等待输入', { exact: true }).count(), 1)
+  assert.equal(await row('7aa1').getByText('待回答', { exact: true }).count(), 1)
+  assert.equal(await row('d59a').getByText('等待输入', { exact: true }).count(), 1)
   await cluster.getByRole('list', { name: '集群工单' }).waitFor()
   await detail.getByText('从左侧选择一张工单。', { exact: true }).waitFor()
   assert.equal(await detail.getAttribute('aria-live'), 'polite')
@@ -347,8 +352,10 @@ try {
   phase = 'inline detail, keyboard selection and independent scroll'
   await row('3f2a').click()
   await detail.getByRole('heading', { name: active.title }).waitFor()
-  await detail.getByText('Codex · gpt-5.4 · high', { exact: true }).waitFor()
-  await detail.getByText('pnpm check', { exact: true }).waitFor()
+  await detail.getByText(/Codex · gpt-5.4 · high/).waitFor()
+  await detail.getByText('正在检查末段轨迹', { exact: true }).waitFor()
+  await detail.getByText(/历史报告/).waitFor()
+  assert.equal(await detail.getByText('pnpm check', { exact: true }).isVisible(), false)
   await detail.getByText('Antigravity', { exact: true }).waitFor()
   assert.deepEqual(detailRequests[0], { id: active.id, method: 'GET', header: '1' })
   assert.equal(await row('3f2a').getAttribute('aria-current'), 'true')
@@ -425,14 +432,14 @@ try {
   await fillsHeader()
   assert.equal(await detail.isVisible(), false)
   await clearsConversation(cluster)
-  await row('7aa1').getByText('等待输入', { exact: true }).waitFor()
+  await row('7aa1').getByText('待回答', { exact: true }).waitFor()
   assert.equal(await row('3f2a').locator('.fleet-cluster-task').isVisible(), false)
   await row('817b').focus()
   await page.keyboard.press('ArrowUp')
   assert.equal(await row('3f2a').evaluate(el => el === document.activeElement), true)
   assert.equal(await detail.isVisible(), false)
   await page.keyboard.press('Enter')
-  await detail.getByText('pnpm check', { exact: true }).waitFor()
+  await detail.getByText('正在检查末段轨迹', { exact: true }).waitFor()
   assert.equal(await list.isVisible(), false)
   assert.equal(await detail.getByRole('button', { name: '在右侧栏打开' }).count(), 0)
   const card = await cluster.boundingBox()

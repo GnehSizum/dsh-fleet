@@ -5,12 +5,15 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
-import type { AgyQuota, AgyWindow, CodexQuota, CodexWindow, DeepSeekQuota, FleetQuota, QuotaState } from '../quota.ts'
+import type { AgyQuota, AgyWindow, CodexQuota, CodexWindow, DeepSeekQuota, FleetQuota, QuotaSource, QuotaState } from '../quota.ts'
 
 const codexUrl = 'https://chatgpt.com/backend-api/wham/usage'
 const balanceUrl = 'https://api.deepseek.com/user/balance'
 // `agy -p /usage` measures ~7 s on macOS; a cold CLI plus network needs more than 10 s.
-const probeTimeoutMs = 20_000
+const probeTimeoutMs = { codex: 8_000, agy: 20_000, ds: 8_000 }
+const snapshotWaitMs = 150
+// A first load has no value to show yet; wait for the CLI/API instead of reporting a false failure.
+const firstLoadWaitMs = 10_000
 const cacheMs = 5 * 60_000
 const errorCacheMs = 60_000
 const forceIntervalMs = 15_000
@@ -131,21 +134,63 @@ function supportedAgyVersion(stdout: string): boolean | undefined {
   return index < 0 ? !prerelease : version[index] > minimum[index]
 }
 
-function cached<T extends QuotaState>(probe: (signal: AbortSignal) => Promise<T>, now: () => number, failure: T) {
-  let result: { value: T; checkedAt: number; until: number } | undefined
-  let pending: Promise<NonNullable<typeof result>> | undefined
-  let forceAfter = -Infinity
-  return async (force: boolean) => {
-    if (pending) return pending
-    const at = now()
-    if (result && at < result.until && (!force || at < forceAfter)) return result
-    if (force) forceAfter = at + forceIntervalMs
-    return pending = probe(AbortSignal.timeout(probeTimeoutMs)).catch(() => failure).then((value) => {
-      const checkedAt = now()
-      const ttl = value.status === 'error' || value.status === 'expired' ? errorCacheMs : cacheMs
-      return result = { value, checkedAt, until: checkedAt + ttl }
-    }).finally(() => { pending = undefined })
+function cached<T extends QuotaState>(source: QuotaSource, probe: (signal: AbortSignal) => Promise<T>, now: () => number, failure: T) {
+  let lastSuccess: { value: T; at: number } | undefined
+  let result: T | undefined
+  let checkedAt = 0
+  let until = 0
+  let pending: Promise<void> | undefined
+  let forceAfter = 0
+
+  async function refresh() {
+    const signal = AbortSignal.timeout(probeTimeoutMs[source])
+    const timeout = Promise.withResolvers<T>()
+    const onTimeout = () => timeout.resolve({ ...failure, error: 'timeout' })
+    signal.addEventListener('abort', onTimeout, { once: true })
+    try {
+      result = await Promise.race([probe(signal).catch(() => failure), timeout.promise])
+      checkedAt = now()
+      if (result.status === 'ok') lastSuccess = { value: result, at: checkedAt }
+      until = checkedAt + (result.status === 'error' || result.status === 'expired' ? errorCacheMs : cacheMs)
+    } finally {
+      signal.removeEventListener('abort', onTimeout)
+      pending = undefined
+    }
   }
+
+  return {
+    refresh(force: boolean) {
+      if (pending) return pending
+      const at = now()
+      if (result && at < until && (!force || at < forceAfter)) return
+      if (force) forceAfter = at + forceIntervalMs
+      return pending = refresh()
+    },
+    ready() {
+      return result !== undefined || lastSuccess !== undefined
+    },
+    snapshot() {
+      return {
+        ...lastSuccess?.value, ...(result ?? { status: 'error' as const }), checkedAt,
+        lastSuccessAt: lastSuccess?.at, refreshing: !!pending,
+        stale: !!lastSuccess && (!!pending || result?.status !== 'ok' || now() >= until),
+        retryAfterMs: Math.max(0, forceAfter - now()),
+      }
+    },
+  }
+}
+
+export function quotaWarning(quota: FleetQuota, kind: QuotaSource, threshold: number): string | undefined {
+  const current = quota[kind]
+  if (current.status !== 'ok' || current.stale || current.refreshing) return
+  if (kind === 'ds') {
+    const balances = quota.ds.balances
+    if (balances?.length && balances.every(({ total }) => Number(total) <= 0)) return 'ds 余额已用尽'
+    return
+  }
+  const windows = quota[kind].windows ?? []
+  const remaining = Math.min(...windows.map(window => window.remainingPercent))
+  if (remaining < threshold) return `${kind} 剩余额度 ${remaining}%，低于 ${threshold}%`
 }
 
 type QuotaDependencies = {
@@ -164,8 +209,8 @@ export function createQuotaService({
     const { stdout } = await runFile('agy', args, { signal, env: childEnv, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 })
     return stdout
   },
-}: QuotaDependencies = {}): (force?: boolean) => Promise<FleetQuota> {
-  const codex = cached<CodexQuota>(async (signal) => {
+}: QuotaDependencies = {}): (force?: boolean, source?: QuotaSource, mode?: 'cached' | 'wait') => Promise<FleetQuota> {
+  const codex = cached<CodexQuota>('codex', async (signal) => {
     let auth: unknown
     try {
       auth = JSON.parse(await readFile(join(home, '.codex', 'auth.json'), { encoding: 'utf8', signal }))
@@ -192,9 +237,10 @@ export function createQuotaService({
     return quota.status === 'ok' ? quota : { status: 'error', error: 'output_invalid' }
   }, now, { status: 'error', error: 'request_failed' })
 
-  const agy = cached<AgyQuota>(async (signal) => {
+  const agy = cached<AgyQuota>('agy', async (signal) => {
     try {
       const supported = supportedAgyVersion(await runAgy(['--version'], signal))
+      signal.throwIfAborted()
       if (supported === undefined) return { status: 'error', error: 'version_unknown' }
       if (!supported) return { status: 'error', error: 'version_old' }
       const quota = parseAgyQuota(await runAgy(['-p', '/usage'], signal))
@@ -205,7 +251,7 @@ export function createQuotaService({
     }
   }, now, { status: 'error', error: 'command_failed' })
 
-  const ds = cached<DeepSeekQuota>(async (signal) => {
+  const ds = cached<DeepSeekQuota>('ds', async (signal) => {
     const key = await readDeepSeekKey(env, home, signal)
     if (!key) return { status: 'unconfigured' }
     const response = await get(balanceUrl, { signal, redirect: 'error', headers: { Authorization: `Bearer ${key}` } })
@@ -217,12 +263,23 @@ export function createQuotaService({
     return quota.status === 'ok' ? quota : { status: 'error', error: 'output_invalid' }
   }, now, { status: 'error', error: 'request_failed' })
 
-  return async (force = false) => {
-    const [codexResult, agyResult, dsResult] = await Promise.all([codex(force), agy(force), ds(force)])
-    return {
-      codex: { ...codexResult.value, checkedAt: codexResult.checkedAt },
-      agy: { ...agyResult.value, checkedAt: agyResult.checkedAt },
-      ds: { ...dsResult.value, checkedAt: dsResult.checkedAt },
+  const sources = { codex, agy, ds }
+  return async (force = false, source, mode) => {
+    const selected = source ? [sources[source]] : Object.values(sources)
+    const firstLoad = selected.some(item => !item.ready())
+    const pending = mode === 'cached' ? [] : selected.map(item => item.refresh(force)).filter(task => task !== undefined)
+    // A first load waits for the probes so the sidebar never reports a false failure. Later
+    // responses give fast sources a short head start and let slow ones publish into their cache.
+    if (mode === 'wait') await Promise.all(pending)
+    else if (pending.length) {
+      const budget = Promise.withResolvers<void>()
+      const timer = setTimeout(budget.resolve, firstLoad ? firstLoadWaitMs : snapshotWaitMs)
+      try {
+        await Promise.race([Promise.all(pending), budget.promise])
+      } finally {
+        clearTimeout(timer)
+      }
     }
+    return { codex: codex.snapshot(), agy: agy.snapshot(), ds: ds.snapshot() }
   }
 }

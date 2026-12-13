@@ -133,6 +133,7 @@ function catalogSource(load: (signal: AbortSignal) => Promise<CatalogModel[]>) {
     status: () => status,
     async refresh() {
       if (Date.now() < nextRefreshAt) return
+      if (status.state === 'ok') status = { ...status, state: 'stale' }
       await (pending ??= refresh())
     },
   }
@@ -155,7 +156,8 @@ export function createModelCatalog(ctx: Context, provider: string, command = cat
   return {
     current: (): ModelCatalog => ({ codex: codex.current(), agy: agy.current(), ds: ds.current() }),
     status: (): ModelCatalogStatus => ({ codex: codex.status(), agy: agy.status(), ds: ds.status() }),
-    async refresh() {
+    async refresh(kind?: keyof ModelCatalog) {
+      if (kind) return { codex, agy, ds }[kind].refresh()
       await Promise.all([codex.refresh(), agy.refresh(), ds.refresh()])
     },
   }

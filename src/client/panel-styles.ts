@@ -404,7 +404,8 @@ export const panelStyles = `
 }
 .fleet-panel .fleet-ticket-top { justify-content: space-between; min-block-size: 1.5rem; }
 .fleet-panel .fleet-ticket-top strong { font-size: .875rem; font-weight: 600; }
-.fleet-panel .fleet-ticket-meta { min-block-size: 1.125rem; color: var(--fleet-muted); font-size: .75rem; }
+.fleet-panel .fleet-ticket-summary { grid-column: 2; font-size: .8125rem; }
+.fleet-panel .fleet-ticket-meta { flex-wrap: wrap; min-block-size: 1.125rem; color: var(--fleet-muted); font-size: .75rem; }
 .fleet-panel .fleet-fallback { margin-inline-start: 4px; color: var(--fleet-muted); }
 .fleet-panel .fleet-ticket-meta > span + span::before {
   margin-inline-end: 4px;
@@ -712,9 +713,8 @@ export const panelStyles = `
 .fleet-panel .fleet-catalog-status[data-stale] { color: var(--fleet-warning); }
 .fleet-panel .fleet-model-source { min-block-size: 3em; overflow-wrap: anywhere; }
 @container fleet-panel (width >= 47rem) {
-  .fleet-panel .fleet-model-group { grid-template-rows: auto minmax(calc(1.125rem + 4px + var(--fleet-setting-height)), auto) 1fr auto; }
-  .fleet-panel .fleet-model-group .fleet-form-actions { grid-row: 4; }
-  .fleet-panel .fleet-model-group :is(.fleet-model-source, .fleet-error) { grid-row: 3; }
+  .fleet-panel .fleet-model-groups .fleet-model-group { align-content: stretch; }
+  .fleet-panel .fleet-model-groups .fleet-form-actions { align-self: end; }
 }
 
 [data-conversation-tabs][data-fleet-tab-indicator] { position: relative; }
@@ -765,7 +765,7 @@ export const panelStyles = `
   .fleet-panel[data-mobile-detail] .fleet-shell { gap: 8px; padding: 12px; }
   .fleet-panel .fleet-detail-back { margin-block-end: 8px; color: var(--fleet-accent-text); }
   .fleet-panel [role="listbox"]:focus-visible .fleet-ticket[data-cursor] { border-color: var(--fleet-accent); }
-  .fleet-panel .fleet-detail-content > .fleet-detail-context { order: 1; }
+  .fleet-panel .fleet-detail-content > .fleet-detail-context:not(:first-of-type) { order: 1; }
   .fleet-panel .fleet-detail-content > :is(.fleet-report, .fleet-events) { order: 2; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1165,10 +1165,10 @@ button.fleet-cluster-row[aria-current] {
   corner-shape: round;
   color: var(--fleet-cluster-muted);
 }
-.fleet-cluster-status:is([data-status="running"], [data-status="waitingInput"], [data-status="blocked"],
+.fleet-cluster-status:is([data-status="running"], [data-status="attention"], [data-status="waiting"], [data-status="blocked"],
   [data-status="failed"], [data-status="ready"], [data-status="done"]) { background: currentColor; }
 .fleet-cluster-status[data-status="running"] { color: var(--fleet-cluster-accent); }
-.fleet-cluster-status[data-status="waitingInput"] { color: var(--dsw-alias-state-warn-label); }
+.fleet-cluster-status[data-status="attention"] { color: var(--dsw-alias-state-warn-label); }
 .fleet-cluster-status:is([data-status="blocked"], [data-status="failed"]) { color: var(--dsw-alias-state-error-primary); }
 .fleet-cluster-status:is([data-status="ready"], [data-status="done"]) { color: var(--dsw-alias-state-success-primary); }
 .fleet-cluster-detail {

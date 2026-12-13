@@ -44,6 +44,12 @@ function readDelivery(path: string, runKey: string) {
   }
 }
 
+function seedResult(store: TicketStore, id = 'ticket') {
+  const ticket = store.createTicket({ id, kind: 'codex', title: '数据检查', brief: 'Check data',
+    repo: dir, cwd: dir, branch: 'fixture', initiatorSession: 'root' })
+  return store.finishQueued(ticket, 'host', 'ready', ready, ready.summary)!
+}
+
 function draft(runKey: string, sessionId = 'root') {
   return { runKey, ticketId: 'ticket', sessionId, text: 'Result notice', messageId: `message-${runKey}` }
 }
@@ -68,9 +74,9 @@ function host() {
 }
 
 it.each([
-  ['ready', '已完成。在「派工」标签查看报告。'],
-  ['blocked', '需要你回答。打开「派工」标签作答。'],
-  ['failed', '失败。可在「派工」标签重试。'],
+  ['ready', '已完成。在「派工」标签查看报告。 Ready · View in Fleet.'],
+  ['blocked', '需要你回答。打开「派工」标签作答。 Answer in Fleet.'],
+  ['failed', '失败。可在「派工」标签重试。 Failed · Retry in Fleet.'],
   ['waiting', undefined],
   ['cancelled', undefined],
 ] as const)('settles %s and only sends eligible results to the initiating session', async (state, text) => {
@@ -90,6 +96,7 @@ it.each([
     new AbortController().signal, root.id)
   await started.promise
   expect(runtime.detail(ticketId)?.ticket.state).toBe('running')
+  expect(runtime.detail(ticketId)?.action).toEqual({ kind: 'cancel', disabledReason: null })
   const runId = runtime.detail(ticketId)!.ticket.currentRunId!
   expect(root.followup).not.toHaveBeenCalled()
 
@@ -107,7 +114,7 @@ it.each([
   if (text) {
     expect(root.followup).toHaveBeenCalledExactlyOnceWith({
       id: expect.any(String), role: 'user', source: { kind: 'dsh-fleet', ticketId, generation: 1 },
-      content: [{ type: 'text', text: `【Agent Fleet】#${ticketId.slice(0, 8)}《数据检查》` + text }],
+      content: [{ type: 'text', text: `【Agent Fleet】#${ticketId.slice(0, 8)} 第 1 代《数据检查》` + text }],
     })
     expect(readDelivery(path, runId)).toMatchObject({ state: 'delivered', message_id: root.followup.mock.calls[0][0].id })
   } else {
@@ -129,6 +136,7 @@ it('keeps one immutable outbox entry across concurrent flushes and database reop
   const first = new TicketStore(path)
   const second = new TicketStore(path)
   try {
+    seedResult(first)
     expect(first.enqueueDelivery(draft('run-a'))).toBe(true)
     expect(second.enqueueDelivery({ ...draft('run-a'), text: 'Changed', messageId: 'changed' })).toBe(false)
     first.setSetting('fleet.delivered.legacy', '1')
@@ -138,7 +146,7 @@ it('keeps one immutable outbox entry across concurrent flushes and database reop
       new ResultDeliveryQueue(ctx, second, signal).flushDeliveries(),
     ])
     expect(root.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      id: 'message-run-a', content: [{ type: 'text', text: '【Agent Fleet】#ticket 请在「派工」标签查看详情。' }],
+      id: 'message-run-a', content: [{ type: 'text', text: '【Agent Fleet】#ticket 第 1 代《数据检查》已完成。在「派工」标签查看报告。 Ready · View in Fleet.' }],
     }))
     expect(readDelivery(path, 'run-a')).toMatchObject({ state: 'delivered', attempts: 0, delivered_at: expect.any(Number) })
   } finally {
@@ -202,6 +210,7 @@ it('drops missing and deleted sessions, workers, the reviewer, and child session
     const ticket = store.createTicket({ id: 'ticket', kind: 'codex', title: '数据检查', brief: 'Check data',
       repo: dir, cwd: dir, branch: 'fixture' })
     expect(deliveryForResult(ticket, 'no-recipient', ready)).toBeUndefined()
+    store.finishQueued(ticket, 'host', 'ready', ready, ready.summary)
     const recipients = ['missing', 'deleted', 'fleet-worker', 'fleet-reviewer', 'child', 'subagent', 'cold-subagent']
     for (const id of recipients) store.enqueueDelivery(draft(id, id))
     await queue.flushDeliveries()
@@ -264,7 +273,11 @@ it.each([false, true])('delivers a blocked settlement before launch or after rec
   runtime.mount()
   await vi.waitFor(() => expect(root.followup).toHaveBeenCalledOnce())
   expect(runtime.detail('ticket')?.ticket.state).toBe('blocked')
-  expect(readDelivery(db, key)).toMatchObject({ state: 'delivered', text: '【Agent Fleet】#ticket《数据检查》受阻。在「派工」标签查看详情。' })
+  const text = '【Agent Fleet】#ticket 第 1 代《数据检查》' + (recover
+    ? '待核查。在「派工」标签核查。 Recheck in Fleet.' : '配置受阻。在「派工」标签检查配置。 Check settings in Fleet.')
+  expect(readDelivery(db, key)).toMatchObject({ state: 'delivered', text })
+  expect(root.followup.mock.calls[0][0].content).toEqual([{ type: 'text', text }])
+  expect(runtime.detail('ticket')?.action).toEqual({ kind: 'recheck', disabledReason: recover ? null : 'noRecoveryRun' })
   expect(root.followup.mock.calls[0][0].source).toEqual({ kind: 'dsh-fleet', ticketId: 'ticket', generation: 1 })
 })
 
@@ -277,6 +290,7 @@ it('recovers a pending delivery on mount and retries a busy session on the flush
   await mkdir(stateDir)
   const path = join(stateDir, 'fleet.sqlite')
   const store = new TicketStore(path)
+  seedResult(store)
   store.enqueueDelivery(draft('run-a'))
   store.close()
 
@@ -302,16 +316,17 @@ it('reclaims an expired lock on restart and prevents the old claim from finalizi
   const { ctx, root } = host()
   const path = join(dir, 'fleet.sqlite')
   const first = new TicketStore(path)
+  seedResult(first)
   first.enqueueDelivery(draft('run-a'))
   first.enqueueDelivery(draft('run-b'))
-  expect(first.claimDueDeliveries(100_000, 1)).toEqual([{ ...draft('run-a'), generation: 0, attempts: 0, lockedAt: 100_000 }])
+  expect(first.claimDueDeliveries(100_000, 1)).toEqual([{ ...draft('run-a'), generation: 1, attempts: 0, lockedAt: 100_000 }])
   expect(first.claimDueDeliveries(100_000, 1)).toMatchObject([{ runKey: 'run-b' }])
   first.close()
 
   const reopened = new TicketStore(path)
   try {
     expect(reopened.claimDueDeliveries(160_000, 10)).toEqual([])
-    expect(reopened.claimDueDeliveries(160_001, 1)).toEqual([{ ...draft('run-a'), generation: 0, attempts: 0, lockedAt: 160_001 }])
+    expect(reopened.claimDueDeliveries(160_001, 1)).toEqual([{ ...draft('run-a'), generation: 1, attempts: 0, lockedAt: 160_001 }])
     reopened.markDelivered('run-a', 100_000)
     expect(readDelivery(path, 'run-a')).toMatchObject({ state: 'sending', locked_at: 160_001 })
 
@@ -332,6 +347,7 @@ it('leaves an in-flight lookup for restart without waiting for the host during s
   await mkdir(stateDir)
   const path = join(stateDir, 'fleet.sqlite')
   const store = new TicketStore(path)
+  seedResult(store)
   store.enqueueDelivery(draft('run-a'))
   store.close()
   new FleetRuntime(ctx, Config({ stateDir })).mount()
@@ -366,6 +382,7 @@ it('surfaces pending, sending, stuck and dropped deliveries after five failures 
 
     store.enqueueDelivery(draft('run-a'))
     expect(runtime.detail('ticket')?.delivery).toEqual({
+      runKey: 'run-a', generation: 1, canRetry: false,
       state: 'pending', attempts: 0, lastError: null, nextAt: 100_000, createdAt: 100_000, deliveredAt: null,
     })
     expect(await runtime.health()).toMatchObject({ status: 'ok', pendingDeliveries: 1, stuckDeliveries: 0, droppedDeliveries: 0 })
@@ -397,6 +414,7 @@ it('surfaces pending, sending, stuck and dropped deliveries after five failures 
       status: 'degraded', pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 1,
     })
     expect(runtime.detail('ticket')?.delivery).toEqual({
+      runKey: 'run-a', generation: 1, canRetry: false,
       state: 'dropped', attempts: 5, lastError: 'ECONNRESET', nextAt: due, createdAt: 100_000, deliveredAt: null,
     })
     clock.mockReturnValue(due + 600_000)
@@ -404,6 +422,7 @@ it('surfaces pending, sending, stuck and dropped deliveries after five failures 
     expect(root.followup.mock.calls.map(([message]) => message.id)).toEqual(Array(5).fill('message-run-a'))
 
     store.enqueueDelivery(draft('newer-delivery'))
+    seedResult(store, 'other-ticket')
     store.enqueueDelivery({ ...draft('other-ticket'), ticketId: 'other-ticket' })
     expect(runtime.detail('ticket')?.delivery).toMatchObject({ state: 'pending', attempts: 0 })
   } finally {
@@ -412,31 +431,31 @@ it('surfaces pending, sending, stuck and dropped deliveries after five failures 
 })
 
 it('limits notice and detail length and falls back to the summary for an empty question', () => {
-  const text = deliveryText({ id: 'ticket', title: '题'.repeat(160) }, { state: 'blocked', question: { text: '  ' },
+  const text = deliveryText({ id: 'ticket', generation: 1, title: '题'.repeat(160) }, { state: 'blocked', question: { text: '  ' },
     summary: '🧪'.repeat(130) }, 'summary')!
   expect(Array.from(text)).toHaveLength(200)
-  expect(text).toContain('🧪'.repeat(119) + '…。在「派工」标签查看详情。')
-  expect(deliveryText({ id: 'ticket', title: '数据检查' }, { state: 'blocked', summary: '需要确认范围' }))
-    .toBe('【Agent Fleet】#ticket《数据检查》受阻。在「派工」标签查看详情。')
+  expect(text).toContain('🧪'.repeat(119) + '…。在「派工」标签核查。 Recheck in Fleet.')
+  expect(deliveryText({ id: 'ticket', generation: 1, title: '数据检查' }, { state: 'blocked', summary: '需要确认范围' }))
+    .toBe('【Agent Fleet】#ticket 第 1 代《数据检查》待核查。在「派工」标签核查。 Recheck in Fleet.')
 })
 
 it('omits command and path details from the notice', () => {
-  expect(deliveryText({ id: 'ticket', title: '数据检查' }, {
+  expect(deliveryText({ id: 'ticket', generation: 1, title: '数据检查' }, {
     state: 'ready', summary: '检查了 /workspace/data，并通过 pnpm check。\n$ cat a.txt',
     tests: [{ command: 'private-command', exitCode: 0 }],
     artifacts: [{ path: '/private/report', kind: 'file' }],
-  }, 'summary')).toBe('【Agent Fleet】#ticket《数据检查》已完成：检查了，并通过。在「派工」标签查看报告。')
+  }, 'summary')).toBe('【Agent Fleet】#ticket 第 1 代《数据检查》已完成：检查了，并通过。在「派工」标签查看报告。 Ready · View in Fleet.')
 })
 
 it('redacts summary notices and keeps executor text out of status notices', () => {
-  const ticket = { id: '12345678-extra', title: '数据检查 sk-fixture' }
+  const ticket = { id: '12345678-extra', generation: 7, title: '数据检查 sk-fixture' }
   const report = { state: 'blocked', summary: 'PRIVATE_BODY', question: { text: '选择 token=fixture' } } as const
-  expect(deliveryText(ticket, report)).toBe('【Agent Fleet】#12345678《数据检查 [REDACTED]》需要你回答。打开「派工」标签作答。')
-  expect(deliveryText(ticket, report, 'summary')).toContain('选择 token=[REDACTED]。打开「派工」标签作答。')
+  expect(deliveryText(ticket, report)).toBe('【Agent Fleet】#12345678 第 7 代《数据检查 [REDACTED]》需要你回答。打开「派工」标签作答。 Answer in Fleet.')
+  expect(deliveryText(ticket, report, 'summary')).toContain('选择 token=[REDACTED]。打开「派工」标签作答。 Answer in Fleet.')
   expect(deliveryText(ticket, report, 'panel')).toBeUndefined()
 })
 
-it('uses the original generation and status when replaying an older summary in status mode', async () => {
+it('withdraws an older summary as soon as a new generation is reserved', async () => {
   const { ctx, root } = host()
   const store = new TicketStore(join(dir, 'fleet.sqlite'), (ticket, key, report) =>
     deliveryForResult(ticket, key, report, 'summary'))
@@ -447,11 +466,144 @@ it('uses the original generation and status when replaying an older summary in s
     expect(store.appendInput(ticket.id, { requestId: 'input', text: 'Continue' }).status).toBe(200)
     expect(store.getTicket(ticket.id)?.generation).toBe(2)
     await new ResultDeliveryQueue(ctx, store, new AbortController().signal).flushDeliveries()
-    expect(root.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      source: { kind: 'dsh-fleet', ticketId: ticket.id, generation: 1 },
-      content: [{ type: 'text', text: '【Agent Fleet】#ticket《数据检查》已完成。在「派工」标签查看报告。' }],
-    }))
+    expect(root.followup).not.toHaveBeenCalled()
+    expect(store.latestDelivery(ticket.id)).toMatchObject({ state: 'dropped', lastError: 'withdrawn' })
+    expect(store.deliveryHealth().droppedDeliveries).toBe(0)
   } finally {
     store.close()
   }
+})
+
+it.each(['answer', 'report', 'state', 'external', 'attention'] as const)('withdraws a claimed question during recipient lookup on %s', async change => {
+  const { ctx, agents, root, resolveAgent } = host()
+  agents.delete(root.id)
+  const lookup = Promise.withResolvers<{ agent: typeof root }>()
+  resolveAgent.mockReturnValueOnce(lookup.promise)
+  const path = join(dir, 'fleet.sqlite')
+  const store = new TicketStore(path, deliveryForResult)
+  try {
+    const ticket = store.createTicket({ id: 'ticket', kind: 'codex', title: 'Question', brief: 'Test',
+      repo: dir, cwd: dir, branch: 'fixture', initiatorSession: root.id })
+    const runId = store.beginRun(ticket, 'host')!
+    store.finishRun(runId, 'blocked', { state: 'blocked', summary: 'Question', question: { text: 'Proceed?' } }, 'Ask')
+    const { attentionId } = store.pendingAttention(ticket.id)!
+    const flush = new ResultDeliveryQueue(ctx, store, new AbortController().signal, 'summary').flushDeliveries()
+    expect(readDelivery(path, runId)).toMatchObject({ state: 'sending', attention_id: attentionId, generation: 1,
+      report_id: Number(store.latestReportView(ticket.id)!.reportId) })
+    if (change === 'answer') {
+      expect(store.answer(ticket.id, { requestId: 'answer', attentionId, answer: 'Yes' }).status).toBe(200)
+    } else if (change === 'report') {
+      store.appendReport(ticket.id, { state: 'blocked', summary: 'Replacement' })
+    } else if (change === 'state') {
+      store.updateTicket(ticket.id, { state: 'done' })
+    } else {
+      // Simulate an older host that does not withdraw on state changes.
+      using db = new DatabaseSync(path)
+      db.exec(change === 'external' ? "UPDATE tickets SET state = 'done'" : "UPDATE attention SET state = 'withdrawn'")
+    }
+    if (change !== 'external' && change !== 'attention') expect(readDelivery(path, runId)?.state).toBe('dropped')
+    lookup.resolve({ agent: root })
+    await flush
+    expect(root.followup).not.toHaveBeenCalled()
+    expect(store.retryDelivery('ticket', runId)).toBe(false)
+    expect(readDelivery(path, runId)).toMatchObject({ state: 'dropped', last_error: 'withdrawn', locked_at: null })
+    expect(store.listAudit(ticket.id, 10).filter(row => row.action === 'delivery_withdrawn'))
+      .toEqual([expect.objectContaining({ detail: expect.stringContaining(attentionId) })])
+  } finally {
+    store.close()
+  }
+})
+
+it('sends only the latest result and reuses its message ID on manual retry', async () => {
+  const { ctx, root } = host()
+  const path = join(dir, 'fleet.sqlite')
+  const store = new TicketStore(path, deliveryForResult)
+  try {
+    seedResult(store)
+    store.appendInput('ticket', { requestId: 'more', text: 'Continue' })
+    const runId = store.beginRun(store.getTicket('ticket')!, 'host')!
+    store.finishRun(runId, 'ready', ready, ready.summary)
+    const queue = new ResultDeliveryQueue(ctx, store, new AbortController().signal)
+    root.followup.mockImplementationOnce(() => { throw { code: 'ECONNRESET' } })
+    await queue.flushDeliveries()
+    expect(readDelivery(path, runId)).toMatchObject({ state: 'pending', attempts: 1 })
+    expect(store.retryDelivery('wrong-ticket', runId)).toBe(false)
+    expect(store.retryDelivery('ticket', 'queued.ticket.0')).toBe(false)
+    expect(store.retryDelivery('ticket', runId)).toBe(true)
+    await queue.flushDeliveries()
+    const id = readDelivery(path, runId)!.message_id
+    expect(root.followup.mock.calls.map(([message]) => message.id)).toEqual([id, id])
+    expect(root.followup.mock.calls[1][0].source).toMatchObject({ generation: 2 })
+    expect(root.followup.mock.calls[1][0].content).toMatchObject([{ text: expect.stringContaining('#ticket 第 2 代') }])
+    expect(store.retryDelivery('ticket', runId)).toBe(false)
+  } finally {
+    store.close()
+  }
+})
+
+it('recovers the original report binding and message ID from a v3 queued delivery', async () => {
+  const path = join(dir, 'fleet.sqlite')
+  const original = new TicketStore(path, deliveryForResult)
+  seedResult(original)
+  original.close()
+  const key = 'queued.ticket.0'
+  const id = readDelivery(path, key)!.message_id
+  using db = new DatabaseSync(path)
+  db.exec(`ALTER TABLE deliveries DROP COLUMN report_id; ALTER TABLE deliveries DROP COLUMN generation;
+    ALTER TABLE deliveries DROP COLUMN attention_id; DROP TABLE cancellations; PRAGMA user_version = 3`)
+  const { ctx, root } = host()
+  const store = new TicketStore(path, deliveryForResult)
+  try {
+    expect(readDelivery(path, key)).toMatchObject({ generation: 1, report_id: 1, attention_id: null })
+    await new ResultDeliveryQueue(ctx, store, new AbortController().signal).flushDeliveries()
+    expect(root.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id }))
+  } finally {
+    store.close()
+  }
+})
+
+it('counts usage only for the notification turn matched by session, message and generation', async () => {
+  const { ctx, root } = host()
+  let emit!: (session: { id: string }, event: object) => void
+  Object.assign(ctx, { on(name: string, callback: typeof emit) {
+    if (name === 'session/event') emit = callback
+  } })
+  vi.spyOn(CodexAdapter.prototype, 'start').mockResolvedValue({
+    externalId: 'thread', async cancel() {},
+    done: Promise.resolve({ ok: true, finalText: '{}', report: ready, usage: { inputTokens: 4, outputTokens: 1 } }),
+  })
+  const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+  runtime.mount()
+  const { ticketId } = runtime.delegate({ kind: 'codex', repo: await makeRepo(dir), brief: 'Check' },
+    new AbortController().signal, root.id)
+  await vi.waitFor(() => expect(root.followup).toHaveBeenCalledOnce())
+  const message = root.followup.mock.calls[0][0]
+  const step = { type: 'assistant/message', seq: 5, data: { usage: { inputTokens: 2, outputTokens: 1 } } }
+  emit(root, { type: 'user/message', data: { ...message, id: 'wrong' } })
+  emit(root, { ...step, seq: 2 })
+  emit(root, { type: 'turn/end' })
+  emit(root, { type: 'user/message', data: message })
+  emit(root, step)
+  emit(root, step)
+  emit(root, { type: 'assistant/attempt', seq: 6, data: {
+    stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 3, outputTokens: 0 } } }],
+  } })
+  emit(root, { type: 'turn/end' })
+  emit(root, { ...step, seq: 9 })
+  expect(runtime.detail(ticketId)?.usageByRun).toMatchObject([
+    { source: 'executor', generation: 1, totalTokens: 5 },
+    { source: 'notification', generation: 1, totalTokens: 6 },
+  ])
+  expect(runtime.status({ ticketId }).tickets[0].usage).toEqual({ inputTokens: 9, outputTokens: 2, totalTokens: 11 })
+})
+
+it('keeps configuration failures distinct and clips long notices without dropping navigation', () => {
+  const ticket = { id: '12345678-extra', generation: Number.MAX_SAFE_INTEGER, title: '长'.repeat(300) }
+  const report = { state: 'failed', configurationBlocked: true, summary: '🧪'.repeat(150) } as const
+  expect(deliveryText(ticket, report)).not.toContain('🧪')
+  const text = deliveryText(ticket, report, 'summary')!
+  expect(Array.from(text).length).toBeLessThanOrEqual(200)
+  expect(text).toContain('#12345678 第 9007199254740991 代')
+  expect(text).toContain('配置受阻')
+  expect(text).toContain('在「派工」标签检查配置。')
 })

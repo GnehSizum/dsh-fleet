@@ -5,24 +5,31 @@ import { defaultTicketLimit, maxTicketLimit, ticketStateFilters } from '../store
 import { maxInputLength } from '../ticket-input.ts'
 import { controlUpdateSchema } from './control.ts'
 import { judgeSettingsUpdateSchema } from './judge-settings.ts'
-import { modelRevisionSchema, modelSettingsUpdateSchema, sessionIdSchema, sessionModelSettingsUpdateSchema } from './model-settings.ts'
+import { modelRevisionSchema, modelSettingsUpdateSchema, retryModelSchema, sessionIdSchema, sessionModelSettingsUpdateSchema } from './model-settings.ts'
 import { promptResetSchema, promptUpdateSchema } from './prompt-settings.ts'
 import type { FleetRuntime } from './runtime.ts'
 
-type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
+type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
   'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
   'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
-const cancelBody = z.strictObject({ reason: z.string().trim().min(1).optional() })
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
 const requestId = z.string().trim().min(1)
+const expectedRun = {
+  expectedGeneration: z.int().nonnegative().optional(),
+  expectedRunId: z.string().trim().min(1).nullable().optional(),
+}
+const cancelBody = z.strictObject({ ...expectedRun, requestId: requestId.optional(), reason: z.string().trim().min(1).optional() })
 const answerBody = z.strictObject({
   attentionId: z.string().trim().min(1),
   requestId,
   answer: z.string().refine((text) => text.trim().length > 0),
 })
-const retryBody = z.strictObject({ requestId })
+const redeliverBody = z.strictObject({ runKey: z.string().trim().min(1).max(256) })
+const retryBody = z.strictObject({ ...expectedRun, requestId, overrides: retryModelSchema.optional() })
+  .refine(body => !body.overrides || body.expectedGeneration !== undefined)
 const inputBody = z.strictObject({
+  ...expectedRun,
   requestId,
   text: z.string().max(maxInputLength).refine((text) => text.trim().length > 0),
 })
@@ -33,6 +40,7 @@ const ticketQuery = z.object({
   state: z.enum(ticketStateFilters).optional(),
   cluster: z.literal('true').transform(() => true as const).optional(),
   ticketId: z.string().min(1).max(128).optional(),
+  deliveryIssues: z.literal('true').transform(() => true as const).optional(),
   needs: z.literal('true').transform(() => true as const).optional(),
   kind: z.enum(['codex', 'agy', 'ds']).optional(),
   q: z.string().max(200).optional(),
@@ -97,7 +105,7 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
       let ticketAction: string | undefined
       try {
         url = new URL(req.url ?? '/', 'http://localhost')
-        const match = /^\/fleet\/api\/tickets\/([^/]+)(?:\/(cancel|answer|retry|input|recheck|read))?$/.exec(url.pathname)
+        const match = /^\/fleet\/api\/tickets\/([^/]+)(?:\/(cancel|answer|retry|input|recheck|read|redeliver))?$/.exec(url.pathname)
         if (match) {
           ticketId = decodeURIComponent(match[1])
           ticketAction = match[2]
@@ -112,7 +120,14 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
         if (req.method === 'GET' && pathname === '/fleet/api/health') {
           json(res, 200, await fleet.health())
         } else if (pathname === '/fleet/api/quota' && (req.method === 'GET' || req.method === 'POST')) {
-          json(res, 200, await fleet.quota(req.method === 'POST'))
+          const sources = url.searchParams.getAll('source')
+          const [source] = sources
+          if (sources.length > 1 || (source !== undefined && source !== 'codex' && source !== 'agy' && source !== 'ds')) {
+            json(res, 400, { error: 'Invalid quota source' })
+            return
+          }
+          const force = req.method === 'POST'
+          json(res, 200, source ? await fleet.quota(force, source) : await fleet.quota(force))
         } else if (req.method === 'GET' && pathname === '/fleet/api/external') {
           json(res, 200, await fleet.externalRuns())
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {
@@ -225,7 +240,11 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
             json(res, 400, { error: 'Invalid cancellation body' })
             return
           }
-          json(res, 200, await fleet.cancel(ticketId, body.reason ?? 'Cancelled from Fleet panel'))
+          const { reason = 'Cancelled from Fleet panel', ...request } = body
+          const result = await fleet.cancel(ticketId, reason, request)
+          if ('currentGeneration' in result) {
+            json(res, 409, { code: 'cancel_conflict', ticketId, error: 'Ticket binding or request conflicts', ...result })
+          } else json(res, 200, result)
         } else if (req.method === 'POST' && ticketId && ticketAction === 'answer') {
           let body: z.output<typeof answerBody>
           try {
@@ -247,16 +266,28 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
             body = schema.parse(await readBody(req))
           } catch {
             req.resume()
-            json(res, 400, { error: 'Invalid Fleet continuation body' })
+            json(res, 400, { error: 'Invalid Fleet continuation body', code: 'invalid_continuation' })
             return
           }
           const continuation = 'text' in body && typeof body.text === 'string'
-            ? fleet.appendInput(ticketId, { requestId: body.requestId, text: body.text })
-            : fleet.retry(ticketId, body.requestId)
+            ? fleet.appendInput(ticketId, { ...body, text: body.text })
+            : fleet.retry(ticketId, body)
           if (continuation.status === 200) json(res, 200, continuation.result)
           else if (continuation.status === 409) {
-            json(res, 409, { code: 'continuation_conflict', ticketId, error: 'Ticket state or request conflicts' })
+            json(res, 409, { code: continuation.code ?? 'continuation_conflict', ticketId,
+              currentGeneration: continuation.currentGeneration, error: 'Ticket state or request conflicts' })
           } else json(res, 404, { error: 'Ticket not found' })
+        } else if (req.method === 'POST' && ticketId && ticketAction === 'redeliver') {
+          let body: z.output<typeof redeliverBody>
+          try {
+            body = redeliverBody.parse(await readBody(req))
+          } catch {
+            req.resume()
+            json(res, 400, { error: 'Invalid delivery request' })
+            return
+          }
+          if (fleet.retryDelivery(ticketId, body.runKey)) json(res, 200, { queued: true })
+          else json(res, 409, { code: 'delivery_conflict', ticketId, error: 'Delivery cannot be retried' })
         } else if (req.method === 'POST' && ticketId && ticketAction === 'recheck') {
           const result = await fleet.recheck(ticketId)
           if (result.status === 500) {
