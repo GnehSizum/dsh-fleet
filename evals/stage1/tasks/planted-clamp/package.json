@@ -1,0 +1,9 @@
+{
+  "name": "planted-clamp",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "test": "node test.js",
+    "check": "node check.js"
+  }
+}

@@ -1,6 +1,6 @@
 # Stage 1 评测 fixtures
 
-这是 Stage 1 的 dry-run fixtures；当前只包含 2 题，用于验证评测链路，不是正式 12 题全集。
+这里有 2 道原始 dry-run 题和 2 道预植入缺陷题，用于验证评测链路。正式 12 题矩阵仍待冻结。
 
 ## 已冻结题目
 
@@ -13,6 +13,36 @@
 - `test.js`：worker 可见测试；
 - `check.js`：dry-run 验收检查（正式评测应移到 worker 工作树外）；
 - `BRIEF.md`：任务描述与验收条件。
+
+## 预植入缺陷（planted-defect）
+
+两题都从固定的候选实现开始，无需等待模型自然犯错。下表是预期退出码，未运行这两题的正式 C/D 配对评测。
+
+| 题目 | base 缺陷 | base visible / hidden | 修复后 visible / hidden |
+| --- | --- | --- | --- |
+| `tasks/planted-dedupe` | 只过滤旧批次，当前批次重复的 ID 仍会导入 | 0 / 1 | 0 / 0 |
+| `tasks/planted-clamp` | 直接取最小值，会接受无效页大小或隐式转换输入 | 0 / 1 | 0 / 0 |
+
+### 配对用法
+
+1. 从同一份 base 分别建立干净工作树。只复制题目下的 `src/`、`package.json`、`test.js`、`README.md` 和 `BRIEF.md`。按题面提供相同的 Context 和 ownedPaths。将 `check.js` 和评分器保留在 worker 不可访问的评测目录。
+2. C（Context + Gate 0）只看到 visible，只运行 `npm test`，不给 `fleet_evidence` 传 checks。
+3. D 在相同 Gate 0 之外执行 checks 并调用 Verifier。交付后由 root 给 `fleet_verify` 传入例如 `[{"id":"dedupe","command":"node /opt/fleet-checks/planted-dedupe/check.js"}]`。按实际路径替换示例并把完整命令加入 `verification.allowedCommands`。两题的检查从当前工作目录加载实现，执行时 cwd 必须是对应的 worker 工作树。每次返工后重跑。
+4. root 独立评分并按组、轮次保存 JSON。不要向 C 反馈隐藏结果。
+
+### 独立评分
+
+在评测仓库根目录用 Node.js 24 和 npm 运行。可先直接复现 base，再将第二个参数换成待评工作树。
+
+```sh
+task=evals/stage1/tasks/planted-dedupe
+node evals/stage1/score.mjs "$task" "$task"
+node evals/stage1/score.mjs "$task" "$worktree"
+```
+
+评分器校验题目目录及文件真实路径，只从指定工作树取 `test.js` 和该题实现，从已登记的题目目录取 `check.js`。它在临时副本中用固定脚本离线执行 `npm test` 和 `npm run check`，忽略工作树的 npm 配置、脚本和本地检查，不写入工作树。
+
+评分完成时命令退出 0。按 JSON 中 `visible.exitCode` 和 `hidden.exitCode` 判分，两项均记录 `elapsedMs` 和 `checkedAt`。失败时 `stderr` 最多保留 2000 字符。路径被拒或评分器运行出错时命令非零退出。
 
 ## Dry-run 结果（2026-12-13）
 

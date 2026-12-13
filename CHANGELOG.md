@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.28.3] - 2026-12-14
+
+### Tests / Docs
+
+- 新增 `evals/stage1/tasks/planted-dedupe`、`planted-clamp` 预植入缺陷 fixtures 与 `evals/stage1/score.mjs`；base visible 通过、hidden 失败，修复后均通过。
+- 记录预植入缺陷 dry-run：前 5 张 C/D 工单模型均自行修复隐藏边界，checks 全过；说明必须固定候选/只做无关改动，不能依赖自然犯错。
+
 ## [0.28.2] - 2026-12-13
 
 ### Fixed

@@ -1,0 +1,79 @@
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative, resolve } from 'node:path'
+
+const tasks = join(import.meta.dirname, 'tasks')
+const sources = new Map([
+  ['planted-dedupe', 'src/dedupe.js'],
+  ['planted-clamp', 'src/clampLimit.js'],
+  ['merge', 'src/merge.js'],
+  ['pagination', 'src/clampLimit.js'],
+])
+
+function regularFile(root, name) {
+  const path = join(root, name)
+  if (realpathSync(path) !== path || !lstatSync(path).isFile()) {
+    throw new Error(`Invalid fixture file: ${name}`)
+  }
+  return path
+}
+
+function run(cwd, args) {
+  const start = performance.now()
+  const result = spawnSync('npm', args, {
+    cwd, encoding: 'utf8', timeout: 30_000,
+    env: {
+      PATH: process.env.PATH,
+      HOME: cwd,
+      npm_config_offline: 'true',
+      npm_config_node_options: '--permission --allow-fs-read=.',
+    },
+  })
+  if (result.error) throw result.error
+  const exitCode = result.status ?? 1
+  return {
+    exitCode,
+    elapsedMs: Math.round(performance.now() - start),
+    checkedAt: new Date().toISOString(),
+    ...(exitCode !== 0 ? { stderr: result.stderr.slice(0, 2000) } : {}),
+  }
+}
+
+function score(taskDir, worktree) {
+  const task = resolve(taskDir)
+  const source = sources.get(relative(tasks, task))
+  if (!source || realpathSync(task) !== task) {
+    throw new Error('Invalid Stage 1 task directory')
+  }
+  if (!lstatSync(resolve(worktree)).isDirectory()) throw new Error('Invalid worktree directory')
+  const root = realpathSync(worktree)
+  const check = regularFile(task, 'check.js')
+  const test = regularFile(root, 'test.js')
+  const implementation = regularFile(root, source)
+
+  // Never run candidate package scripts, npm configuration or a worktree copy of check.js.
+  const cwd = mkdtempSync(join(tmpdir(), 'stage1-score-'))
+  try {
+    mkdirSync(join(cwd, 'src'))
+    copyFileSync(implementation, join(cwd, source))
+    copyFileSync(test, join(cwd, 'test.js'))
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+      private: true, type: 'commonjs', scripts: { test: 'node test.js', check: 'node check.js' },
+    }))
+    const visible = run(cwd, ['test'])
+    copyFileSync(check, join(cwd, 'check.js'))
+    const hidden = run(cwd, ['run', 'check'])
+    return { visible, hidden }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+}
+
+try {
+  if (process.argv.length !== 4) throw new Error('Usage: node score.mjs <task-dir> <worktree>')
+  console.log(JSON.stringify(score(process.argv[2], process.argv[3])))
+} catch (error) {
+  console.error(error.message)
+  process.exitCode = 1
+}
