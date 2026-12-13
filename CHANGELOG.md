@@ -2,6 +2,18 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.28.0] - 2026-12-13
+
+### Added
+
+- Stage 1.5A 可执行验收 checks：`fleet_evidence` / `fleet_verify` 可附带最多 5 条 `{id, command, expectedExitCode}`，宿主持久化执行并返回 `acceptanceChecks`。
+- checks 与上下文命令合并去重，缓存和 evidenceDigest 绑定 `checksHash`；失败、超时、错误或未 allowlist 的 check 一律阻止 `passed`，返回 `check_failed`。
+- checks 不进入 worker 的 Context Pack/prompt，由 root/Challenger 在完成后提供；返工文本会隐藏具体验收命令。
+
+### Changed
+
+- 数据库 schema 升级到 v11，支持重启后复核现有检查集。
+
 ## [0.27.2] - 2026-12-13
 
 ### Docs

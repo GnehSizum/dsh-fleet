@@ -201,9 +201,15 @@ function addReviewGuards(db: DatabaseSync): void {
   if (!columns.has('verify_request')) db.exec('ALTER TABLE reviews ADD COLUMN verify_request TEXT')
 }
 
+function addAcceptanceChecks(db: DatabaseSync): void {
+  if (!db.prepare('PRAGMA table_info(evidence_snapshots)').all().some(row => row.name === 'checks')) {
+    db.exec("ALTER TABLE evidence_snapshots ADD COLUMN checks TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks))")
+  }
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
-  addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards,
+  addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
 ]
 
 function version(db: DatabaseSync): number {

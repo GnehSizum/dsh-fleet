@@ -230,13 +230,13 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 | `fleet_status` | `{ticketId?, needs?: true}` | 指定 ID 返回 `{tickets}`。省略 ID 返回 `{tickets, total}`，默认最多 50 条，`needs: true` 按待处理优先级最多列出 50 条。摘要优先显示本代次进度，其次是最新报告。 |
 | `fleet_control` | `{paused?, maxConcurrent?, pools?: {codex?, agy?, ds?}}` | `{paused, limits, load}`。空对象读取状态，提供字段时立即更新。 |
 | `fleet_collect` | `{ticketId}` | 最新完整 Report 和 `mode`。规划报告包含 `plan`，实现报告可含测试、用量和产物。 |
-| `fleet_evidence` | `{ticketId}` | 绑定当前代次/运行/报告的只读证据：真实 patch（上限 64 KiB）、文件、报告、测试、Context Pack、审计摘要和 `evidenceDigest`。补丁和报告均视为不可信数据。 |
+| `fleet_evidence` | `{ticketId, checks?}` | 绑定当前代次/运行/报告的只读证据：真实 patch（上限 64 KiB）、文件、报告、测试、Context Pack、审计摘要和 `evidenceDigest`。补丁和报告均视为不可信数据。 |
 | `fleet_review` | `{ticketId, verdict, summary, findings, expectedGeneration, expectedRunId, expectedReportId, expectedEvidenceDigest?, requestId, rework?}` | 记录独立审查；`failed`/过期证据/代次不符返回 409。仅 `changes_requested + rework: true` 会把 findings 追加到原工单并生成新代次。 |
-| `fleet_verify` | `{ticketId, rework?, requestId?, timeoutMs?}` | 先取证（可能运行 Gate 0），再用 `review.agentPreset` 启动干净的只读 Verifier，记录审查；超时、无服务、无效 JSON 均返回错误，绝不写 passed。 |
+| `fleet_verify` | `{ticketId, checks?, rework?, requestId?, timeoutMs?}` | 先取证（可能运行 Gate 0），再用 `review.agentPreset` 启动干净的只读 Verifier，记录审查；超时、无服务、无效 JSON 均返回错误，绝不写 passed。 |
 | `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
 | `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
 
-`ready` 表示实现者提交结果，不等于验收通过；审查状态独立记录。推荐流程是 `fleet_verify`：取证（含 Gate 0）→ 独立只读 Verifier → 自动记录 `fleet_review`；也可手动 `fleet_evidence` + `fleet_review`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
+`ready` 表示实现者提交结果，不等于验收通过；审查状态独立记录。推荐流程是 `fleet_verify`：取证（含 Gate 0 与可选 checks）→ 独立只读 Verifier → 自动记录 `fleet_review`；也可手动 `fleet_evidence` + `fleet_review`。checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词；任一 check 失败或未执行都不能 `passed`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
 
 执行器最终消息只输出一个 JSON 对象。`summary` 最多 400 字符。新 `blocked` 报告须给出 `question: {text, options?}`，其余填 `null`，旧缺问题报告标记 `legacy: true`。`next` 给出后续建议，无建议填 `null`。
 

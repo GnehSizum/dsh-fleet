@@ -1,4 +1,4 @@
-# Fleet 工单验收（Stage 1B）
+# Fleet 工单验收（Stage 1.5A）
 
 普通根会话可以调用 `fleet_verify` 委托本地 DSH 子会话独立验收，也可以用 `fleet_evidence` 取证后自行调用 `fleet_review`。这三个工具均不挂载到 worker、普通子会话和工具权限裁决会话。`fleet_verify` 仅处理当前根会话发起的工单。手动取证和审查默认限当前会话，跨会话管理须显式设置 `global: true`。
 
@@ -89,9 +89,42 @@ verification:
 - `gate0` 汇总状态、原因、实际执行数和自报数。未提供命令或禁用时明确返回 `skipped` 和 `no_commands` 或 `disabled`，不据此判定测试通过。启用且提供命令时，只有“宿主实际执行、但 worker 未报告或退出码不同”的命令会置 `integrityMismatch: true`，包括 worker 未报测试、宿主实际运行的情况。worker 额外自报、宿主未执行的命令列入 `unverifiedCommands`，视为未验证而非失败；宿主执行的全部测试通过时 Gate 0 仍可 `passed`。其余宿主测试失败/超时/错误返回 `failed`。
 - 宿主使用精简环境，不继承代理和认证环境变量，设置 CI、npm 离线等标志。**没有操作系统级网络或文件隔离。** 仓库脚本、依赖和测试本身可运行任意代码，可能联网或读写宿主可访问的文件。只在可信仓库和隔离的低权限环境中启用，无法信任待测代码时请设 `enabled: false`。
 
+### 工单完成后附加可执行验收
+
+根会话或 Challenger 在 worker 完成后提供 `checks`，由根会话在调用 `fleet_evidence` 或 `fleet_verify` 时传入。不要放进 `fleet_delegate`、Context Pack 或 worker 提示。worker 自报的命令不能替代验收。Verifier 只读取宿主的 `acceptanceChecks`，没有执行权限。
+
+例如，部署方预先准备好可信的边界测试程序，程序从当前工作树加载待测实现。配置时把公开命令和验收命令都列入完整白名单。
+
+```yaml
+verification:
+  allowedCommands:
+    - pnpm test
+    - node /opt/fleet-checks/intervals.cjs
+    - node /opt/fleet-checks/import.cjs invalid
+```
+
+以下参数可用于两个工具。第二项约定输入无效时程序正常退出并返回 2。
+
+```json
+{
+  "ticketId": "ticket-example",
+  "checks": [
+    {"id": "integer-adjacency", "command": "node /opt/fleet-checks/intervals.cjs"},
+    {"id": "invalid_import", "command": "node /opt/fleet-checks/import.cjs invalid", "expectedExitCode": 2}
+  ]
+}
+```
+
+- 最多 5 项。`id` 唯一，限 1–32 个英文字母、数字、下划线或连字符。`command` 非空且最多 300 字符。`expectedExitCode` 为整数，默认 0。不要包含凭据。
+- 宿主先处理 `context.commands`，再处理 checks，合并重复空格并按整条命令去重，共享 Gate 0 的数量、时间和输出限制。相同命令只执行一次，各 id 分别比较退出码。仅公开命令参与 worker 自报一致性检查，公开命令仍须满足 Gate 0。
+- `fleet_evidence` 的 `acceptanceChecks` 按输入顺序返回 `id`、`command`、`status`、`exitCode`、`expectedExitCode`、`duration`（毫秒）、`outputHash` 和 `truncated`。仅正常结束且退出码匹配时为 `passed`。退出码不符为 `failed`，超时为 `timeout`，启动错误为 `error`。未列入白名单、含 shell 语法、禁用验证或超出预算而未执行的项均为 `rejected`。`checksSummary` 给出通过、失败（含超时和错误）、拒绝的数量。
+- 任一项未通过时，两条审查路径都会拒绝写入 `passed`，返回 409 `check_failed`。有明确缺陷时记录 `changes_requested`，缺少有效结果时记录 `insufficient_evidence`。返工说明只描述问题，避免复述隐藏命令。
+
 ### 缓存与审计快照
 
-数据库自动升级到 v10。宿主结果按工单、代次、运行、HEAD 和 `commandsHash` 持久化，哈希同时覆盖命令、验证配置和完整补丁指纹。同一 HEAD 下的未提交改动也会触发重新验证。重复取证、重启或审查可复用结果。审查和面板 GET 不启动脚本，需要验证但缓存缺失时返回 409，请先调用 `fleet_evidence`。
+数据库自动升级到 v11。宿主结果按工单、代次、运行、HEAD 和 `commandsHash` 持久化，哈希覆盖命令、验证配置、完整补丁指纹和 `checksHash`。检查项的 id、命令、顺序或预期退出码变化，以及同一 HEAD 下的未提交改动，都会改变缓存键。重复取证、重启或审查可复用相同结果。审查和面板 GET 不启动脚本，需要验证但缓存缺失时返回 409，请先调用 `fleet_evidence`。
+
+每次主动取证都要传完整检查集，省略等同于空数组。相同工单、代次、运行、报告和 HEAD 以最近成功取证的检查集为准。`evidenceDigest` 同时绑定 `checksHash`、`acceptanceChecks` 及汇总。手动审查直接传回本次摘要即可。更换检查集后须用新摘要和新请求 ID。
 
 首次取证按工单、代次、运行、报告和 HEAD 冻结最近最多 20 条脱敏审计摘要，返回 `snapshotVersion: 1`。同一绑定复用该版本，不自动刷新。新增审计不会单独使审查失效。`evidenceDigest` 绑定快照及版本、任务与上下文、完整报告、补丁指纹、范围结果、宿主测试、差异标记和 Gate 0 摘要。实质内容变化后，旧摘要提交会返回 409。
 
@@ -129,7 +162,7 @@ verification:
 }
 ```
 
-- `passed` 表示验收条件有证据支持。无发现时传 `findings: []`。越界时拒绝通过并返回 `scope_violation`。测试不一致或验证失败分别返回 `integrity_mismatch`、`gate0_failed`。这些情况仍可记录下面两种结论。跳过的检查不阻止人工审查。
+- `passed` 表示验收条件有证据支持。无发现时传 `findings: []`。越界时拒绝通过并返回 `scope_violation`。测试不一致或验证失败分别返回 `integrity_mismatch`、`gate0_failed`。这些情况仍可记录下面两种结论。Gate 0 跳过时仍可人工审查，显式提供的 checks 必须全部通过。
 - `changes_requested` 表示有可复现或可定位的缺陷。仅在明确需要原票返工时设置 `rework: true`。
 - `insufficient_evidence` 表示证据不足，例如关键补丁被截断且缺少对应测试。用 `summary` 指明缺少的依据。
 

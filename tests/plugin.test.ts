@@ -1646,7 +1646,7 @@ it('freezes audit, reuses verified results across restarts and rejects stale, mi
   }
 }, 30_000)
 
-async function verifierFixture(review = {}) {
+async function verifierFixture(review = {}, verification = {}) {
   const stateDir = await tempDir('plugin-verify')
   const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
   let close: () => Promise<void>
@@ -1693,7 +1693,7 @@ async function verifierFixture(review = {}) {
     effect: (setup: () => () => Promise<void>) => { close = setup() },
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as Context
-  const config = Config({ stateDir, deliver: { enabled: false }, verification: { allowedCommands: [command] }, review })
+  const config = Config({ stateDir, deliver: { enabled: false }, verification: { allowedCommands: [command], ...verification }, review })
   const runtime = new FleetRuntime(ctx, config)
   runtime.mount()
   runtime.control({ paused: true })
@@ -1701,6 +1701,131 @@ async function verifierFixture(review = {}) {
   return { config, runtime, root, other, children, ticketId, runId, dir, file, store, ready, verify, reply,
     services, startActivation, dispose }
 }
+
+it('validates acceptance checks on both tools without starting a verifier', async () => {
+  const { root, ticketId, startActivation } = await verifierFixture()
+  const valid = { id: 'a_1-B', command: 'node check.cjs' }
+  for (const checks of [[valid, valid], Array.from({ length: 6 }, (_, i) => ({ ...valid, id: String(i) })),
+    ...['', 'x'.repeat(33), 'a/b', 'a b', 'a\n'].map(id => [{ ...valid, id }]),
+    [{ ...valid, command: ' ' }], [{ ...valid, command: 'x'.repeat(301) }],
+    [{ ...valid, expectedExitCode: 1.5 }], [{ ...valid, extra: true }]]) {
+    for (const tool of ['fleet_evidence', 'fleet_verify']) {
+      await expect(root.call(tool, { ticketId, checks })).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+    }
+  }
+  expect(startActivation).not.toHaveBeenCalled()
+})
+
+it('runs each argv once, binds the latest checks to review and keeps hidden tests separate from Gate 0', async () => {
+  const command = 'node check.cjs boundary'
+  const { config, root, ticketId, file, runId, store } = await verifierFixture({}, {
+    allowedCommands: ['node check.cjs', command], maxOutputBytes: 8,
+  })
+  const calls = join(config.stateDir, 'calls')
+  await writeFile(file, [
+    `require('node:fs').appendFileSync(${JSON.stringify(calls)}, process.argv[2] ? 'B' : 'A')`,
+    "if (process.argv[2]) { console.log('boundary output'); process.exitCode = 7 }",
+  ].join('\n'))
+  const checks = [{ id: 'public', command: 'node  check.cjs' }, { id: 'hidden', command, expectedExitCode: 7 },
+    { id: 'alias', command: ' node  check.cjs boundary ', expectedExitCode: 7 }]
+  const collect = () => root.call('fleet_evidence', { ticketId, checks }) as Promise<
+    Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }>>
+  const first = await collect()
+  expect(first).toMatchObject({ status: 200, checksHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    gate0: { status: 'passed', executed: 1 }, integrityMismatch: false, checksSummary: { passed: 3, failed: 0, rejected: 0 },
+    acceptanceChecks: [
+      { id: 'public', status: 'passed', expectedExitCode: 0, exitCode: 0 },
+      { id: 'hidden', command, status: 'passed', exitCode: 7, expectedExitCode: 7, duration: expect.any(Number),
+        outputHash: expect.stringMatching(/^[a-f0-9]{64}$/), truncated: true },
+      { id: 'alias', status: 'passed', exitCode: 7 },
+    ] })
+  expect(first.hostVerifiedTests).toHaveLength(1)
+  expect(JSON.stringify(store.getTicket(ticketId)?.context)).not.toContain('boundary')
+  expect(await collect()).toEqual(first)
+  expect(await readFile(calls, 'utf8')).toBe('AB')
+  const submit = (expectedEvidenceDigest: string, verdict = 'passed') => root.call('fleet_review', {
+    ticketId, expectedGeneration: 1, expectedRunId: runId, expectedReportId: first.reportId, expectedEvidenceDigest,
+    requestId: verdict + expectedEvidenceDigest, verdict, findings: [], summary: 'review',
+  })
+  checks[1].expectedExitCode = 0
+  const second = await collect()
+  expect(second.checksHash).not.toBe(first.checksHash)
+  expect(second.evidenceDigest).not.toBe(first.evidenceDigest)
+  expect(second.acceptanceChecks[1]).toMatchObject({ status: 'failed', exitCode: 7, expectedExitCode: 0 })
+  expect(second.checksSummary).toEqual({ passed: 2, failed: 1, rejected: 0 })
+  expect(await submit(first.evidenceDigest)).toMatchObject({ status: 409 })
+  expect(await submit(second.evidenceDigest)).toMatchObject({ status: 409, code: 'check_failed' })
+  for (const verdict of ['changes_requested', 'insufficient_evidence']) {
+    expect(await submit(second.evidenceDigest, verdict)).toMatchObject({ status: 200 })
+  }
+  expect(await readFile(calls, 'utf8')).toBe('ABAB')
+  using db = new DatabaseSync(join(config.stateDir, 'fleet.sqlite'))
+  db.exec("UPDATE verification_results SET tests = json_set(tests, '$[1].outputHash', 'changed')")
+  expect(await submit(second.evidenceDigest)).toMatchObject({ status: 409, error: expect.stringContaining('证据已变化') })
+}, 30_000)
+
+it('gives only host check results to the read-only verifier and guards rejected checks, replay and rework', async () => {
+  const injection = 'node check.cjs | cat'
+  const { verify, startActivation, reply, dispose, store, ticketId } = await verifierFixture({}, {
+    allowedCommands: ['node check.cjs', injection],
+  })
+  const checks = [{ id: 'pipe', command: injection }, { id: 'missing', command: 'node check.cjs extra' }]
+  expect(await verify({ checks })).toMatchObject({ status: 409, code: 'check_failed' })
+  expect(store.latestReview(ticketId)).toBeNull()
+  expect(dispose).toHaveBeenCalledOnce()
+  const prompt = startActivation.mock.calls[0][0].prompt[0]
+  if (prompt.type !== 'text') throw new Error('missing prompt')
+  expect(prompt.text).toContain('未列入白名单或未执行不能算通过')
+  const data = JSON.parse(prompt.text.split('\n\n').at(-1)!)
+  expect(data).toMatchObject({ checksSummary: { failed: 0, rejected: 2 },
+    acceptanceChecks: checks.map(check => ({ ...check, status: 'rejected', exitCode: null, duration: 0, outputHash: null })) })
+  Object.assign(reply, { verdict: 'changes_requested', summary: injection, findings: [{ severity: 'major', message: checks[1].command }] })
+  const args = { checks, requestId: 'hidden', rework: true }
+  const result = await verify(args)
+  expect(result).toMatchObject({ status: 200, review: { verdict: 'changes_requested', evidenceDigest: data.evidenceDigest } })
+  expect(await verify(args)).toEqual(result)
+  expect(await verify({ ...args, checks: [] })).toMatchObject({ status: 409 })
+  expect(startActivation).toHaveBeenCalledTimes(2)
+  const input = store.continuationForTicket(store.getTicket(ticketId)!)!
+  for (const { command } of checks) expect(input.text).not.toContain(command)
+}, 30_000)
+
+it('blocks verifier passes on timeouts, spawn errors and unexecuted checks', async () => {
+  const commands = ['node check.cjs wait', 'missing-fleet-executable', 'node check.cjs skipped']
+  const { verify, file, startActivation } = await verifierFixture({}, {
+    allowedCommands: ['node check.cjs', ...commands], timeoutMs: 500, maxCommands: 3,
+  })
+  await writeFile(file, "if (process.argv[2]) setInterval(() => {}, 1000)")
+  const checks = commands.map((command, i) => ({ command, id: String(i) }))
+  expect(await verify({ checks })).toMatchObject({ status: 409, code: 'check_failed' })
+  const prompt = startActivation.mock.calls[0][0].prompt[0]
+  if (prompt.type !== 'text') throw new Error('missing prompt')
+  expect(JSON.parse(prompt.text.split('\n\n').at(-1)!)).toMatchObject({
+    checksSummary: { passed: 0, failed: 2, rejected: 1 },
+    acceptanceChecks: [{ status: 'timeout' }, { status: 'error' }, { status: 'rejected' }],
+  })
+}, 30_000)
+
+it('rejects an in-flight verifier pass after the root replaces its check set', async () => {
+  const { root, ticketId, verify, dispose, store } = await verifierFixture()
+  const checks = [{ id: 'first', command: 'node check.cjs' }]
+  dispose.mockImplementationOnce(async () => {
+    expect(await root.call('fleet_evidence', { ticketId, checks: [{ ...checks[0], id: 'new' }] }))
+      .toMatchObject({ status: 200, checksSummary: { passed: 1 } })
+  })
+  expect(await verify({ checks })).toMatchObject({ status: 409, error: expect.stringContaining('证据已变化') })
+  expect(store.latestReview(ticketId)).toBeNull()
+  expect(await verify({ checks })).toMatchObject({ status: 200, review: { verdict: 'passed' } })
+}, 30_000)
+
+it('never accepts a skipped check when host verification is disabled', async () => {
+  const { verify, root, ticketId } = await verifierFixture({}, { enabled: false })
+  const checks = [{ id: 'disabled', command: 'node check.cjs' }]
+  expect(await root.call('fleet_evidence', { ticketId, checks })).toMatchObject({
+    gate0: { status: 'skipped', reason: 'disabled' }, acceptanceChecks: [{ status: 'rejected', exitCode: null }],
+  })
+  expect(await verify({ checks })).toMatchObject({ status: 409, code: 'check_failed' })
+})
 
 it('spawns a restricted independent verifier from the owning root and records a bound pass only on demand', async () => {
   const { config, runtime, root, other, children, ticketId, runId, dir, verify, startActivation, dispose } = await verifierFixture()
@@ -1724,7 +1849,8 @@ it('spawns a restricted independent verifier from the owning root and records a 
   expect(data).toMatchObject({ ticketId, runId, generation: 1, reportId: '1', brief: 'Verify this',
     context: { constraints: ['keep API'], acceptance: ['exit zero'] }, patch: expect.stringContaining('initial patch'),
     report: { summary: 'done' }, tests: [{ exitCode: 0 }], hostVerifiedTests: [{ exitCode: 0 }],
-    gate0: { status: 'passed' }, scope: { status: 'passed' }, audit: expect.any(Array), evidenceDigest: expect.any(String) })
+    gate0: { status: 'passed' }, scope: { status: 'passed' }, audit: expect.any(Array), evidenceDigest: expect.any(String),
+    acceptanceChecks: [], checksSummary: { passed: 0, failed: 0, rejected: 0 } })
   expect(children[0].tools.size).toBe(0)
   expect(children[0].agent.ctx.tools.restrict).toHaveBeenCalledWith({ allow: [] })
   await expect([...children[0].hooks][0]({} as ToolExecution, vi.fn())).resolves.toMatchObject({ kind: 'deny' })

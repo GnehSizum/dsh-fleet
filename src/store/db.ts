@@ -4,7 +4,9 @@ import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope 
 import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
 import { contextSchema, type ContextPack } from '../app/context.ts'
 import type { HostTest } from '../app/verification.ts'
-import { findingSignature, reviewSchema, reworkText, type EvidenceBinding, type ReviewRequest, type ReviewSummary } from '../app/review.ts'
+import {
+  checksHash, findingSignature, reviewSchema, reworkText, type AcceptanceCheck, type EvidenceBinding, type ReviewRequest, type ReviewSummary,
+} from '../app/review.ts'
 import { redact, redactDetail, redactedJson } from '../app/redact.ts'
 import type { FailureCategory } from '../executors/errors.ts'
 import type { DeliveryHealth } from '../health.ts'
@@ -1001,18 +1003,32 @@ export class TicketStore {
     return { status: 200, result: { ticketId, requestId, generation }, queued: this.requireTicket(ticketId) }
   }
 
-  evidenceSnapshot({ ticketId, generation, runId, reportId, head }: EvidenceKey & { reportId: string }) {
+  evidenceChecks({ ticketId, generation, runId, reportId, head }: EvidenceKey & { reportId: string }): AcceptanceCheck[] {
+    const row = this.db.prepare(`SELECT checks FROM evidence_snapshots
+      WHERE ticket_id = ? AND generation = ? AND run_id = ? AND report_id = ? AND head = ? AND version = 1`)
+      .get(ticketId, generation, runId, reportId, head)
+    return row ? JSON.parse(row.checks as string) : []
+  }
+
+  evidenceSnapshot({ ticketId, generation, runId, reportId, head }: EvidenceKey & { reportId: string }, checks?: AcceptanceCheck[]) {
     const snapshotVersion = 1
     const key = [ticketId, generation, runId, reportId, head, snapshotVersion]
     return this.write(() => {
-      const row = this.db.prepare(`SELECT audit FROM evidence_snapshots
+      const row = this.db.prepare(`SELECT audit, checks FROM evidence_snapshots
         WHERE ticket_id = ? AND generation = ? AND run_id = ? AND report_id = ? AND head = ? AND version = ?`).get(...key)
-      if (row) return { snapshotVersion, audit: JSON.parse(row.audit as string) as AuditEntry[] }
+      if (row) {
+        if (checks && row.checks !== JSON.stringify(checks)) {
+          this.db.prepare(`UPDATE evidence_snapshots SET checks = ?
+            WHERE ticket_id = ? AND generation = ? AND run_id = ? AND report_id = ? AND head = ? AND version = ?`)
+            .run(JSON.stringify(checks), ...key)
+        }
+        return { snapshotVersion, audit: JSON.parse(row.audit as string) as AuditEntry[] }
+      }
       const audit = this.listAudit(ticketId, 20).map(({ actor, action, detail, createdAt }) => ({
         actor: redact(actor).slice(0, 80), action: redact(action).slice(0, 80), detail: redact(detail).slice(0, 300), createdAt,
       }))
-      this.db.prepare(`INSERT INTO evidence_snapshots (ticket_id, generation, run_id, report_id, head, version, audit)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(...key, JSON.stringify(audit))
+      this.db.prepare(`INSERT INTO evidence_snapshots (ticket_id, generation, run_id, report_id, head, version, audit, checks)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(...key, JSON.stringify(audit), JSON.stringify(checks ?? []))
       return { snapshotVersion, audit }
     })
   }
@@ -1066,7 +1082,7 @@ export class TicketStore {
     return { status: 200, result: { ticketId, requestId, generation: expectedGeneration + Number(row.rework) } }
   }
 
-  recordReview(input: ReviewRequest, reviewer: string, binding: EvidenceBinding & { patchDigest: string }, snapshot: Ticket,
+  recordReview(input: ReviewRequest, reviewer: string, binding: EvidenceBinding & { patchDigest: string; checksHash?: string }, snapshot: Ticket,
     maxReworks = 2, verifyRequest?: string): ContinuationResult {
     const request = reviewSchema.parse(input)
     return this.write(() => {
@@ -1084,6 +1100,9 @@ export class TicketStore {
           this.db.prepare('SELECT 1 FROM inputs WHERE request_id = ? UNION ALL SELECT 1 FROM cancellations WHERE request_id = ?')
             .get(requestId, requestId)) return { status: 409 }
 
+      const checks = this.evidenceChecks({ ticketId, generation: expectedGeneration, runId: expectedRunId,
+        reportId: expectedReportId, head: binding.head })
+      if (binding.checksHash !== undefined && binding.checksHash !== checksHash(checks)) return { status: 409 }
       if (rework) {
         const previous = this.db.prepare(`SELECT findings, patch_digest FROM reviews
           WHERE ticket_id = ? AND rework = 1 ORDER BY id DESC LIMIT 2`).all(ticketId)
@@ -1097,7 +1116,7 @@ export class TicketStore {
         }
       }
       const result = rework
-        ? this.continueTicket(ticketId, request, 'input', reworkText(request))
+        ? this.continueTicket(ticketId, request, 'input', reworkText(request, checks))
         : { status: 200 as const, result: { ticketId, requestId, generation: expectedGeneration } }
       if (result.status !== 200) return result
       this.db.prepare(`INSERT INTO reviews (ticket_id, generation, run_id, report_id, base_commit, head,

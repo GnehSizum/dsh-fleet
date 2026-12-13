@@ -5,6 +5,7 @@ import type { DeploymentConfig } from '../deployment.ts'
 import { signalProcessGroup } from '../executors/process.ts'
 import type { Report } from '../reports/schema.ts'
 import { redact } from './redact.ts'
+import type { AcceptanceCheck } from './review.ts'
 
 type Settings = DeploymentConfig['verification']
 
@@ -19,6 +20,21 @@ export interface HostTest {
 }
 
 const totalTimeoutMs = 600_000
+
+export function summarizeChecks(checks: AcceptanceCheck[], results: HostTest[]) {
+  const acceptanceChecks = checks.map(({ id, command, expectedExitCode }) => {
+    const test = results.find(test => test.command === command)
+    const status = !test || test.status === 'limit' ? 'rejected'
+      : test.status === 'completed' ? (test.exitCode === expectedExitCode ? 'passed' : 'failed') : test.status
+    return {
+      id, command, status, exitCode: test?.exitCode ?? null, expectedExitCode, duration: test?.durationMs ?? 0,
+      outputHash: test?.outputHash ?? null, truncated: test?.truncated ?? false,
+    }
+  })
+  const rejected = acceptanceChecks.filter(check => check.status === 'rejected').length
+  const passed = acceptanceChecks.filter(check => check.status === 'passed').length
+  return { acceptanceChecks, checksSummary: { passed, failed: checks.length - passed - rejected, rejected } }
+}
 
 // Match whole argv lists. An allowed executable alone must never authorize arbitrary flags.
 export function allowedCommand(command: string, allowed: string[]) {
