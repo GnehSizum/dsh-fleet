@@ -62,7 +62,9 @@ class FixtureModel extends LlmAdapter {
           + 'Read the file back to verify the contents. Return a ready JSON report after verifying it. Do not commit.',
       } : {}
       const name = rootPtc ? 'run_code' : tool
-      const input = JSON.stringify(rootPtc ? { code: `return await tools.${tool}(${JSON.stringify(args)})`,
+      // DSH 0.3 runs a scoped REPL: no top-level return; inspect() publishes the result.
+      const code = `const result = await tools.${tool}(${JSON.stringify(args)})\ninspect(JSON.stringify(result))`
+      const input = JSON.stringify(rootPtc ? { code,
         description: live ? 'Delegate the worker acceptance task' : 'Read Fleet status' } : args)
       yield { type: 'block-start', blockType: 'tool-call', index: 0 }
       yield { type: 'tool-call-delta', index: 0, id: toolCallId, name, argumentsDelta: input }
@@ -75,7 +77,11 @@ class FixtureModel extends LlmAdapter {
     assert.ok(!result.isError, `${result.name} returned a tool error: ${textOf(result).slice(0, 240)}`)
     const payload = JSON.parse(textOf(result))
     if (live) assert.match(payload.ticketId, /^[a-f0-9-]{36}$/)
-    else assert.deepEqual(payload, { tickets: [], total: 0 })
+    else {
+      assert.deepEqual(payload.tickets, [])
+      assert.equal(payload.total, 0)
+      assert.equal(payload.running, 0)
+    }
     this.payload = payload
     const text = 'Fleet tool result confirmed.'
     yield { type: 'block-start', blockType: 'text', index: 0 }
@@ -107,8 +113,14 @@ async function run(ctx, fixture) {
   const { agent } = await ctx.sessionController.resolveAgent(sessionId)
   assert.ok(agent, 'Web host did not resolve the root session')
   assert.equal(ctx.agentPresets.composedPreset(agent.ctx), preset, 'Root session preset')
-  for (const name of fleetTools) {
-    assert.ok(ctx.tools.get(name, agent), `Root ${preset} scope is missing ${name}; tools service is loaded`)
+  if (rootPtc) {
+    // A PTC root exposes only the program transport; the Fleet tools are checked
+    // through the SDK bindings in the system prompt by the fixture model below.
+    assert.ok(ctx.tools.get('run_code', agent), 'Root ptc scope is missing run_code; tools service is loaded')
+  } else {
+    for (const name of fleetTools) {
+      assert.ok(ctx.tools.get(name, agent), `Root ${preset} scope is missing ${name}; tools service is loaded`)
+    }
   }
   const text = live ? 'Delegate the worker acceptance task to a DS worker.' : 'Read Fleet status.'
   agent.followup({ id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
