@@ -38,6 +38,7 @@ function fixture(server = endpoint, runtime?: Pick<FleetRuntime, 'promptSettings
   'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>) {
   const fleet = {
     status: vi.fn<Parameters<typeof fleetRoute>[1]['status']>(() => ({ tickets: [], total: 0 })),
+    evidence: vi.fn<FleetRuntime['evidence']>(),
     detail: vi.fn<Parameters<typeof fleetRoute>[1]['detail']>(),
     cancel: vi.fn<FleetRuntime['cancel']>(async () => ({ cancelled: true })),
     answer: vi.fn<Parameters<typeof fleetRoute>[1]['answer']>(),
@@ -377,7 +378,7 @@ it('returns the ticket list and looks up detail by decoded ticket ID', async () 
     id: 'ticket-a', title: 'Example', kind: 'codex', mode: 'implement', state: 'queued', acknowledged: false,
     brief: 'Example', repo: '/repo', cwd: '/repo', branch: 'fleet/example', attempts: 0, generation: 0, createdAt: 1, updatedAt: 1,
   } as const
-  const detail = { ticket, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
+  const detail = { ticket, review: null, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
     usage: { inputTokens: null, outputTokens: null, totalTokens: null }, usageByRun: [] }
   fleet.detail.mockReturnValueOnce(detail)
   expect(await call(prefix)).toEqual({ status: 200, payload: { tickets: [], total: 0, offset: 0, limit: 50 } })
@@ -440,7 +441,7 @@ it('maps session to initiatorSession and combines it with needs, state and kind'
   const ticket = {
     id: 'ticket-a', title: 'Example', repo: '/repo', kind: 'ds', mode: 'implement', state: 'blocked', stage: 'attention', acknowledged: false,
     usage: { inputTokens: null, outputTokens: null, totalTokens: null },
-    initiatorSession, generation: 1, currentRunId: 'run', elapsedMs: 0, runElapsedMs: 0, summary: null, model: null, effort: null,
+    initiatorSession, review: null, generation: 1, currentRunId: 'run', elapsedMs: 0, runElapsedMs: 0, summary: null, model: null, effort: null,
   } as const
   fleet.status.mockReturnValueOnce({ tickets: [ticket], total: 1, running: 0 })
   expect(await call(`${prefix}?session=${encodeURIComponent(initiatorSession)}&needs=true&state=blocked&kind=ds`)).toEqual({
@@ -952,4 +953,15 @@ it('only requeues matching current deliveries from the local panel and preserves
     store.close()
     await rm(stateDir, { recursive: true, force: true })
   }
+})
+
+it('guards read-only evidence and forwards binding conflicts', async () => {
+  const { fleet, call } = fixture()
+  const path = `${prefix}/task/evidence`
+  expect((await call(path, { headers: { host: headers.host } })).status).toBe(403)
+  expect((await call(path, { method: 'POST' })).status).toBe(404)
+  expect(fleet.evidence).not.toHaveBeenCalled()
+  fleet.evidence.mockResolvedValueOnce({ status: 409, error: 'changed' })
+  expect(await call(path)).toMatchObject({ status: 409, payload: { error: 'changed' } })
+  expect(fleet.evidence).toHaveBeenCalledWith('task')
 })

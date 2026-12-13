@@ -6,7 +6,7 @@ import { ticketAction } from '../src/app/control.ts'
 import {
   adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
   initialTicketFilters, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
-  pruneSelection, togglePage, toggleTicket,
+  orderedFindings, pruneSelection, togglePage, toggleTicket,
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
@@ -284,4 +284,10 @@ it('routes delivery warnings to a dedicated filter across ticket states', () => 
   const filters = healthTicketFilters({ type: 'delivery', pending: 3, stuck: 1, dropped: 2 })
   expect(filters).toEqual({ tab: 'tickets', state: 'deliveryIssues', kind: 'all', offset: 0, q: '' })
   expect(ticketQueryString({ ...filters, limit: 20 })).toBe('offset=0&limit=20&deliveryIssues=true')
+})
+
+it('orders findings by severity without reordering the stored review', () => {
+  const findings = (['minor', 'blocker', 'major', 'blocker'] as const).map((severity, i) => ({ severity, message: String(i) }))
+  expect(orderedFindings(findings).map(item => item.message)).toEqual(['1', '3', '2', '0'])
+  expect(findings[0].severity).toBe('minor')
 })

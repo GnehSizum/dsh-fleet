@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { renderContext, type ContextPack } from './context.ts'
 import packageInfo from '../../package.json' with { type: 'json' }
 import type { TicketMode } from '../executors/adapter.ts'
 import { promptSections, type PromptSection, type PromptSettings } from '../prompt-settings.ts'
@@ -36,6 +37,7 @@ export const recoveryNote = `[恢复] 这是中断后的续跑，不是新任务
 结束时照常输出 [报告]，在 summary 写明这次续跑补了什么。`
 
 interface PromptOptions {
+  context?: ContextPack
   mode?: TicketMode
   fallbackFrom?: string
   failure?: string
@@ -47,6 +49,7 @@ interface PromptOptions {
 
 export function buildPrompt(brief: string, cwd: string, recovered = false, options: PromptOptions = {}): string {
   const { mode, fallbackFrom, failure, answerInput, input, retry, promptSettings } = options
+  const context = options.context ? `\n\n${renderContext(options.context)}` : ''
   const answerNote = answerInput
     ? `[补充] 上一轮的问题：${answerInput.question}\n[补充] 用户回答：${answerInput.answer}\n`
     : ''
@@ -55,7 +58,7 @@ export function buildPrompt(brief: string, cwd: string, recovered = false, optio
     const inputNote = input === undefined ? '' : `[补充] ${input}\n`
     const retryNote = retry === undefined ? '' : `[重试] 上一轮失败：${retry}。\n`
     const recovery = recovered ? '\n[恢复] 参考已有会话和工作树证据继续规划。\n' : ''
-    return `[只读规划] ${brief}
+    return `[只读规划] ${brief}${context}
 
 [边界] 只读检查 ${cwd} 内的工作树，交付实施方案。不修改或创建文件、不安装依赖、不启动服务、不提交代码、不读取或输出凭据。允许查看源码、配置、Git 状态与历史。将需要运行的构建、测试或服务写入后续验证计划。任务、补充说明及团队约定均须遵守此边界。
 
@@ -71,7 +74,7 @@ ${planReportContract}`
     : `[重试] 上一次失败：${retry}。先检查 worktree 已有改动，不要重做已完成部分。\n`
   const boundary = (promptSettings?.boundary?.text ?? defaultSections.boundary).replaceAll('{cwd}', () => cwd)
   const verification = promptSettings?.verification?.text ?? defaultSections.verification
-  return `${fallbackNote}${answerNote}${inputNote}${retryNote}[任务] ${brief}
+  return `${fallbackNote}${answerNote}${inputNote}${retryNote}[任务] ${brief}${context}
 
 [边界] ${boundary}
 [验证] ${verification}${teamNotes?.trim() ? `\n[团队约定] ${teamNotes}` : ''}
@@ -89,10 +92,11 @@ export const defaultVersions = {
 }
 
 // Render every static fragment with fixed placeholders for all runtime inputs.
-function versionOf(promptSettings?: PromptSettings, mode: TicketMode = 'implement'): string {
+function versionOf(promptSettings?: PromptSettings, mode: TicketMode = 'implement', withContext = false): string {
   return fingerprintPromptTemplate(buildPrompt('<brief>', '{cwd}', true, {
     fallbackFrom: '<executor>', failure: '<failure>', answerInput: { question: '<question>', answer: '<answer>' },
     input: '<input>', retry: '<reason>', promptSettings, mode,
+    context: withContext ? { goal: '<context>' } : undefined,
   }))
 }
 
@@ -111,6 +115,7 @@ export function buildRunPrompt(brief: string, cwd: string, recovered: boolean, o
   const { mode = 'implement', promptSettings } = options
   const planning = mode === 'plan'
   const promptFragments = planning ? ['base', 'plan'] : ['base']
+  if (options.context) promptFragments.push('context')
   if (recovered) promptFragments.push('recovery')
   if (options.fallbackFrom && !planning) promptFragments.push('fallback')
   if (options.answerInput) promptFragments.push('answer')
@@ -119,7 +124,8 @@ export function buildRunPrompt(brief: string, cwd: string, recovered: boolean, o
   const overrides: PromptMetadata['overrides'] = planning ? [] : promptSections.filter((section) => promptSettings?.[section])
   if (promptSettings?.teamNotes?.trim()) overrides.push('team')
   const metadata: PromptMetadata = {
-    promptVersion: overrides.length ? versionOf(promptSettings, mode) : planning ? planTemplateVersion : templateVersion,
+    promptVersion: overrides.length || options.context
+      ? versionOf(promptSettings, mode, !!options.context) : planning ? planTemplateVersion : templateVersion,
     promptFragments, packageVersion: packageInfo.version, promptRevision: promptSettings?.revision ?? 0, overrides,
   }
   return { prompt: buildPrompt(brief, cwd, recovered, options), metadata }

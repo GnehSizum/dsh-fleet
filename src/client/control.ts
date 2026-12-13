@@ -1,7 +1,7 @@
 import type { FleetControlUpdate } from '../app/control.ts'
 import { queueBacklogMs, type FleetHealth } from '../health.ts'
 import type { TicketStage } from '../store/db.ts'
-import { maxBatchReadSize } from '../ticket-input.ts'
+import { maxBatchReadSize, type ReviewRequest } from '../ticket-input.ts'
 
 export const kinds = ['codex', 'agy', 'ds'] as const
 export const panelTabs = ['needs', 'tickets', 'settings'] as const
@@ -10,6 +10,11 @@ export const filterStates = ['open', 'queued', 'running', 'waiting', 'ready', 'b
 export type TicketFilterState = typeof filterStates[number]
 export const pageSizes = [10, 20, 50] as const
 const stages = ['attention', 'failedUnreviewed', 'readyUnreviewed', 'blockedLegacy'] as const satisfies readonly TicketStage[]
+
+export function orderedFindings(findings: ReviewRequest['findings']) {
+  const rank = { blocker: 0, major: 1, minor: 2 }
+  return findings.toSorted((a, b) => rank[a.severity] - rank[b.severity])
+}
 
 export function groupPendingTickets<T extends { stage: TicketStage | null }>(tickets: readonly T[]) {
   // The API orders the page by stage and creation time, including its tie-breaker.

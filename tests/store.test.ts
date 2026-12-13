@@ -21,7 +21,7 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-function insert(id: string, fields: Partial<Pick<Ticket, 'title' | 'kind' | 'repo' | 'mode' | 'writeScope' | 'initiatorSession'>> = {}) {
+function insert(id: string, fields: Partial<Pick<Ticket, 'title' | 'context' | 'kind' | 'repo' | 'mode' | 'writeScope' | 'initiatorSession'>> = {}) {
   return store.createTicket({
     id, title: 'Example', brief: '\n 原始需求\n', kind: 'codex', repo: dir, cwd: join(dir, id), branch: `fleet/test-${id}`,
     ...fields,
@@ -614,8 +614,8 @@ it('adds execution and permission metadata to a legacy database and preserves ex
 it('persists plan mode and read-only scope through retry, append and DB reopen', () => {
   expect(() => insert('invalid', { kind: 'ds', mode: 'plan' })).toThrow('requires kind="codex"')
   expect(store.getTicket('invalid')).toBeUndefined()
-  const scope = { kind: 'codex', mode: 'plan', writeScope: 'read-only' }
-  const ticket = insert('plan', { mode: 'plan', writeScope: 'workspace-write' })
+  const scope = { kind: 'codex', mode: 'plan', writeScope: 'read-only', context: { goal: 'token=[REDACTED]' } }
+  const ticket = insert('plan', { mode: 'plan', writeScope: 'workspace-write', context: { goal: 'token=fixture-marker' } })
   expect(ticket).toMatchObject(scope)
   const runId = store.beginRun(ticket, 'host')!
   for (const to of ['agy', 'ds'] as const) {
@@ -752,4 +752,32 @@ it('filters exactly the stuck and latest non-withdrawn failures and only retries
   expect(store.retryDelivery('12345678-stuck', '12345678-stuck')).toBe(false)
   expect(store.queryTickets({ deliveryIssues: true }).total).toBe(4)
   expect(store.claimDueDeliveries(Date.now(), 2)).toContainEqual(expect.objectContaining({ messageId: 'notice-12345678-stuck' }))
+})
+
+it('rolls back a rework if recording its review fails and rejects a superseded report', () => {
+  const ticket = insert('review')
+  const runId = store.beginRun(ticket, 'test-host')!
+  const binding = { baseCommit: 'a'.repeat(40), head: 'b'.repeat(40), evidenceDigest: 'c'.repeat(64) }
+  store.updateRun(runId, { baseCommit: binding.baseCommit })
+  store.finishRun(runId, 'ready', { state: 'ready', summary: 'done' }, 'done')
+  const ready = store.getTicket(ticket.id)!
+  const request = {
+    ticketId: ticket.id, expectedGeneration: ready.generation, expectedRunId: runId,
+    expectedReportId: store.latestReportView(ticket.id)!.reportId, expectedEvidenceDigest: binding.evidenceDigest,
+    requestId: 'review-request', verdict: 'changes_requested' as const, rework: true, summary: 'revise', findings: [],
+  }
+  const submit = () => store.recordReview(request, 'root', binding, ready)
+  using db = new DatabaseSync(dbPath)
+  db.exec("CREATE TRIGGER reject_review BEFORE INSERT ON reviews BEGIN SELECT raise(ABORT, 'write rejected'); END")
+  expect(submit).toThrow('write rejected')
+  expect(store.getTicket(ticket.id)).toEqual(ready)
+  expect(store.continuationForTicket(ready)).toBeUndefined()
+  expect(store.latestReview(ticket.id)).toBeNull()
+  db.exec('DROP TRIGGER reject_review')
+  expect(store.recordReview({ ...request, rework: false, verdict: 'insufficient_evidence', requestId: 'first' },
+    'root', binding, ready)).toMatchObject({ status: 200 })
+  expect(store.latestReview(ticket.id)).toMatchObject({ verdict: 'insufficient_evidence', generation: 1 })
+  store.appendReport(ticket.id, { state: 'ready', summary: 'replacement' })
+  expect(submit()).toEqual({ status: 409 })
+  expect(store.getTicket(ticket.id)).toEqual(ready)
 })

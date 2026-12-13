@@ -1,0 +1,119 @@
+import { isUtf8 } from 'node:buffer'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
+import { lstat, open, realpath } from 'node:fs/promises'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { redact } from '../app/redact.ts'
+
+const exec = promisify(execFile)
+const maxPatch = 64 * 1024
+const maxRead = 8 * 1024 * 1024
+const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--ignore-submodules=dirty']
+const sensitive = /(^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.git|credentials(?:\.json)?|id_(?:rsa|ed25519)|[^/]*\.(?:pem|key|p12|pfx))(?:\/|$)/i
+
+// No inherited Git overrides, optional index writes, lazy fetches, hooks or external diff helpers.
+export async function readGit(cwd: string, args: string[], signal?: AbortSignal) {
+  try {
+    const { stdout } = await exec('git', [
+      '--no-pager', '--no-replace-objects', '--literal-pathspecs',
+      '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'diff.autoRefreshIndex=false', ...args,
+    ], {
+      cwd, signal, timeout: 15_000, maxBuffer: maxRead, encoding: 'buffer',
+      env: { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+        GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
+    })
+    return new TextDecoder('utf-8', { fatal: true }).decode(stdout)
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (args[0] === 'config' && (error as { code?: number }).code === 1) return ''
+    throw new Error('无法安全读取 Git 证据，请检查工作树绑定、编码及大小限制')
+  }
+}
+
+function validatePath(path: string) {
+  if (path.length > 512 || /[\\\p{Cc}]/u.test(path) || path.split('/').some(part => !part || part === '.' || part === '..') ||
+      sensitive.test(path)) throw new Error('证据包含敏感文件或不安全路径，拒绝读取')
+}
+
+function newFilePatch(path: string, mode: number, data: Buffer) {
+  const header = `diff --git a/${path} b/${path}\nnew file mode ${mode & 0o100 ? '100755' : '100644'}\n`
+  if (!data.length) return header
+  if (data.includes(0) || !isUtf8(data)) return header + 'Binary files differ\n'
+  const text = data.toString()
+  const body = text.replace(/\n$/, '')
+  let lines = 1
+  for (const byte of data.subarray(0, -1)) if (byte === 10) lines++
+  return header + `--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines} @@\n+${body.replaceAll('\n', '\n+')}\n` +
+    (text.endsWith('\n') ? '' : '\\ No newline at end of file\n')
+}
+
+export async function readPatch(dir: string, baseCommit: string, signal?: AbortSignal) {
+  const run = (...args: string[]) => readGit(dir, args, signal)
+  // --no-textconv does not disable clean/process filters on unstaged files.
+  if (await run('config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$')) {
+    throw new Error('仓库配置了外部 Git 过滤器，无法只读取证')
+  }
+  const head = (await run('rev-parse', '--verify', 'HEAD')).trim()
+  const ranges = [[baseCommit, head], ['--cached', head], []]
+  const hash = createHash('sha256').update(head)
+  const files = new Set<string>()
+  for (const range of ranges) {
+    const raw = await run(...diff, '--raw', '--no-abbrev', '-z', ...range, '--')
+    hash.update(JSON.stringify(raw))
+    const parts = raw.split('\0')
+    for (let i = 0; i < parts.length - 1; i += 2) {
+      if (!/^:(?:100[0-7]{3}|000000) (?:100[0-7]{3}|000000) [a-f0-9]+ [a-f0-9]+ [AMD]$/.test(parts[i])) {
+        throw new Error('证据包含符号链接、子模块或未合并文件，拒绝读取')
+      }
+      files.add(parts[i + 1])
+    }
+  }
+  const others = new Set((await run('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean))
+  for (const path of others) files.add(path)
+  if (files.size > 500) throw new Error('证据超过 500 个变更文件，请缩小变更范围')
+  const root = await realpath(dir)
+  let size = 0
+  let additions = ''
+  for (const path of files) {
+    validatePath(path)
+    const full = join(root, path)
+    const stat = await lstat(full).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    hash.update(JSON.stringify([path, others.has(path), stat?.mode, stat?.size]))
+    if (!stat && !others.has(path)) continue
+    if (!stat?.isFile() || stat.nlink !== 1 || await realpath(full) !== full) {
+      throw new Error('证据路径异常或包含链接，拒绝读取')
+    }
+    size += stat.size
+    if (size > maxRead) throw new Error('变更文件超过 8 MiB 只读限制，请缩小变更范围')
+    const file = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const current = await file.stat()
+      if (current.ino !== stat.ino || current.dev !== stat.dev || current.size !== stat.size) throw new Error('取证期间文件变化')
+      const data = Buffer.alloc(stat.size)
+      if ((await file.read(data)).bytesRead !== stat.size) throw new Error('取证期间文件变化')
+      hash.update(data)
+      if (others.has(path)) additions += newFilePatch(path, stat.mode, data)
+    } finally {
+      await file.close()
+    }
+  }
+
+  let patch = ''
+  for (const range of ranges) {
+    const part = await run(...diff, '--patch', '--full-index', ...range, '--')
+    if (part.includes('\0')) throw new Error('拒绝读取二进制补丁')
+    if (Buffer.byteLength(patch) + Buffer.byteLength(part) > maxRead) throw new Error('补丁超过 8 MiB 只读限制')
+    patch += part
+  }
+  patch += additions
+  hash.update(patch)
+  if ((await run('rev-parse', '--verify', 'HEAD')).trim() !== head) throw new Error('取证期间 HEAD 变化')
+  const safe = Buffer.from(redact(patch))
+  const truncated = safe.length > maxPatch || /^Binary files .*differ$/m.test(patch)
+  return { head, files: [...files].map(redact), fingerprint: hash.digest('hex'), truncated,
+    patch: safe.subarray(0, maxPatch).toString().replace(/\uFFFD$/, '') }
+}

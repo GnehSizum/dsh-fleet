@@ -164,9 +164,25 @@ function addAcknowledgedGeneration(db: DatabaseSync): void {
   }
 }
 
+function addTicketReviews(db: DatabaseSync): void {
+  if (!db.prepare('PRAGMA table_info(tickets)').all().some(({ name }) => name === 'context')) {
+    db.exec('ALTER TABLE tickets ADD COLUMN context TEXT CHECK (context IS NULL OR json_valid(context))')
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id),
+    report_id INTEGER NOT NULL REFERENCES reports(id), base_commit TEXT NOT NULL, head TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('passed', 'changes_requested', 'insufficient_evidence')),
+    summary TEXT NOT NULL, findings TEXT NOT NULL CHECK (json_valid(findings)),
+    reviewer TEXT, created_at INTEGER NOT NULL, evidence_digest TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE, rework INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS reviews_ticket ON reviews (ticket_id, id DESC)`)
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
-  addAcknowledgedGeneration,
+  addAcknowledgedGeneration, addTicketReviews,
 ]
 
 function version(db: DatabaseSync): number {

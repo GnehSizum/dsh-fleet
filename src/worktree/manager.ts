@@ -1,5 +1,6 @@
 import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
+import { readGit, readPatch } from './evidence.ts'
 import { runProcess } from '../executors/process.ts'
 
 export async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
@@ -43,17 +44,39 @@ export class WorktreeManager {
     return { ...location, baseCommit: base }
   }
 
-  private async existing(repo: string, location: Worktree, baseCommit?: string | null, signal?: AbortSignal) {
+  async evidence(ticket: { id: string; title: string; repo: string; cwd: string; branch: string; baseCommit?: string | null }, signal?: AbortSignal) {
+    const expected = this.location({ ticketId: ticket.id, slug: ticket.title })
+    if (ticket.cwd !== expected.dir || ticket.branch !== expected.branch || !ticket.baseCommit) {
+      throw new Error('工作树路径、分支或基准提交与工单绑定不符')
+    }
+    const verify = async () => {
+      const path = await realpath(ticket.cwd).catch(() => undefined)
+      if (!path || path !== join(await realpath(this.stateDir), 'work', ticket.id) ||
+          !(await lstat(join(path, '.git')).catch(() => undefined))?.isFile()) throw new Error('工作树缺失或路径绑定异常')
+      await this.existing(ticket.repo, expected, ticket.baseCommit, signal, readGit)
+      if ((await readGit(path, ['rev-parse', '--show-toplevel'], signal)).trim() !== path) {
+        throw new Error('工作树根目录不匹配')
+      }
+    }
+    await verify()
+    const before = await readPatch(ticket.cwd, ticket.baseCommit, signal)
+    const after = await readPatch(ticket.cwd, ticket.baseCommit, signal)
+    await verify()
+    if (before.head !== after.head || before.fingerprint !== after.fingerprint) throw new Error('取证期间工作树内容变化，请重新取证')
+    return after
+  }
+
+  private async existing(repo: string, location: Worktree, baseCommit?: string | null, signal?: AbortSignal, run = git) {
     const { dir, branch } = location
     const path = await realpath(dir)
-    const listing = await git(repo, ['worktree', 'list', '--porcelain', '-z'], signal)
+    const listing = await run(repo, ['worktree', 'list', '--porcelain', '-z'], signal)
     const record = listing.split('\0\0').find(record => record.startsWith(`worktree ${path}\0`))
     if (!record || record.split('\0').some(field => /^prunable(?: |$)/.test(field))) {
       throw new Error('工作树未在原仓库注册，请恢复原工作树后重试')
     }
-    const info = async (cwd: string) => (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], signal)).trim()
+    const info = async (cwd: string) => (await run(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], signal)).trim()
     if (await info(repo) !== await info(dir)) throw new Error('工作树仓库不匹配，请恢复原工作树后重试')
-    const current = (await git(dir, ['branch', '--show-current'], signal)).trim()
+    const current = (await run(dir, ['branch', '--show-current'], signal)).trim()
     if (current !== branch) {
       throw new Error(`工作树分支异常（${current || 'detached HEAD'}），请切回 ${branch} 后重试`)
     }
@@ -61,7 +84,7 @@ export class WorktreeManager {
       throw new Error('工作树缺失有效基准提交，请恢复原工单记录或重新派工')
     }
     try {
-      await git(dir, ['--no-replace-objects', 'merge-base', '--is-ancestor', baseCommit, 'HEAD'], signal)
+      await run(dir, ['--no-replace-objects', 'merge-base', '--is-ancestor', baseCommit, 'HEAD'], signal)
     } catch {
       signal?.throwIfAborted()
       throw new Error(`HEAD 无法追溯到基准提交 ${baseCommit}，请恢复原分支历史后重试`)

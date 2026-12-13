@@ -121,3 +121,19 @@ it('versions changes in team notes independently of the save revision and skips 
     promptVersion: modified.metadata.promptVersion, promptRevision: 4, overrides: ['team'],
   })
 })
+
+it.each(['plan', 'implement'] as const)('preserves brief priority and generation supplements with %s context', mode => {
+  const context = { goal: 'Ship', decisions: [{ decision: 'Keep API', reason: 'Compatibility' }] }
+  const { prompt, metadata } = buildRunPrompt(brief, cwd, true, { mode, context, input: 'Next step', retry: 'Failure' })
+  expect(prompt).toContain(brief + '\n\n[上下文]')
+  expect(prompt).toContain('以任务 brief 为准')
+  expect(prompt).toContain(JSON.stringify(context))
+  expect(prompt).toContain('Next step')
+  expect(prompt).toContain('Failure')
+  expect(metadata.promptFragments).toContain('context')
+  expect(metadata.promptVersion).not.toBe(mode === 'plan' ? planTemplateVersion : templateVersion)
+  const other = buildRunPrompt(brief, cwd, false, { mode, context: { goal: 'token=fixture-marker' } })
+  expect(other.metadata.promptVersion).toBe(metadata.promptVersion)
+  expect(other.prompt).not.toContain('fixture-marker')
+  expect(buildPrompt(brief, cwd, false, { mode })).not.toContain('[上下文]')
+})

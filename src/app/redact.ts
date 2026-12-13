@@ -1,13 +1,14 @@
 const mask = '[REDACTED]'
-const secretKey = /(?:^|[_-])(?:authorization|api[_-]?key|token|password)$/i
+const secretKey = /(?:^|[_-])(?:authorization|api[_-]?key|token|password|passwd|secret)$/i
 
 export function redact(text: string): string {
   return text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gi, mask)
-    .replace(/\bsk-[\w.-]+/gi, mask)
+    .replace(/\b(?:sk-[\w.-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16})/gi, mask)
+    .replace(/(\b[a-z][\w+.-]*:\/\/)[^/\s@]+@/gi, '$1' + mask + '@')
     .replace(/\bBearer\s+(?:\[REDACTED\]|[^\s"',;]+)/gi, 'Bearer ' + mask)
     .replace(/(\bAuthorization["']?\s*[:=]\s*)(?:\[REDACTED\]|[^\r\n]+)/gi, '$1' + mask)
-    .replace(/((?:\b|_)(?:api[_-]?key|token|password)["']?\s*[:=]\s*)(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi, '$1' + mask)
+    .replace(/((?:\b|_)(?:api[_-]?key|token|password|passwd|secret)["']?\s*[:=]\s*)(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi, '$1' + mask)
 }
 
 // Redact values before encoding so quotes, newlines and JSON structure remain intact.

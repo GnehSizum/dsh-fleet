@@ -669,6 +669,7 @@ export class Scheduler {
       // Settings saved while the worktree was being prepared must apply to this launch.
       initial = this.resolveConfig(ticket, settings)
       const promptOptions = {
+        context: ticket.context,
         mode: ticket.mode,
         fallbackFrom: ticket.fallbackFrom,
         failure: ticket.fallbackFrom && this.store.fallbackCode(ticket.id),

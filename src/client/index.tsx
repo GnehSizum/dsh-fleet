@@ -31,7 +31,7 @@ import { maxInputLength, type AppendInputRequest, type RetryRequest } from '../t
 import {
   adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
   initialTicketFilters, isComposing, kinds, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
-  pruneSelection, shouldSubmitAnswer, ticketError, ticketOutcome, togglePage, toggleTicket, type TicketAction,
+  orderedFindings, pruneSelection, shouldSubmitAnswer, ticketError, ticketOutcome, togglePage, toggleTicket, type TicketAction,
   type LimitDraft, type PanelTab, type TicketFilters, type TicketFilterState,
 } from './control.ts'
 import { judgeNameFields, parseJudgeDraft, type JudgeDraft } from './judge-settings.ts'
@@ -75,6 +75,8 @@ const zh = {
   ...quotaZh,
   ...clusterZh,
   ...ticketReportZh,
+  review: '审查', unreviewed: '未审查', passed: '通过', changes_requested: '需修改', insufficient_evidence: '证据不足',
+  needsFix: '需修复', reviewedGeneration: '审查代次 {generation}', blocker: '阻断', major: '严重', minor: '轻微',
   retryUnchanged: '按原覆盖重试', retryModel: '修正本票模型后重试', clearOverride: '清除单次覆盖', nextConfig: '下一轮预览（继承值以启动时为准）',
   noCatalogModel: '能力未知，目录未收录此模型。', noCatalogEffort: '能力未知，目录未提供推理档位。',
   noCatalogData: '能力未知，尚无可用目录。', noModelId: '能力未知，执行器将在启动时选择模型。',
@@ -211,6 +213,8 @@ const en: Record<keyof typeof zh, string> = {
   ...quotaEn,
   ...clusterEn,
   ...ticketReportEn,
+  review: 'Review', unreviewed: 'Not reviewed', passed: 'Passed', changes_requested: 'Changes requested', insufficient_evidence: 'Insufficient evidence',
+  needsFix: 'Needs fix', reviewedGeneration: 'Reviewed generation {generation}', blocker: 'Blocker', major: 'Major', minor: 'Minor',
   retryUnchanged: 'Retry with unchanged overrides', retryModel: 'Correct ticket model and retry', clearOverride: 'Clear ticket overrides', nextConfig: 'Next run preview (defaults resolve at launch)',
   noCatalogModel: 'Capabilities unknown. Model missing from catalog.', noCatalogEffort: 'Capabilities unknown. No effort levels listed.',
   noCatalogData: 'Capabilities unknown. No catalog available.', noModelId: 'Capabilities unknown. The executor chooses the model at launch.',
@@ -1217,6 +1221,27 @@ function reportRunLabel(t: T, { generation, runId }: { generation: number | null
   return t('reportRun', { generation: generation == null ? t('unknownVersion') : String(generation), runId: runId ?? t('unknownVersion') })
 }
 
+function ReviewCard({ data: { review, ticket }, t }: { data: TicketDetailData; t: T }) {
+  const current = review?.generation === ticket.generation
+  return <section className="fleet-review fleet-report-section fleet-cluster-card">
+    <h3>{t('review')} · {t(current ? review.verdict : 'unreviewed')}</h3>
+    {review && <>
+      <p className="fleet-muted">{t('reviewedGeneration', { generation: String(review.generation) })}
+        {!current && ` · ${t(review.verdict)}`}
+        {review.verdict === 'changes_requested' && <> <Pill tone="warning">{t('needsFix')}</Pill></>}
+      </p>
+      <p className="fleet-wrap">{review.summary}</p>
+      {!!review.findings.length && <ol>
+        {orderedFindings(review.findings).map(({ severity, file, line, message, evidence }, index) => <li key={index}>
+          <strong>{t(severity)}</strong> {file && <code>{file}</code>}{line && `:${line}`}
+          <p className="fleet-wrap">{message}</p>
+          {evidence && <code className="fleet-wrap fleet-muted">{evidence}</code>}
+        </li>)}
+      </ol>}
+    </>}
+  </section>
+}
+
 function ReportCard({ report, t, historical }: { report: TicketDetailData['report']; t: T; historical?: boolean }) {
   const [copyResult, setCopyResult] = useState<'copied' | 'copyError'>()
 
@@ -1588,6 +1613,7 @@ function TicketDetail({ row, t, onChange, revision, visibleOnly = false }: {
           {data.promptVersion && <p className="fleet-prompt">{promptMetadataLabel(t, data)}</p>}
         </div>
         {data.ticket.kind === 'agy' && <p className="fleet-missing" data-tone="warning">{t('agyBoundary')}</p>}
+        <ReviewCard data={data} t={t} />
         {!historical && data.report && <ReportCard report={data.report} t={t} />}
         {historical && data.report && <details className="fleet-events">
           <summary>{t('history')} · {reportRunLabel(t, data.report)}</summary>
@@ -1700,6 +1726,12 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, batch, narrow,
         <span className="fleet-elapsed">{t('totalTime')} {elapsed(elapsedMs)}</span>
       </div>
       <span className="fleet-ticket-summary fleet-wrap fleet-muted">{row.repo}</span>
+      {(row.review || state === 'ready') && <span className="fleet-ticket-summary fleet-review-status">
+        {row.review ? <>
+          {t('reviewedGeneration', { generation: String(row.review.generation) })} · {t(row.review.verdict)}
+          {row.review.verdict === 'changes_requested' && <> <Pill tone="warning">{t('needsFix')}</Pill></>}
+        </> : t('unreviewed')}
+      </span>}
       {description && <span className="fleet-ticket-summary fleet-ellipsis" title={description}>{description}</span>}
     </div>
     if (!batch) return option
@@ -2335,6 +2367,7 @@ function ClusterTicketContent({ ticketId, openPanel, openSidebar, t }: {
           {data.attention && <p className="fleet-cluster-summary">{data.attention.question}</p>}
           {report?.next && <p className="fleet-cluster-summary">{report.next}</p>}
         </section>}
+        <ReviewCard data={data} t={t} />
         {historical && data.report && <details className="fleet-cluster-card">
           <summary>{t('history')} · {reportRunLabel(t, data.report)}</summary>
           <p className="fleet-cluster-summary">{data.report.summary}</p>

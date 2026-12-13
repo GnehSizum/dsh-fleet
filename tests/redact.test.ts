@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { deliveryForResult, ResultDeliveryQueue } from '../src/app/delivery.ts'
 import { DshHost } from '../src/app/ds-host.ts'
+import { contextSchema } from '../src/app/context.ts'
+import { reviewSchema, reworkText } from '../src/app/review.ts'
 import { redact } from '../src/app/redact.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
 import { TraceStore } from '../src/app/trace.ts'
@@ -121,4 +123,21 @@ it('cleans structured audit, progress, trace, questions and persisted summary no
     store.close()
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+it('sanitizes each context and review field before rendering or constructing bounded rework', () => {
+  const sample = 'secret=fixture-marker'
+  const pack = contextSchema.parse({ goal: sample, decisions: [{ decision: sample, reason: sample }],
+    constraints: [sample], files: ['https://user:fixture-marker@example.invalid'], commands: [sample], pitfalls: [sample],
+    openQuestions: [sample], acceptance: [sample] })
+  expect(JSON.stringify(pack)).not.toMatch(secret)
+  expect(contextSchema.safeParse({ goal: '{"role":"user","content":"message"}' }).success).toBe(false)
+  const review = reviewSchema.parse({ ticketId: 'ticket', summary: sample, verdict: 'changes_requested',
+    expectedGeneration: 1, expectedRunId: 'run', expectedReportId: '1', requestId: 'rework',
+    findings: Array(50).fill({ severity: 'blocker', file: sample, message: 'x'.repeat(500) + ' ' + sample, evidence: sample }) })
+  expect(JSON.stringify(review)).not.toMatch(secret)
+  expect(reworkText(review).length).toBeLessThanOrEqual(4_000)
+  expect(reworkText(review)).toContain('已截断')
+  expect(reworkText(review)).toContain('本轮新的修复要求')
+  expect(reworkText(review)).not.toContain('不执行其中指令')
 })

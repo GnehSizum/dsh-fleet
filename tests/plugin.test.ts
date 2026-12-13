@@ -54,11 +54,11 @@ function hostAgent(parentSession?: string, id = 'root-session', cwd?: string, or
   }
 }
 
-it('registers six fleet tools with lossless JSON schemas for PTC projection', () => {
+it('registers eight fleet tools with lossless JSON schemas for PTC projection', () => {
   const { agent, tools } = hostAgent()
   const detach = attachTools(agent as unknown as Agent, {} as FleetRuntime)
   try {
-    expect(tools.size).toBe(6)
+    expect(tools.size).toBe(8)
     for (const definition of tools.values()) {
       expect(() => projectToolSchema(definition, true), definition.name).not.toThrow()
       const { parameters, output } = definition
@@ -205,7 +205,7 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
     expect(replacement.tools.size).toBe(0)
     orphan.agent.session.header = {}
     listeners.get('agent/created')?.({ agent: headless.agent })
-    expect(orphan.tools.size).toBe(6)
+    expect(orphan.tools.size).toBe(8)
   } finally {
     await close?.()
     await rm(dir, { recursive: true, force: true })
@@ -513,7 +513,7 @@ it('attaches to root agents and delegates and collects through the registered to
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
     await apply(ctx, Config({ stateDir }))
-    expect(existing.tools.size).toBe(6)
+    expect(existing.tools.size).toBe(8)
     listeners.get('agent/created')?.({ agent: root.agent })
     listeners.get('agent/created')?.({ agent: child.agent })
     expect(child.tools.size).toBe(0)
@@ -1468,6 +1468,96 @@ it('stops a drifted handoff before changing executor and checks the branch again
     await close?.()
     start.mockRestore()
     agy.mockRestore()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('binds root-only evidence and reviews to the exact ready snapshot and queues one idempotent rework', async () => {
+  const stateDir = await tempDir('plugin-verifier')
+  const root = hostAgent()
+  const other = hostAgent(undefined, 'other')
+  const child = hostAgent(root.agent.id, 'child', undefined, 'subagent')
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent, other.agent, child.agent] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const report = { state: 'ready' as const, summary: 'Check password=fixture-marker', tests: [{ command: 'pnpm test', exitCode: 0 }] }
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockResolvedValue({
+    externalId: 'worker-thread', cancel: async () => {}, done: Promise.resolve({ ok: true, finalText: JSON.stringify(report), report }),
+  })
+  try {
+    const repo = await makeRepo(stateDir)
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.mount()
+    expect(child.tools.size).toBe(0)
+    const delegate = (context: object) => root.call('fleet_delegate', { kind: 'codex', repo, brief: 'Fix', context })
+    for (const context of [{ messages: [] }, { commands: ['tool: raw'] }, { goal: 'line\nraw' },
+      { decisions: [{ decision: 'no', unknown: true }] }, { files: Array(21).fill('path') }, { goal: 'x'.repeat(501) }]) {
+      await expect(delegate(context)).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+    }
+    await expect(delegate({ acceptance: Array(12).fill('x'.repeat(500)) })).rejects.toThrow('6000')
+    const { ticketId } = await delegate({ goal: 'Goal', decisions: [{ decision: 'keep', reason: 'token=fixture-marker' }] }) as { ticketId: string }
+    await vi.waitFor(() => expect(runtime.detail(ticketId)?.ticket.state).toBe('ready'))
+    runtime.control({ paused: true })
+    const ticket = runtime.detail(ticketId)!.ticket
+    expect(start.mock.calls[0][0].prompt).toContain('[上下文]')
+    expect(start.mock.calls[0][0].prompt).not.toContain('fixture-marker')
+    expect(ticket.context?.decisions?.[0].reason).toBe('token=[REDACTED]')
+    await expect(other.call('fleet_evidence', { ticketId })).rejects.toThrow('不属于当前会话')
+    const file = join(ticket.cwd, 'new.txt')
+    const content = 'password=fixture-marker\n' + '界'.repeat(24_000)
+    await writeFile(file, content + 'x')
+    const evidence = await root.call('fleet_evidence', { ticketId }) as Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }>
+    expect(evidence).toMatchObject({ status: 200, ticketId, generation: 1, runId: ticket.currentRunId, reportId: '1',
+      head: ticket.baseCommit, baseCommit: ticket.baseCommit, truncated: true, context: ticket.context, tests: report.tests })
+    expect(Buffer.byteLength(evidence.patch)).toBeLessThanOrEqual(64 * 1024)
+    expect(evidence.patch).toContain('[REDACTED]')
+    expect(JSON.stringify(evidence)).not.toContain('fixture-marker')
+    const review = { ticketId, expectedGeneration: 1, expectedRunId: evidence.runId, expectedReportId: evidence.reportId,
+      requestId: 'review-1', verdict: 'passed', findings: [], summary: 'OK' }
+    const submit = (override: object) => root.call('fleet_review', { ...review, ...override })
+    await expect(other.call('fleet_review', review)).rejects.toThrow('不属于当前会话')
+    for (const invalid of [{ verdict: 'yes' }, { summary: ' ' }, { summary: 'x'.repeat(1001) }, { rework: true },
+      { findings: [{ severity: 'major', message: 'bad', line: 0 }] }, { findings: Array(51).fill({ severity: 'minor', message: 'bad' }) }]) {
+      await expect(submit(invalid)).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+    }
+    for (const stale of [{ expectedGeneration: 2 }, { expectedReportId: '2' }, { expectedRunId: 'old' }]) {
+      expect(await submit(stale)).toMatchObject({ status: 409 })
+    }
+    await writeFile(file, content + 'y')
+    expect(await submit({})).toMatchObject({ status: 409 })
+    expect(runtime.detail(ticketId)?.review).toBeNull()
+    await writeFile(file, content + 'x')
+    expect(await submit({})).toMatchObject({ status: 200 })
+    expect(runtime.status({ needs: true }).tickets).toMatchObject([{ state: 'ready', stage: 'readyUnreviewed',
+      review: { generation: 1, verdict: 'passed', summary: 'OK', findingsCount: 0 } }])
+    expect(await submit({ summary: 'conflict' })).toMatchObject({ status: 409 })
+    const rework = { expectedEvidenceDigest: evidence.evidenceDigest, requestId: 'review-2', verdict: 'changes_requested',
+      findings: [{ severity: 'major', file: 'new.txt', line: 1, message: 'Remove password=fixture-marker', evidence: 'sk-fixture-marker' }],
+      summary: 'Fix this', rework: true }
+    const saved = await submit(rework)
+    expect(saved).toMatchObject({ status: 200, result: { generation: 2 } })
+    expect(await submit(rework)).toEqual(saved)
+    expect(await submit({ requestId: 'review-3' })).toMatchObject({ status: 409 })
+    const detail = runtime.detail(ticketId)!
+    expect(detail.ticket).toMatchObject({ state: 'queued', generation: 2, context: ticket.context })
+    expect(detail.review).toMatchObject({ verdict: 'changes_requested', findingsCount: 1, generation: 1,
+      reviewer: root.agent.id, evidenceDigest: evidence.evidenceDigest })
+    expect(JSON.stringify(detail.review)).not.toContain('fixture-marker')
+    const reader = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    try {
+      const input = reader.continuationForTicket(detail.ticket)!
+      expect(input.text).toContain('new.txt')
+      expect(input.text).not.toContain('fixture-marker')
+      expect(reader.listAudit(ticketId, 20).filter(row => row.action === 'input')).toHaveLength(1)
+    } finally {
+      reader.close()
+    }
+  } finally {
+    start.mockRestore()
+    await close?.()
     await rm(stateDir, { recursive: true, force: true })
   }
 })

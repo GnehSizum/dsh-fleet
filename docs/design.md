@@ -394,14 +394,16 @@ dsh-fleet/
 
 | 工具 | 作用 | 返回 |
 | --- | --- | --- |
-| `fleet_delegate` | 按 `{ kind, brief, repo, mode?, title?, note?, model?, effort? }` 派工 | `{ ticketId }` |
+| `fleet_delegate` | 按 `{ kind, brief, repo, mode?, title?, note?, context?, model?, effort? }` 派工 | `{ ticketId }` |
 | `fleet_status` | 按 `{ ticketId?, needs?: true }` 查单票、最近工单或待处理工单 | ID、模式、状态、`stage`、耗时、摘要等 |
 | `fleet_collect` | 取完整 Report | `Report` 与 `mode`，如有则含 `plan` 或产物 |
+| `fleet_evidence` | 按票读取绑定 patch/report/tests/context/audit | 只读证据与 `evidenceDigest` |
+| `fleet_review` | 记录通过/需修改/证据不足及 findings，可原票返工 | `{ ticketId, generation }` |
 | `fleet_cancel` | 按 `{ ticketId, reason }` 取消 | `{ cancelled }` |
 | `fleet_control` | 查看或调整派工暂停状态和并发限额 | `{ paused, limits, load }` |
 | `fleet_trace` | 按 `{ ticketId, limit? }` 读结构化事件 | `{ events }` |
 
-只有 header 已确认的用户根会话注册上述六个工具。`fleet-<ticketId>` 仅对匹配的 DS worker 绑定 guard，`fleet-reviewer` 仅绑定工具限制。无 header 时记录日志，等后续 `agent/created` 事件重新判定。
+只有 header 已确认的用户根会话注册上述八个工具。`fleet-<ticketId>` 仅对匹配的 DS worker 绑定 guard，`fleet-reviewer` 仅绑定工具限制。无 header 时记录日志，等后续 `agent/created` 事件重新判定。
 
 `mode` 默认 `implement`，SQLite 迁移为旧工单填充该默认值。`plan` 仅允许 `kind: 'codex'`，其他组合返回参数错误。规划工单持久化 `write_scope='read-only'`，Codex 首次启动使用 `-s read-only`，续跑以 `sandbox_mode="read-only"` 应用相同限制。规划关闭自动审批和审批升级，不向 agy 或 DS 交接。重试、回答和追加说明沿用原票的模式。面板详情显示「模式：规划」或「模式：实现」，并展示规划报告的各部分。审计记录规划委派和结果，结果包含方案，启动 trace 记录模式。
 

@@ -9,7 +9,7 @@ import { modelRevisionSchema, modelSettingsUpdateSchema, retryModelSchema, sessi
 import { promptResetSchema, promptUpdateSchema } from './prompt-settings.ts'
 import type { FleetRuntime } from './runtime.ts'
 
-type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
+type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
   'acknowledge' | 'markBatchRead' | 'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
   'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
@@ -111,7 +111,7 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
       let ticketAction: string | undefined
       try {
         url = new URL(req.url ?? '/', 'http://localhost')
-        const match = /^\/fleet\/api\/tickets\/([^/]+)(?:\/(cancel|answer|retry|input|recheck|read|acknowledge|redeliver))?$/.exec(url.pathname)
+        const match = /^\/fleet\/api\/tickets\/([^/]+)(?:\/(evidence|cancel|answer|retry|input|recheck|read|acknowledge|redeliver))?$/.exec(url.pathname)
         if (match) {
           ticketId = decodeURIComponent(match[1])
           ticketAction = match[2]
@@ -243,6 +243,9 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
             return
           }
           json(res, 200, fleet.markBatchRead([...new Set(body.ticketIds)]))
+        } else if (req.method === 'GET' && ticketId && ticketAction === 'evidence') {
+          const result = await fleet.evidence(ticketId)
+          json(res, result.status, result)
         } else if (req.method === 'GET' && ticketId && !ticketAction) {
           const detail = fleet.detail(ticketId)
           if (detail) json(res, 200, detail)

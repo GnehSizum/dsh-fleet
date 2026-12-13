@@ -2,6 +2,20 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.26.0] - 2026-12-13
+
+### Added
+
+- 派工支持结构化 Context Pack（目标、约束、决策、验收标准、文件、命令、已知坑、待确认项），随工单持久化并进入提示词；超限、脱敏和旧库迁移均有校验。
+- 新增 `fleet_evidence`：按工单/代次/运行/报告绑定读取真实 patch、文件、报告、测试、上下文和审计摘要，限制大小、敏感路径、二进制和链接；证据变化返回 409。
+- 新增 `fleet_review`：记录 passed / changes_requested / insufficient_evidence 审查结论和 findings；可带幂等 requestId 将 changes_requested 返工追加到原工单，生成新代次。
+- 面板显示审查状态、finding 数和严重度；新增 `docs/VERIFIER.md` 描述根会话/Verifier 工作流。
+
+### Changed
+
+- 数据库 schema 升级到 v8，旧库自动迁移；审查不改变执行状态和待处理语义。
+- 修正审查返工提示词：修复要求作为本轮新指令传递，同时要求核实冲突、不盲目执行 findings 中的命令。
+
 ## [0.25.0] - 2026-12-13
 
 ### Added

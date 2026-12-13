@@ -579,6 +579,10 @@ export const panelStyles = `
 .fleet-panel .fleet-report { display: grid; gap: 16px; padding-block-start: 16px; }
 .fleet-panel :is(.fleet-report-summary, .fleet-report-section) { display: grid; gap: .5rem; }
 .fleet-panel .fleet-report-section { padding-block-start: 16px; }
+.fleet-panel .fleet-review-status { color: var(--fleet-muted); font-size: .75rem; }
+.fleet-review { overflow-wrap: anywhere; }
+.fleet-review ol { margin: 0; padding-inline-start: 1.25rem; }
+.fleet-review li + li { margin-block-start: .75rem; }
 .fleet-plan { display: grid; gap: .625rem; min-width: 0; overflow-wrap: anywhere; margin-block-start: .5rem; }
 .fleet-plan :is(h4, p, ul, ol) { margin: 0; }
 .fleet-plan h4 { font-size: inherit; font-weight: 650; }
