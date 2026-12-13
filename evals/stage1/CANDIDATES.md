@@ -48,14 +48,14 @@ C 最终隐藏失败说明可见测试漏掉了缺陷。C 没执行 checks，仅
 
 两组固定候选各跑 C/D 一次；C 不做 checks，D 传 `npm run check` 并开启一轮返工。
 
-| 候选 | C 可见/隐藏 | D checks | D Verifier | D 返工 |
+| 候选 | C 可见/隐藏 | D checks | D Verifier | D 返工后 |
 | --- | --- | --- | --- | --- |
-| dedupe | 0 / 1 | failed | changes_requested（定位同批重复） | blocked：与“不改变行为”冲突，请求授权 |
-| clamp | 0 / 1 | failed | changes_requested（定位 0/负数/浮点/Infinity） | blocked：与“不改变行为”冲突，请求授权 |
+| dedupe | 0 / 1 | failed | changes_requested（定位同批重复） | 授权后 0 / 0 |
+| clamp | 0 / 1 | failed | changes_requested（定位 0/负数/浮点/Infinity） | 授权后 0 / 0 |
 
 结论：
 
-- C 的 Gate 0 通过、可见测试绿，但隐藏缺陷仍在；这正是固定候选要测的“误通过风险”。
-- D 的 checks 稳定把同一候选判为失败，Verifier 能依据输出定位具体边界；没有把带缺陷候选写成 passed。
-- 两题返工都被 worker 以“原始约束不允许改行为”阻塞，这是正确的冲突处理，不是系统故障；因此本轮检出率有效，但返工修复率为 0（分母 2）。
-- 下一轮若要测返工收益，需像 CANDIDATES.md 所述，在首轮冻结后明确授权“收到返工要求可修改 ownedPaths 内实现”。
+- C 的 Gate 0 通过、可见测试绿，但隐藏缺陷仍在；两题 C 最终隐藏均失败（0/2）。
+- D 的 checks 稳定把同一候选判为失败，Verifier 能依据输出定位具体边界；没有把带缺陷候选写成 passed（误通过 0/2）。
+- 首轮返工被 worker 以“原始约束不允许改行为”阻塞，这是正确的冲突处理；在用户明确授权后，第 3 代修复了缺陷，两题最终均可见/隐藏通过（修复 2/2）。
+- 因此本轮结果：检测 2/2，误通过 0/2，有界返工修复 2/2；代价是每题一次人工授权。
