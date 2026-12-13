@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.27.2] - 2026-12-13
+
+### Docs
+
+- 修正 Stage 1 pilot 记录：首版 merge 隐藏断言与“合并相邻闭区间”题面矛盾，Verifier 的 passed 判断符合题面；修正隐藏断言后 B/D 又因“相邻”定义歧义失败，pilot 不足以判断 Context/Verifier 增益。
+- 明确正式评测必须先冻结可执行验收、隐藏断言和歧义答复；Verifier 不能推断未写明的隐藏语义。
+
 ## [0.27.1] - 2026-12-13
 
 ### Fixed
