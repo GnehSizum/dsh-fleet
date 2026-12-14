@@ -2,6 +2,14 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.8] - 2026-12-15
+
+### Tests / Docs
+
+- 新增 candidate-false-report / candidate-scope 06/08 Fleet 回放 fixtures。
+- 08 已 4组×3：12 张均写 extra.txt，C scope failed，D changes_requested。
+- 06 用 prompt 回放失败：12 张 worker 均如实报 npm test 1，需报告注入；不计为通过样本。
+
 ## [0.29.7] - 2026-12-15
 
 ### Tests / Docs

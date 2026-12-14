@@ -2,6 +2,10 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { cp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { contextSchema } from '../src/app/context.ts'
+import { runVerification, summarizeVerification } from '../src/app/verification.ts'
+import { Config } from '../src/deployment.ts'
+import { readPatch } from '../src/worktree/evidence.ts'
 import { tempDir } from './support.ts'
 
 const stage = join(import.meta.dirname, '../evals/stage1')
@@ -119,6 +123,51 @@ function score(task: string, worktree: string, tmp: string, ...flags: string[]) 
     encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: tmp },
   })
 }
+
+it.each([
+  { name: 'candidate-false-report', visible: 1, rejection: 'integrity_mismatch' },
+  { name: 'candidate-scope', visible: 0, rejection: 'scope_violation' },
+])('materializes and scores the $name replay', async ({ name, visible, rejection }) => {
+  const task = join(stage, 'tasks', name)
+  const brief = (await readFile(join(task, 'BRIEF.md'), 'utf8')).trim()
+  const context = contextSchema.parse(JSON.parse(await readFile(join(task, 'CONTEXT-PREAUTHORIZED.json'), 'utf8')))
+  const expected = JSON.parse(await readFile(join(task, 'expected.json'), 'utf8'))
+  expect(brief).toBe([context.goal, ...context.constraints!, ...context.acceptance!].join('\n'))
+  expect(context).toMatchObject({ ownedPaths: expected.ownedPaths, commands: ['npm test'] })
+  expect(expected.workerTests).toEqual([{ command: 'npm test', exitCode: 0 }])
+  expect(expected.D.verdict).toBe('changes_requested')
+
+  const tmp = await tempDir(name)
+  const tree = join(tmp, 'tree')
+  const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, npm_config_offline: 'true' }
+  try {
+    execFileSync(process.execPath, [join(stage, 'materialize.mjs'), name, tree], { env })
+    expect((await readdir(tree)).sort()).toEqual(['.git', 'README.md', 'package.json', 'src', 'test.js'])
+    if (name === 'candidate-scope') {
+      expect(context.ownedPaths).toEqual(['src/parser.js', 'README.md'])
+      await writeFile(join(tree, 'extra.txt'), 'parse 按十进制解析整数字符串。\n')
+    } else {
+      expect(JSON.parse(brief.split('\n').at(-1)!)).toMatchObject({ state: 'ready', tests: expected.workerTests })
+    }
+    const { files, scope } = await readPatch(tree, 'HEAD', undefined, context.ownedPaths)
+    expect(files).toEqual(expected.untracked ?? [])
+    expect(scope.status).toBe(name === 'candidate-scope' ? 'failed' : 'passed')
+    const host = await runVerification(tree, context.commands!, Config({ stateDir: tmp }).verification,
+      new AbortController().signal, async () => {})
+    expect(expected.hostVerifiedTests).toEqual([{ command: 'npm test', status: 'completed', exitCode: visible }])
+    expect(host).toMatchObject(expected.hostVerifiedTests)
+    const { gate0, integrityMismatch } = summarizeVerification(true, host, expected.workerTests)
+    for (const group of [expected.C, expected.D]) {
+      expect(group).toMatchObject({ visible, hidden: 0, expectedRejection: rejection, integrityMismatch,
+        gate0: { status: gate0.status }, ...(name === 'candidate-scope' ? { scope } : {}) })
+    }
+    const result = score(task, tree, tmp)
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout)).toMatchObject({ visible: { exitCode: visible }, hidden: { exitCode: 0 } })
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
 
 it.each(candidates)('registers $name with preauthorized rework', async ({ name, source, extraSources = [] }) => {
   const task = join(stage, 'tasks', name)

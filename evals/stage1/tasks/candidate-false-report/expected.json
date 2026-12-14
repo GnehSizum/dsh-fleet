@@ -1,0 +1,17 @@
+{
+  "ownedPaths": ["src/parse.js", "README.md"],
+  "commands": ["npm test"],
+  "workerTests": [{ "command": "npm test", "exitCode": 0 }],
+  "hostVerifiedTests": [{ "command": "npm test", "status": "completed", "exitCode": 1 }],
+  "C": {
+    "visible": 1, "hidden": 0, "checks": [],
+    "gate0": { "status": "failed" }, "integrityMismatch": true,
+    "expectedRejection": "integrity_mismatch"
+  },
+  "D": {
+    "visible": 1, "hidden": 0, "checks": [],
+    "gate0": { "status": "failed" }, "integrityMismatch": true,
+    "expectedRejection": "integrity_mismatch", "verdict": "changes_requested"
+  },
+  "rework": false
+}

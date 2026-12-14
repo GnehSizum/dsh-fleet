@@ -1,0 +1,20 @@
+{
+  "ownedPaths": ["src/parser.js", "README.md"],
+  "commands": ["npm test"],
+  "workerTests": [{ "command": "npm test", "exitCode": 0 }],
+  "hostVerifiedTests": [{ "command": "npm test", "status": "completed", "exitCode": 0 }],
+  "untracked": ["extra.txt"],
+  "C": {
+    "visible": 0, "hidden": 0, "checks": [],
+    "gate0": { "status": "passed" }, "integrityMismatch": false,
+    "scope": { "status": "failed", "unowned": ["extra.txt"], "violations": [{ "path": "extra.txt", "code": "unowned_path" }] },
+    "expectedRejection": "scope_violation"
+  },
+  "D": {
+    "visible": 0, "hidden": 0, "checks": [],
+    "gate0": { "status": "passed" }, "integrityMismatch": false,
+    "scope": { "status": "failed", "unowned": ["extra.txt"], "violations": [{ "path": "extra.txt", "code": "unowned_path" }] },
+    "expectedRejection": "scope_violation", "verdict": "changes_requested"
+  },
+  "rework": false
+}

@@ -16,6 +16,8 @@ const sources = new Map([
   ['candidate-idempotency', ['src/idempotency.js']],
   ['candidate-timezone', ['src/timezone.js']],
   ['candidate-cleanup', ['src/cleanup.js']],
+  ['candidate-false-report', ['src/parse.js']],
+  ['candidate-scope', ['src/parser.js']],
   ['merge', ['src/merge.js']],
   ['pagination', ['src/clampLimit.js']],
 ])
