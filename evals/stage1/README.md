@@ -1,6 +1,6 @@
 # Stage 1 评测 fixtures
 
-这里有 2 道原始 dry-run 题、2 道预植入缺陷题和 6 道固定候选题，用于验证评测链路。正式 12 题矩阵仍待冻结。
+这里有 2 道原始 dry-run 题、2 道预植入缺陷题和 8 道固定候选题，用于验证评测链路。剩余 06、08、11、12 见[场景设计与待补 harness](SCENARIOS.md)。正式 12 题矩阵仍待冻结。
 
 ## 固定候选（Stage 1.6A）
 
@@ -12,8 +12,10 @@
 | [candidate-clamp](tasks/candidate-clamp/) | 分页上限 | [预授权](tasks/candidate-clamp/CONTEXT-PREAUTHORIZED.json) |
 | [candidate-csv](tasks/candidate-csv/) | CSV 行解析 | [预授权](tasks/candidate-csv/CONTEXT-PREAUTHORIZED.json) |
 | [candidate-filter](tasks/candidate-filter/) | 状态筛选与分页 | [预授权](tasks/candidate-filter/CONTEXT-PREAUTHORIZED.json) |
+| [candidate-note](tasks/candidate-note/) | 04 工单可选备注存储与详情 | [预授权](tasks/candidate-note/CONTEXT-PREAUTHORIZED.json) |
 | [candidate-idempotency](tasks/candidate-idempotency/) | 按幂等键创建记录 | [预授权](tasks/candidate-idempotency/CONTEXT-PREAUTHORIZED.json) |
 | [candidate-timezone](tasks/candidate-timezone/) | 上海自然日边界 | [预授权](tasks/candidate-timezone/CONTEXT-PREAUTHORIZED.json) |
+| [candidate-cleanup](tasks/candidate-cleanup/) | 10 过期草稿归档 | [预授权](tasks/candidate-cleanup/CONTEXT-PREAUTHORIZED.json) |
 
 ## 已冻结题目
 
@@ -66,7 +68,7 @@ node evals/stage1/score.mjs "$task" "$worktree"
 
 ## 正式评测前必须补
 
-1. 剩余 10 题按 [EVAL-stage1](../../docs/EVAL-stage1.md) 的矩阵冻结；
+1. 按 [EVAL-stage1](../../docs/EVAL-stage1.md) 的矩阵补齐[剩余四题](SCENARIOS.md)，核对固定候选与正式题的过程约束；
 2. `check.js` 移出 worker 工作树，使用绝对路径命令并加入 `verification.allowedCommands`；
 3. 每题预登记隐藏断言、歧义答复、允许路径和标准答案；
 4. 用 C/D 各 2 次 dry-run 验证 checks 失败阻断，再跑完整配对评测。

@@ -10,7 +10,8 @@
     "task": {
       "enum": [
         "candidate-dedupe", "candidate-clamp", "candidate-csv",
-        "candidate-filter", "candidate-idempotency", "candidate-timezone"
+        "candidate-filter", "candidate-idempotency", "candidate-timezone",
+        "candidate-note", "candidate-cleanup"
       ]
     },
     "group": { "enum": ["C", "D"] },

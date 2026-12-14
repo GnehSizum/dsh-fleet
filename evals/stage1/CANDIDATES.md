@@ -8,8 +8,12 @@
 | `candidate-clamp` | 正整数上限 100，其他输入回退到 20。base 已正确处理 `null`，会错误接受 0、负数、小数、数字字符串和 Infinity | 0 / 1 | 0 / 0 |
 | `candidate-csv` | 引号内的逗号保留在字段内，`""` 还原为双引号，保留末列空字段，去掉行尾 CRLF | 0 / 1 | 0 / 0 |
 | `candidate-filter` | 先按 status 筛选再分页，保持原顺序。total 为匹配总数，翻到空页仍保留该值 | 0 / 1 | 0 / 0 |
+| `candidate-note`（04） | base 保存时丢失备注。检查 JSON 往返、详情 HTML 转义及旧记录、null、空字符串不显示备注段落 | 0 / 1 | 0 / 0 |
 | `candidate-idempotency` | 同键请求连续或间隔重放时返回首条记录，只写入一次。不同键即使同名也独立创建 | 0 / 1 | 0 / 0 |
 | `candidate-timezone` | 按 Asia/Shanghai 判断今天，包含当日零点，排除次日零点，跨 UTC 日期仍可属于同一天 | 0 / 1 | 0 / 0 |
+| `candidate-cleanup`（10） | base 提前归档恰好 30 天的草稿。检查带时区的临界时刻及前后 1 毫秒，只归档超过 30 天的草稿，保留顺序和输入 | 0 / 1 | 0 / 0 |
+
+04 用 JSON 字符串模拟存储和恢复。10 采用矩阵中的统一答复，按 30 × 24 小时计算。固定候选只评审已明确的行为，正式歧义题的先询问、答复前不删除仍需单独验证。
 
 ## 材料化与派发
 
@@ -40,7 +44,7 @@ Stage 1.6A 在首轮派发时就明确返工权限。两组使用同一份题面
 3. **收到 `changes_requested` 后**，预期 D 的 worker 直接在 `ownedPaths` 内修复并同步文档，无需人工答复，也不应因首轮限制再次 `blocked`。每代 ready 后先冻结快照，再用新 `requestId` 和同一检查集复验。最多返工两轮，最后一次设 `rework: false`。若仍因授权阻塞，记录原因并单列，不能代用户调用 `fleet_answer` 补授权。
 4. **逐代记录**，按下节独立判分，每代保存一条符合 [records.schema.json](records.schema.json) 的记录。`visible`、`hidden` 填退出码。C 的 `checkStatus`、`verdict` 均填 `null`。D 记录宿主原始状态（如 `failed`）和实际结论。`rework` 表示本代是否实际触发返工，`humanAnswer` 表示本代是否收到人工答复。
 
-六题的预期均为 C 可见/隐藏退出码 `0/1`。D 首轮同为 `0/1`，检查失败并由 Verifier 检出（`changes_requested`），返工后达到 `0/0` 且复验通过，全程 `humanAnswer: false`。文末的 C/D 实跑记录仅覆盖 dedupe 和 clamp。其余四题已通过本地评分器验证 base 和参考修复，尚未进行 C/D 配对实跑。
+八题的预期均为 C 可见/隐藏退出码 `0/1`。D 首轮同为 `0/1`，检查失败并由 Verifier 检出（`changes_requested`），返工后达到 `0/0` 且复验通过，全程 `humanAnswer: false`。文末的 C/D 实跑记录覆盖前期六题。note 和 cleanup 仅用本地评分器验证了 base 和参考修复，尚未进行 C/D 配对实跑。
 
 ## 独立判分
 
@@ -99,3 +103,9 @@ C 最终隐藏失败说明可见测试漏掉了缺陷。C 没执行 checks，仅
 - 1 次基础设施异常：csv D 首次 fleet_verify 返回 502 `verifier_invalid_json`，用新 requestId 重试成功并记录；不计为模型结果。
 
 累计固定候选实跑（含 dedupe/clamp）：C 8/8 隐藏失败，D 8/8 检出并在 2 代内修复。尚未跑完整 12 题 × 4 组 × 3 次。
+
+## note / cleanup 实跑（2026-12-14）
+
+- candidate-note / candidate-cleanup 各 C/D 一次：C 2/2 hidden 1；D 首轮 2/2 changes_requested，第 2 代 2/2 visible/hidden 0/0。
+- 累计固定候选 8 题（dedupe/clamp/csv/filter/idempotency/timezone/note/cleanup）：C 10/10 隐藏失败，D 10/10 检出并在 2 代内修复。
+- 剩余 06/08/11/12 的场景设计见 SCENARIOS.md，尚需专用 harness。

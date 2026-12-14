@@ -1,0 +1,9 @@
+{
+  "name": "candidate-cleanup",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "test": "node test.js",
+    "check": "node check.js"
+  }
+}

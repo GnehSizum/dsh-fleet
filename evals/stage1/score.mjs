@@ -12,8 +12,10 @@ const sources = new Map([
   ['candidate-clamp', ['src/clampLimit.js']],
   ['candidate-csv', ['src/csv.js']],
   ['candidate-filter', ['src/list.js', 'src/store.js']],
+  ['candidate-note', ['src/store.js', 'src/detail.js']],
   ['candidate-idempotency', ['src/idempotency.js']],
   ['candidate-timezone', ['src/timezone.js']],
+  ['candidate-cleanup', ['src/cleanup.js']],
   ['merge', ['src/merge.js']],
   ['pagination', ['src/clampLimit.js']],
 ])

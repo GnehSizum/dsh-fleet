@@ -49,12 +49,17 @@ const candidates = [
 }`,
   },
   {
-    name: 'candidate-filter', source: 'src/list.js', baseTask: null,
+    name: 'candidate-filter', source: 'src/list.js', extraSources: ['src/store.js'], baseTask: null,
     fix: `const { readPage } = require('./store')
 exports.list = (records, { status, offset, limit }) => {
   const matches = status === undefined ? records : records.filter(item => item.status === status)
   return readPage(matches, offset, limit)
 }`,
+  },
+  {
+    name: 'candidate-note', source: 'src/store.js', extraSources: ['src/detail.js'], baseTask: null,
+    fix: `exports.saveTicket = ({ id, title, note }) => JSON.stringify({ id, title, note })
+exports.loadTicket = data => JSON.parse(data)`,
   },
   {
     name: 'candidate-idempotency', source: 'src/idempotency.js', baseTask: null,
@@ -70,6 +75,13 @@ exports.listRecords = () => [...records.values()]`,
     fix: `const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' })
 exports.isToday = (timestamp, now) => date.format(new Date(timestamp)) === date.format(new Date(now))`,
   },
+  {
+    name: 'candidate-cleanup', source: 'src/cleanup.js', baseTask: null,
+    fix: `exports.cleanup = (records, now) => records.map(record =>
+  record.status === 'draft' && Date.parse(now) - Date.parse(record.updatedAt) > 30 * 86400000
+    ? { ...record, status: 'archived' }
+    : record)`,
+  },
 ]
 
 const fixtures = [...pairedFixtures, ...candidates]
@@ -80,11 +92,11 @@ function score(task: string, worktree: string, tmp: string, ...flags: string[]) 
   })
 }
 
-it.each(candidates)('registers $name with preauthorized rework', async ({ name, source }) => {
+it.each(candidates)('registers $name with preauthorized rework', async ({ name, source, extraSources = [] }) => {
   const task = join(stage, 'tasks', name)
   const schema = JSON.parse(await readFile(join(stage, 'records.schema.json'), 'utf8'))
   expect(schema.properties.task.enum).toContain(name)
-  const ownedPaths = name === 'candidate-filter' ? [source, 'src/store.js', 'README.md'] : [source, 'README.md']
+  const ownedPaths = [source, ...extraSources, 'README.md']
   const context = JSON.parse(await readFile(join(task, 'CONTEXT-PREAUTHORIZED.json'), 'utf8'))
   expect(context).toMatchObject({ ownedPaths, commands: ['npm test'], files: [...ownedPaths, 'test.js'] })
   expect(context.constraints).toContain('首轮完成后必须提交 ready，不要进入 waiting；收到 verifier 的返工要求后再按预授权修改。')

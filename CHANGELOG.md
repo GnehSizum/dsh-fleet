@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.3] - 2026-12-14
+
+### Tests / Docs
+
+- 新增 candidate-note、candidate-cleanup；补充 SCENARIOS.md（06/08/11/12 待补 harness）。
+- note/cleanup C 2/2 hidden 失败，D 2/2 检出并返工修复；累计固定候选 8 题、C 10/10 隐藏失败、D 10/10 检出修复。
+
 ## [0.29.2] - 2026-12-14
 
 ### Tests / Docs
