@@ -55,11 +55,14 @@ function hostAgent(parentSession?: string, id = 'root-session', cwd?: string, or
   }
 }
 
-it('registers nine fleet tools with lossless JSON schemas for PTC projection', () => {
+it('registers ten fleet tools with lossless JSON schemas for PTC projection', () => {
   const { agent, tools } = hostAgent()
   const detach = attachTools(agent as unknown as Agent, {} as FleetRuntime)
   try {
-    expect(tools.size).toBe(9)
+    expect(tools.size).toBe(10)
+    expect(tools.get('fleet_answer')?.parameters).toMatchObject({
+      additionalProperties: false, required: expect.arrayContaining(['ticketId', 'attentionId', 'requestId', 'answer']),
+    })
     for (const definition of tools.values()) {
       expect(() => projectToolSchema(definition, true), definition.name).not.toThrow()
       const { parameters, output } = definition
@@ -206,7 +209,7 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
     expect(replacement.tools.size).toBe(0)
     orphan.agent.session.header = {}
     listeners.get('agent/created')?.({ agent: headless.agent })
-    expect(orphan.tools.size).toBe(9)
+    expect(orphan.tools.size).toBe(10)
   } finally {
     await close?.()
     await rm(dir, { recursive: true, force: true })
@@ -514,7 +517,7 @@ it('attaches to root agents and delegates and collects through the registered to
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
     await apply(ctx, Config({ stateDir }))
-    expect(existing.tools.size).toBe(9)
+    expect(existing.tools.size).toBe(10)
     listeners.get('agent/created')?.({ agent: root.agent })
     listeners.get('agent/created')?.({ agent: child.agent })
     expect(child.tools.size).toBe(0)
@@ -778,13 +781,75 @@ it.each(['failed', 'blocked', 'waiting', 'ready'] as const)('continues a %s tick
   }
 })
 
-it('answers once, restarts a paused runtime and resumes the same ticket for the root session', async () => {
+it('keeps fleet_answer root-only and rejects stale attention without queueing a run', async () => {
+  const stateDir = await tempDir('plugin-answer-scope')
+  const root = hostAgent()
+  const denied = [hostAgent(root.agent.id, 'child'), hostAgent(undefined, 'fleet-verifier-test'), hostAgent(undefined, 'fleet-worker')]
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent, ...denied.map(host => host.agent)] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const path = join(stateDir, 'fleet.sqlite')
+  const store = new TicketStore(path)
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    runtime.mount()
+    runtime.control({ paused: true })
+    const ticketId = 'blocked'
+    for (const id of [ticketId, 'second']) {
+      store.createTicket({ id, kind: 'codex', repo: stateDir, cwd: join(stateDir, id), branch: id,
+        title: 'Test', brief: 'Test', initiatorSession: root.agent.id })
+    }
+    const block = (ticketId: string, text: string) => {
+      const runId = store.beginRun(store.getTicket(ticketId)!, 'test-host')!
+      store.finishRun(runId, 'blocked', { state: 'blocked', summary: text, question: { text } }, text)
+      return { ticketId, attentionId: store.pendingAttention(ticketId)!.attentionId, answer: 'Yes', requestId: 'request' }
+    }
+    const old = block(ticketId, 'First?')
+    const second = block('second', 'Another ticket?')
+    expect(await root.call('fleet_answer', { ...old, ticketId: second.ticketId })).toMatchObject({ status: 400 })
+    for (const host of denied) {
+      expect(host.tools.has('fleet_answer')).toBe(false)
+      expect(runtime.answer(ticketId, old, host.agent as unknown as Agent)).toMatchObject({ status: 403 })
+    }
+    store.updateTicket(ticketId, { state: 'queued' })
+    const current = block(ticketId, 'Replacement?')
+    expect(await root.call('fleet_answer', old)).toMatchObject({ status: 409 })
+    expect(await root.call('fleet_collect', { ticketId })).toMatchObject({
+      question: { text: 'Replacement?' }, attentionId: current.attentionId,
+    })
+    store.updateTicket(ticketId, { state: 'failed' })
+    expect(await root.call('fleet_answer', current)).toMatchObject({ status: 409 })
+    store.updateTicket(ticketId, { state: 'blocked' })
+    const db = new DatabaseSync(path)
+    try {
+      db.prepare('UPDATE tickets SET generation = generation + 1 WHERE id = ?').run(ticketId)
+    } finally {
+      db.close()
+    }
+    expect(await root.call('fleet_answer', current)).toMatchObject({ status: 409 })
+    expect(runtime.control().load.queued).toBe(0)
+    expect(store.listAudit(ticketId, 20).some(row => row.action === 'answer')).toBe(false)
+    expect(await root.call('fleet_answer', second)).toMatchObject({ status: 200 })
+    expect(await root.call('fleet_answer', { ...second, ticketId })).toMatchObject({ status: 409 })
+    expect(runtime.control().load.queued).toBe(1)
+  } finally {
+    store.close()
+    await close?.()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('answers once via fleet_answer, restarts a paused runtime and resumes the same ticket for the root session', async () => {
   const dir = await tempDir('plugin-answer')
   const stateDir = join(dir, 'state')
   const root = hostAgent()
+  const other = hostAgent(undefined, 'other')
   let close: (() => Promise<void>) | undefined
   const ctx = {
-    agents: { list: () => [root.agent] },
+    agents: { list: () => [root.agent, other.agent] },
     on: () => () => {},
     effect: (setup: () => () => Promise<void>) => { close = setup() },
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -810,7 +875,8 @@ it('answers once, restarts a paused runtime and resumes the same ticket for the 
     await vi.waitFor(() => expect(first.detail(ticketId)?.ticket.state).toBe('blocked'))
     const blocked = first.detail(ticketId)!
     expect(blocked).toMatchObject({ promptVersion: templateVersion, promptFragments: ['base'], packageVersion: expect.any(String) })
-    const attentionId = blocked.attention!.attentionId
+    const { attentionId } = await root.call('fleet_collect', { ticketId }) as { attentionId: string }
+    expect(attentionId).toBe(blocked.attention!.attentionId)
     expect(blocked.attention).toMatchObject({ question: question.text, options: question.options })
     expect(await root.call('fleet_status', { needs: true })).toMatchObject({
       total: 1, tickets: [{ id: ticketId, stage: 'attention', initiatorSession: root.agent.id }],
@@ -820,10 +886,25 @@ it('answers once, restarts a paused runtime and resumes the same ticket for the 
 
     first.control({ paused: true })
     const body = { attentionId, requestId: 'same-request', answer: '  Yes.\nKeep the edit.  ' }
-    const accepted = first.answer(ticketId, body)
+    const args = { ticketId, ...body }
+    const answer = (override = {}) => root.call('fleet_answer', { ...args, ...override })
+    for (const invalid of [{ global: true }, { extra: 1 }, { answer: '' }, { answer: '  ' }, { answer: '界'.repeat(44_000) },
+      { ticketId: ' ' }, { attentionId: ' ' }, { requestId: ' ' }, { requestId: undefined }, { answer: true }]) {
+      expect(await answer(invalid)).toMatchObject({ status: 400 })
+    }
+    expect(await other.call('fleet_answer', args)).toMatchObject({ status: 400 })
+    expect(await answer({ attentionId: 'unknown' })).toMatchObject({ status: 400 })
+    expect(first.detail(ticketId)?.attention).toEqual(blocked.attention)
+    const accepted = await answer()
     const generation = blocked.ticket.generation + 1
     expect(accepted).toEqual({ status: 200, result: { ticketId, attentionId, requestId: body.requestId, generation } })
+    expect(await answer()).toEqual(accepted)
     expect(first.answer(ticketId, body)).toEqual(accepted)
+    expect(await other.call('fleet_answer', args)).toMatchObject({ status: 400 })
+    expect(await answer({ answer: 'No' })).toMatchObject({ status: 409 })
+    expect(await answer({ attentionId: 'different' })).toMatchObject({ status: 409 })
+    expect(await answer({ requestId: 'another-request' })).toMatchObject({ status: 409 })
+    expect(await root.call('fleet_collect', { ticketId })).not.toHaveProperty('attentionId')
     expect(first.answer(ticketId, { ...body, answer: 'No' })).toEqual({ status: 409 })
     expect(first.answer(ticketId, { ...body, requestId: 'another-request' })).toEqual({ status: 409 })
     expect(first.status({ needs: true })).toEqual({ total: 0, tickets: [] })
@@ -837,7 +918,7 @@ it('answers once, restarts a paused runtime and resumes the same ticket for the 
 
     const restarted = new FleetRuntime(ctx, config)
     restarted.mount()
-    expect(restarted.answer(ticketId, body)).toEqual(accepted)
+    expect(await answer()).toEqual(accepted)
     expect(restarted.control().load.queued).toBe(1)
     restarted.control({ paused: false })
     await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(1))
@@ -853,7 +934,7 @@ it('answers once, restarts a paused runtime and resumes the same ticket for the 
     for (const text of [brief, question.text, body.answer]) expect(trace).not.toContain(JSON.stringify(text).slice(1, -1))
     expect(restarted.detail(ticketId)?.ticket.currentRunId).not.toBe(blocked.ticket.currentRunId)
     expect(restarted.answer(ticketId, { ...body, requestId: 'while-running' })).toEqual({ status: 409 })
-    expect(restarted.answer(ticketId, body)).toEqual(accepted)
+    expect(await answer()).toEqual(accepted)
     const report = { state: 'ready', summary: 'Finished on the original branch' } as const
     delivery.resolve({ ok: true, finalText: '{}', report })
     await vi.waitFor(() => expect(restarted.detail(ticketId)?.ticket.state).toBe('ready'))

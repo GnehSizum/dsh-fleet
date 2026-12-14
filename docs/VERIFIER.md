@@ -2,6 +2,8 @@
 
 普通根会话可以调用 `fleet_verify` 委托本地 DSH 子会话独立验收，也可以用 `fleet_evidence` 取证后自行调用 `fleet_review`。这三个工具均不挂载到 worker、普通子会话和工具权限裁决会话。`fleet_verify` 仅处理当前根会话发起的工单。手动取证和审查默认限当前会话，跨会话管理须显式设置 `global: true`。
 
+返工遇到待答问题时，只有发起工单的根会话能通过 `fleet_answer` 转交用户明确给出的答案。授权由用户决定，worker 和 Verifier 均不能自行授权。
+
 ## 按需调用 fleet_verify
 
 工单进入 `ready` 不会自动启动验收。仅记录结论时调用 `fleet_verify({"ticketId":"ticket-example"})`。如允许本轮发现缺陷时直接返工，可调用以下参数。

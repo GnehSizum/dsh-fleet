@@ -500,6 +500,8 @@ it('posts an answer, preserves the supplied text and maps stale and unknown atte
     payload: { code: 'attention_conflict', ticketId: 'ticket-a' } })
   expect((await call(url, post)).status).toBe(404)
   expect((await call(url, { ...post, body: JSON.stringify({ ...body, answer: '  ' }) })).status).toBe(400)
+  expect((await call(url, { ...post, body: JSON.stringify({ ...body, answer: '界'.repeat(44_000) }) })).status).toBe(400)
+  expect((await call(url, { ...post, body: JSON.stringify({ ...body, global: true }) })).status).toBe(400)
   expect((await call(url, { ...post, body: JSON.stringify({ answer: 'Yes' }) })).status).toBe(400)
   expect((await call(url)).status).toBe(404)
   expect(fleet.answer).toHaveBeenCalledTimes(3)

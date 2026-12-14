@@ -57,7 +57,7 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 | `running` | 本轮已启动，可查看代次和进度，也可取消。自动重试在退避及等待重新派工期间释放槽位，保留工作树租约。 |
 | `waiting` | 本轮结束，等待补充信息或外部条件。释放槽位和租约，保留分支、worktree 和会话，可「追加说明并继续」。重启后仍保持等待。 |
 | `ready` | 有完整结果。可「标记已读」或「追加说明并继续」。产生新报告后可再次待阅读。 |
-| `blocked` | 有明确问题时用「回答并继续」。无待答问题且当前恢复轮次仍未结束时，可在详情点「重新核查」。确认执行已结束且工单允许追加时，可用「追加说明并继续」。 |
+| `blocked` | 有明确问题时用「回答并继续」，或由发起工单的根会话调用 `fleet_answer` 转交用户答案。无待答问题且当前恢复轮次仍未结束时，可在详情点「重新核查」。确认执行已结束且工单允许追加时，可用「追加说明并继续」。 |
 | `failed` | 本轮失败，可「重试」或「忽略失败」。忽略后离开待处理，但仍保留在「工单」中，可「取消忽略」恢复。 |
 | `cancelled` | 工单取消，报告为 `dropped` 的任务也归入该状态。 |
 | `done` | 工单状态模型中的已完成状态。此版本正常报告结算为 `ready`，标记已读保留其状态。 |
@@ -222,19 +222,22 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 
 ## 工具与报告参考
 
-九个工具仅向有会话 header、无 `parentSession` 和子会话 `origin` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
+十个工具仅向有会话 header、无 `parentSession` 且 `origin` 不是 `subagent` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `fleet_delegate` | `{kind: 'codex' \| 'agy' \| 'ds', mode?: 'plan' \| 'implement', brief, repo, title?, note?, context?, model?, effort?}` | `{ticketId}`。默认 `implement`。`plan` 仅支持 Codex，并以只读方式产出方案。`repo` 是已提交基准的 Git 仓库绝对路径，`brief` 原样交给执行器，`context` 是结构化交接快照，`note` 写入审计。`model` 为最多 120 字符的非空白文本。`effort` 可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。Codex 和 DeepSeek 透传所选值，Antigravity 忽略它并记一条 trace 告警。非法参数返回工具错误。 |
 | `fleet_status` | `{ticketId?, needs?: true}` | 指定 ID 返回 `{tickets}`。省略 ID 返回 `{tickets, total}`，默认最多 50 条，`needs: true` 按待处理优先级最多列出 50 条。摘要优先显示本代次进度，其次是最新报告。 |
 | `fleet_control` | `{paused?, maxConcurrent?, pools?: {codex?, agy?, ds?}}` | `{paused, limits, load}`。空对象读取状态，提供字段时立即更新。 |
-| `fleet_collect` | `{ticketId}` | 最新完整 Report 和 `mode`。规划报告包含 `plan`，实现报告可含测试、用量和产物。 |
+| `fleet_collect` | `{ticketId}` | 最新完整 Report 和 `mode`。有待答问题时附带 `attentionId`。规划报告包含 `plan`，实现报告可含测试、用量和产物。 |
+| `fleet_answer` | `{ticketId, attentionId, answer, requestId}` | 成功返回 `{status: 200, result: {ticketId, attentionId, requestId, generation}}`。仅限本会话，不接受 `global`。答案须含非空白字符，除 `ticketId` 外的 JSON 请求体最多 128 KiB。 |
 | `fleet_evidence` | `{ticketId, checks?}` | 绑定当前代次/运行/报告的只读证据：真实 patch（上限 64 KiB）、文件、报告、测试、Context Pack、审计摘要和 `evidenceDigest`。补丁和报告均视为不可信数据。 |
 | `fleet_review` | `{ticketId, verdict, summary, findings, expectedGeneration, expectedRunId, expectedReportId, expectedEvidenceDigest?, requestId, rework?}` | 记录独立审查；`failed`/过期证据/代次不符返回 409。仅 `changes_requested + rework: true` 会把 findings 追加到原工单并生成新代次。 |
 | `fleet_verify` | `{ticketId, checks?, rework?, requestId?, timeoutMs?}` | 先取证（可能运行 Gate 0），再用 `review.agentPreset` 启动干净的只读 Verifier，记录审查；超时、无服务、无效 JSON 均返回错误，绝不写 passed。 |
 | `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
 | `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
+
+用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。
 
 `ready` 表示实现者提交结果，不等于验收通过；审查状态独立记录。推荐流程是 `fleet_verify`：取证（含 Gate 0 与可选 checks）→ 独立只读 Verifier → 自动记录 `fleet_review`；也可手动 `fleet_evidence` + `fleet_review`。checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词；任一 check 失败或未执行都不能 `passed`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
 

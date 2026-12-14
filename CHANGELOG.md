@@ -2,6 +2,12 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.0] - 2026-12-14
+
+### Added
+
+- Stage 1.6 新增根会话工具 `fleet_answer`，可转交用户对本会话工单的明确答案并幂等续跑。`fleet_collect` 在有待答问题时返回 `attentionId`。
+
 ## [0.28.5] - 2026-12-14
 
 ### Docs

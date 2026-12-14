@@ -683,9 +683,12 @@ export class FleetRuntime {
 
   collect(ticketId: string, session?: string) {
     const ticket = this.scopedTicket(ticketId, session)
+    const attention = ticket?.state === 'blocked' && this.store.pendingAttention(ticketId)
     const view = this.store.latestReportView(ticketId)
     if (!ticket || !view) throw new Error(`No report for ticket ${ticketId}`)
     return { ...view.report, mode: ticket.mode, reportId: view.reportId,
+      ...(attention && view.runId === ticket.currentRunId && view.generation === ticket.generation &&
+        { attentionId: attention.attentionId }),
       runId: view.runId, generation: view.generation }
   }
 
@@ -914,8 +917,16 @@ export class FleetRuntime {
     }
   }
 
-  answer(ticketId: string, body: AnswerRequest) {
+  answer(ticketId: string, body: AnswerRequest, caller?: Agent) {
+    if (caller) {
+      if (!isFleetRoot(caller)) return { status: 403 as const, error: '仅根会话可回答' }
+      if (this.store.getTicket(ticketId)?.initiatorSession !== caller.id) {
+        return { status: 400 as const, error: '当前会话中不存在该工单' }
+      }
+    }
     const answer = this.store.answer(ticketId, body)
+    if (caller && answer.status === 404) return { status: 400 as const, error: '工单中不存在该问题' }
+    if (caller && answer.status === 409) return { status: 409 as const, error: '问题已失效、已回答或请求冲突' }
     if (answer.status !== 200) return answer
     if (answer.queued) this.enqueue(answer.queued)
     return { status: 200 as const, result: answer.result }

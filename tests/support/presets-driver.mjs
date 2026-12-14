@@ -17,7 +17,7 @@ const preset = process.env.PRESET
 const rootPtc = preset === 'ptc'
 const live = process.env.LIVE_DS === '1'
 const state = process.env.FLEET_ACCEPTANCE_STATE
-const fleetTools = ['fleet_delegate', 'fleet_status', 'fleet_control', 'fleet_collect', 'fleet_trace', 'fleet_cancel', 'fleet_evidence', 'fleet_review', 'fleet_verify']
+const fleetTools = ['fleet_delegate', 'fleet_status', 'fleet_control', 'fleet_collect', 'fleet_answer', 'fleet_trace', 'fleet_cancel', 'fleet_evidence', 'fleet_review', 'fleet_verify']
 const toolCallId = 'fleet-preset-call'
 
 const textOf = (message) => message.content.filter(({ type }) => type === 'text').map(({ text }) => text).join('')

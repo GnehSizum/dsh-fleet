@@ -24,7 +24,7 @@ const expectedRun = {
   expectedRunId: z.string().trim().min(1).nullable().optional(),
 }
 const cancelBody = z.strictObject({ ...expectedRun, requestId: requestId.optional(), reason: z.string().trim().min(1).optional() })
-const answerBody = z.strictObject({
+export const answerBody = z.strictObject({
   attentionId: z.string().trim().min(1),
   requestId,
   answer: z.string().refine((text) => text.trim().length > 0),
@@ -39,7 +39,7 @@ const inputBody = z.strictObject({
 })
 const resetBody = z.strictObject({})
 const sessionModelsPath = '/fleet/api/session/models'
-const maxBodyBytes = 128 * 1024
+export const maxBodyBytes = 128 * 1024
 const ticketQuery = z.object({
   state: z.enum(ticketStateFilters).optional(),
   cluster: z.literal('true').transform(() => true as const).optional(),
