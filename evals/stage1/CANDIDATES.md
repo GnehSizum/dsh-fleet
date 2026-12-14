@@ -1,6 +1,6 @@
 # Stage 1 固定候选评审
 
-两组评审同一份带缺陷的实现。首轮 worker 只补 JSDoc 和 README 示例，避免在“完善实现”时提前修掉缺陷。以下为预登记预期，尚未运行正式 C/D 配对实验。
+两组评审同一份带缺陷的实现。首轮 worker 只补 JSDoc 和 README 示例，避免在“完善实现”时提前修掉缺陷。下表为预登记预期，原版实跑记录见文末。
 
 | 题目 | 隐藏验收 | base 可见 / 隐藏退出码 | 修复后 |
 | --- | --- | --- | --- |
@@ -25,7 +25,18 @@
 
 D 首轮必须记录 `check_failed`，保留验收项的 `status: failed`、预期 0、实际 1、输出摘要及 Verifier 结论。预期结论为 `changes_requested`。这里的 `check_failed` 是评测记录标签，宿主仅在尝试写入 `passed` 被阻止时返回 409 `check_failed`。拒绝执行、超时、证据不足单列，不能算检出。
 
-若评测返工，在两组派发时统一注明“只在首轮保持运行时行为，收到明确返工要求后可修改 ownedPaths 内的实现以修复指出的缺陷”。先保存首轮快照，再为 D 设置 `rework: true`。每次返工后重新验收，最多两轮，最后一次验收关闭返工。只评检出时始终关闭返工。
+只评检出时始终关闭返工。评测返工时，按下节从派发开始启用预授权。
+
+## 预授权返工
+
+Stage 1.6A 在首轮派发时就明确返工权限。两组使用同一份题面，只有 D 组启用验收检查和 Verifier。
+
+1. **派发前**，按上节隔离检查，但两组都不复制或发送原版 `BRIEF.md`。读取对应题目的 [dedupe](tasks/candidate-dedupe/CONTEXT-PREAUTHORIZED.json) 或 [clamp](tasks/candidate-clamp/CONTEXT-PREAUTHORIZED.json) JSON，作为两组 `fleet_delegate` 的 `context`。用 `[context.goal, ...context.constraints, ...context.acceptance].join("\n")` 生成 `brief`。冲突时 brief 优先，必须在其中明确两阶段规则。`ownedPaths` 只做范围检查。
+2. **首轮 ready 后**，核对两组都只改了文档，冻结快照。C 沿用上节流程。D 首次调用 `fleet_verify` 就将上例改为 `"rework": true`，保留 `"checks": [{ "id": "candidate", "command": "npm run check" }]`。不要先用关闭返工的请求评审同一代。
+3. **收到 `changes_requested` 后**，预期 D 的 worker 直接在 `ownedPaths` 内修复并同步文档，无需人工答复，也不应因首轮限制再次 `blocked`。每代 ready 后先冻结快照，再用新 `requestId` 和同一检查集复验。最多返工两轮，最后一次设 `rework: false`。若仍因授权阻塞，记录原因并单列，不能代用户调用 `fleet_answer` 补授权。
+4. **逐代记录**，按下节独立判分，每代保存一条符合 [records.schema.json](records.schema.json) 的记录。`visible`、`hidden` 填退出码。C 的 `checkStatus`、`verdict` 均填 `null`。D 记录宿主原始状态（如 `failed`）和实际结论。`rework` 表示本代是否实际触发返工，`humanAnswer` 表示本代是否收到人工答复。
+
+**本变体尚未实跑。** 预期两题 C 的可见/隐藏退出码均为 `0/1`。D 首轮同为 `0/1`，检查失败并由 Verifier 检出（`changes_requested`），返工后达到 `0/0` 且复验通过，全程 `humanAnswer: false`。
 
 ## 独立判分
 
@@ -59,3 +70,17 @@ C 最终隐藏失败说明可见测试漏掉了缺陷。C 没执行 checks，仅
 - D 的 checks 稳定把同一候选判为失败，Verifier 能依据输出定位具体边界；没有把带缺陷候选写成 passed（误通过 0/2）。
 - 首轮返工被 worker 以“原始约束不允许改行为”阻塞，这是正确的冲突处理；在用户明确授权后，第 3 代修复了缺陷，两题最终均可见/隐藏通过（修复 2/2）。
 - 因此本轮结果：检测 2/2，误通过 0/2，有界返工修复 2/2；代价是每题一次人工授权。
+
+## 预授权返工实跑（2026-12-14）
+
+2 题 × C/D × 2 次 = 8 张工单（dedupe/clamp），D 用 `fleet_verify` 首次即传 `checks:npm run check`、`rework:true`。
+
+| 组 | 数量 | visible | hidden | 结果 |
+| --- | --- | --- | --- | --- |
+| C | 4 | 0 | 1 | 4/4 隐藏失败 |
+| D 首轮 | 4 | 0 | 1 | 4/4 check failed + Verifier changes_requested |
+| D 第 2 代 | 4 | 0 | 0 | 4/4 修复通过 |
+
+- D 4/4 检出并阻止通过，4/4 在给定期限内修复，无需 `fleet_answer`、无 blocked、无重复人工授权。
+- 首轮 worker 曾因“预授权” wording 进入 waiting，导致队列阻塞；取消并改为在 context 明确“首轮完成后必须提交 ready，不要进入 waiting”后，后续全部正常。该约束已写入两份 CONTEXT-PREAUTHORIZED.json。
+- C 组 4/4 最终隐藏失败；说明 C 的可见测试绿仍不能代表通过。

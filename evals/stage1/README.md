@@ -1,6 +1,10 @@
 # Stage 1 评测 fixtures
 
-这里有 2 道原始 dry-run 题和 2 道预植入缺陷题，用于验证评测链路。正式 12 题矩阵仍待冻结。
+这里有 2 道原始 dry-run 题、2 道预植入缺陷题和 2 道固定候选题，用于验证评测链路。正式 12 题矩阵仍待冻结。
+
+## 固定候选（Stage 1.6A）
+
+`candidate-dedupe` 和 `candidate-clamp` 的 [预授权返工流程](CANDIDATES.md#预授权返工) 使用各题的 `CONTEXT-PREAUTHORIZED.json`，首轮只改文档，收到返工要求后可在限定范围内修复实现。按 [记录格式](records.schema.json) 逐代保存 C/D 结果。
 
 ## 已冻结题目
 

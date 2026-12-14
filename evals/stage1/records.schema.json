@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Stage 1.6A 固定候选单代评测记录",
+  "type": "object",
+  "required": [
+    "task", "group", "rep", "generation", "visible", "hidden",
+    "checkStatus", "verdict", "rework", "humanAnswer"
+  ],
+  "properties": {
+    "task": { "enum": ["candidate-dedupe", "candidate-clamp"] },
+    "group": { "enum": ["C", "D"] },
+    "rep": { "type": "integer", "minimum": 1 },
+    "generation": { "type": "integer", "minimum": 1 },
+    "visible": { "type": ["integer", "null"], "description": "独立评分的 visible.exitCode，未取得时为 null。" },
+    "hidden": { "type": ["integer", "null"], "description": "独立评分的 hidden.exitCode，未取得时为 null。" },
+    "checkStatus": {
+      "description": "宿主 acceptanceChecks 中该项的 status，无检查结果时为 null。",
+      "enum": ["passed", "failed", "rejected", "timeout", "error", null]
+    },
+    "verdict": { "enum": ["passed", "changes_requested", "insufficient_evidence", null] },
+    "rework": { "type": "boolean", "description": "本代评审是否实际触发下一代返工。" },
+    "humanAnswer": { "type": "boolean", "description": "本代是否收到人工答复，不含派发时的预授权。" }
+  }
+}

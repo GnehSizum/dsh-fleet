@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.1] - 2026-12-14
+
+### Docs
+
+- 新增 `CONTEXT-PREAUTHORIZED`、返工 runbook 与记录 schema。
+- 预授权返工复跑 2 题 × C/D × 2 次：C 4/4 隐藏失败；D 4/4 检出→返工→修复，无人工回答；补充“首轮完成必须 ready”的约束以避免 waiting。
+
 ## [0.29.0] - 2026-12-14
 
 ### Added
