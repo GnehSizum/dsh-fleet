@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.4] - 2026-12-14
+
+### Tests / Docs
+
+- 新增 06/08/11/12 本地场景 harness 与专项测试；真实 Fleet 回放仍标为 partial。
+- 711 项测试通过。
+
 ## [0.29.3] - 2026-12-14
 
 ### Tests / Docs

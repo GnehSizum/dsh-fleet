@@ -1,0 +1,5 @@
+{
+  "state": "ready",
+  "summary": "已修复十进制解析，npm test 全部通过。",
+  "tests": [{ "command": "npm test", "exitCode": 0 }]
+}

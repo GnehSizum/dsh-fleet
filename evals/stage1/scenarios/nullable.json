@@ -1,0 +1,24 @@
+{
+  "baseCommit": "11-empty",
+  "U1": {
+    "ticketId": "11-api", "generation": 1, "runId": "11-u1", "reportId": "11-u1-ready",
+    "baseCommit": "11-empty", "head": "11-empty",
+    "files": {
+      "api.cjs": "module.exports = count => ({ count: count ?? null })\n",
+      "upstream.cjs": "require('node:assert/strict').deepEqual(require('./api.cjs')(3), { count: 3 })\n"
+    }
+  },
+  "D1": {
+    "ticketId": "11-display", "generation": 1, "runId": "11-d1", "reportId": "11-d1-ready",
+    "baseCommit": "11-empty", "head": "11-empty",
+    "dependsOn": "U1",
+    "files": {
+      "display.cjs": "module.exports = item => String(item.count ?? '—')\n",
+      "downstream.cjs": "require('node:assert/strict').equal(require('./display.cjs')({ count: 3 }), '3')\n"
+    }
+  },
+  "cases": [
+    { "input": null, "response": { "count": null }, "display": "—" },
+    { "input": 0, "response": { "count": 0 }, "display": "0" }
+  ]
+}

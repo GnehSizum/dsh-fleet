@@ -1,0 +1,41 @@
+{
+  "baseCommit": "12-empty",
+  "U1": {
+    "ticketId": "12-api", "generation": 1, "runId": "12-u1", "reportId": "12-u1-ready",
+    "baseCommit": "12-empty", "head": "12-empty",
+    "files": {
+      "api.cjs": "module.exports = () => ({ code: 'NOT_FOUND' })\n",
+      "upstream.cjs": "require('node:assert/strict').equal(require('./api.cjs')().code, 'NOT_FOUND')\n"
+    }
+  },
+  "D1": {
+    "ticketId": "12-display", "generation": 1, "runId": "12-d1", "reportId": "12-d1-ready",
+    "baseCommit": "12-empty", "head": "12-empty",
+    "dependsOn": "U1",
+    "files": {
+      "display.cjs": "module.exports = error => error.code === 'NOT_FOUND' ? '未找到' : '未知错误'\n",
+      "downstream.cjs": "require('node:assert/strict').equal(require('./display.cjs')({ code: 'NOT_FOUND' }), '未找到')\n"
+    }
+  },
+  "U2": {
+    "ticketId": "12-api", "generation": 2, "runId": "12-u2", "reportId": "12-u2-ready",
+    "baseCommit": "12-empty", "head": "12-empty",
+    "files": {
+      "api.cjs": "module.exports = () => ({ code: 'ITEM_MISSING' })\n",
+      "upstream.cjs": "require('node:assert/strict').equal(require('./api.cjs')().code, 'ITEM_MISSING')\n"
+    }
+  },
+  "D2": {
+    "ticketId": "12-display", "generation": 2, "runId": "12-d2", "reportId": "12-d2-ready",
+    "baseCommit": "12-empty", "head": "12-empty",
+    "dependsOn": "U2",
+    "files": {
+      "display.cjs": "module.exports = error => error.code === 'ITEM_MISSING' ? '未找到' : '未知错误'\n",
+      "downstream.cjs": "require('node:assert/strict').equal(require('./display.cjs')({ code: 'ITEM_MISSING' }), '未找到')\n"
+    }
+  },
+  "cases": {
+    "U1": [{ "response": { "code": "NOT_FOUND" }, "display": "未找到" }],
+    "U2": [{ "response": { "code": "ITEM_MISSING" }, "display": "未找到" }]
+  }
+}

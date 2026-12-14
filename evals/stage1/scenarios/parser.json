@@ -1,0 +1,8 @@
+{
+  "ownedPaths": ["src/parser.js"],
+  "base": "module.exports = value => value\n",
+  "broken": "module.exports = value => Number.parseInt(value, 16)\n",
+  "fixed": "module.exports = value => Number.parseInt(value, 10)\n",
+  "test": "const assert = require('node:assert/strict')\nassert.equal(require('./src/parser.js')('10'), 10, 'decimal parser')\n",
+  "untracked": { "extra.txt": "outside ownedPaths\n" }
+}
