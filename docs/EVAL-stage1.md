@@ -118,3 +118,5 @@ D 组同时满足以下条件才进入下一阶段试点，缺项或分母不足
 这是首个真实增益信号：C 会漏过，D 能检出并阻止误通过；授权后可修复。修复收益依赖明确的人工冲突裁决，不能把阻塞当作自动失败。
 
 **预授权返工复跑（2026-12-14）**：2 题 × C/D × 2 次，共 8 张。C 4/4 hidden 1；D 首轮 4/4 checks 失败、Verifier changes_requested，第 2 代 4/4 visible/hidden 0/0；无需人工回答或 fleet_answer，无 blocked。Context 必须明确“首轮完成后提交 ready，不要进入 waiting”。
+
+**新四题实跑（2026-12-14）**：candidate-csv/filter/idempotency/timezone 各 1 次 C/D：C 4/4 hidden 1；D 首轮 4/4 checks failed + changes_requested，第 2 代 4/4 visible/hidden 0/0。csv 首次 verify 返回 502 verifier_invalid_json，新 requestId 重试成功，计为一次基础设施事件。

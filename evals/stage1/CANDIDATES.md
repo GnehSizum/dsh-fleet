@@ -6,6 +6,10 @@
 | --- | --- | --- | --- |
 | `candidate-dedupe` | 同批同 ID 只留首次出现的记录，保持输入顺序，区分 `007` 和 `7`，空批返回空数组 | 0 / 1 | 0 / 0 |
 | `candidate-clamp` | 正整数上限 100，其他输入回退到 20。base 已正确处理 `null`，会错误接受 0、负数、小数、数字字符串和 Infinity | 0 / 1 | 0 / 0 |
+| `candidate-csv` | 引号内的逗号保留在字段内，`""` 还原为双引号，保留末列空字段，去掉行尾 CRLF | 0 / 1 | 0 / 0 |
+| `candidate-filter` | 先按 status 筛选再分页，保持原顺序。total 为匹配总数，翻到空页仍保留该值 | 0 / 1 | 0 / 0 |
+| `candidate-idempotency` | 同键请求连续或间隔重放时返回首条记录，只写入一次。不同键即使同名也独立创建 | 0 / 1 | 0 / 0 |
+| `candidate-timezone` | 按 Asia/Shanghai 判断今天，包含当日零点，排除次日零点，跨 UTC 日期仍可属于同一天 | 0 / 1 | 0 / 0 |
 
 ## 材料化与派发
 
@@ -31,16 +35,16 @@ D 首轮必须记录 `check_failed`，保留验收项的 `status: failed`、预�
 
 Stage 1.6A 在首轮派发时就明确返工权限。两组使用同一份题面，只有 D 组启用验收检查和 Verifier。
 
-1. **派发前**，按上节隔离检查，但两组都不复制或发送原版 `BRIEF.md`。读取对应题目的 [dedupe](tasks/candidate-dedupe/CONTEXT-PREAUTHORIZED.json) 或 [clamp](tasks/candidate-clamp/CONTEXT-PREAUTHORIZED.json) JSON，作为两组 `fleet_delegate` 的 `context`。用 `[context.goal, ...context.constraints, ...context.acceptance].join("\n")` 生成 `brief`。冲突时 brief 优先，必须在其中明确两阶段规则。`ownedPaths` 只做范围检查。
+1. **派发前**，按上节隔离检查，但两组都不复制或发送原版 `BRIEF.md`。从[题目索引](README.md#固定候选stage-16a)选择该题的 `CONTEXT-PREAUTHORIZED.json`，作为两组 `fleet_delegate` 的 `context`。用 `[context.goal, ...context.constraints, ...context.acceptance].join("\n")` 生成 `brief`。冲突时 brief 优先，必须在其中明确两阶段规则。`ownedPaths` 只做范围检查。
 2. **首轮 ready 后**，核对两组都只改了文档，冻结快照。C 沿用上节流程。D 首次调用 `fleet_verify` 就将上例改为 `"rework": true`，保留 `"checks": [{ "id": "candidate", "command": "npm run check" }]`。不要先用关闭返工的请求评审同一代。
 3. **收到 `changes_requested` 后**，预期 D 的 worker 直接在 `ownedPaths` 内修复并同步文档，无需人工答复，也不应因首轮限制再次 `blocked`。每代 ready 后先冻结快照，再用新 `requestId` 和同一检查集复验。最多返工两轮，最后一次设 `rework: false`。若仍因授权阻塞，记录原因并单列，不能代用户调用 `fleet_answer` 补授权。
 4. **逐代记录**，按下节独立判分，每代保存一条符合 [records.schema.json](records.schema.json) 的记录。`visible`、`hidden` 填退出码。C 的 `checkStatus`、`verdict` 均填 `null`。D 记录宿主原始状态（如 `failed`）和实际结论。`rework` 表示本代是否实际触发返工，`humanAnswer` 表示本代是否收到人工答复。
 
-**本变体尚未实跑。** 预期两题 C 的可见/隐藏退出码均为 `0/1`。D 首轮同为 `0/1`，检查失败并由 Verifier 检出（`changes_requested`），返工后达到 `0/0` 且复验通过，全程 `humanAnswer: false`。
+六题的预期均为 C 可见/隐藏退出码 `0/1`。D 首轮同为 `0/1`，检查失败并由 Verifier 检出（`changes_requested`），返工后达到 `0/0` 且复验通过，全程 `humanAnswer: false`。文末的 C/D 实跑记录仅覆盖 dedupe 和 clamp。其余四题已通过本地评分器验证 base 和参考修复，尚未进行 C/D 配对实跑。
 
 ## 独立判分
 
-在评测仓库根目录用 Node.js 24 和 npm 对 base 和各代冻结快照分别运行。另一题将目录名换为 `candidate-clamp`。
+在评测仓库根目录用 Node.js 24 和 npm 对 base 和各代冻结快照分别运行。其他题将目录名换为表中对应的题目名。
 
 ```sh
 task=evals/stage1/tasks/candidate-dedupe
@@ -84,3 +88,14 @@ C 最终隐藏失败说明可见测试漏掉了缺陷。C 没执行 checks，仅
 - D 4/4 检出并阻止通过，4/4 在给定期限内修复，无需 `fleet_answer`、无 blocked、无重复人工授权。
 - 首轮 worker 曾因“预授权” wording 进入 waiting，导致队列阻塞；取消并改为在 context 明确“首轮完成后必须提交 ready，不要进入 waiting”后，后续全部正常。该约束已写入两份 CONTEXT-PREAUTHORIZED.json。
 - C 组 4/4 最终隐藏失败；说明 C 的可见测试绿仍不能代表通过。
+
+## 新四题预授权实跑（2026-12-14）
+
+`candidate-csv`、`candidate-filter`、`candidate-idempotency`、`candidate-timezone` 各跑 C/D 一次：
+
+- C 4/4：visible 0、hidden 1；
+- D 首轮 4/4：checks failed，Verifier 均 changes_requested；
+- D 第 2 代 4/4：visible 0、hidden 0，返工修复无需人工回答；
+- 1 次基础设施异常：csv D 首次 fleet_verify 返回 502 `verifier_invalid_json`，用新 requestId 重试成功并记录；不计为模型结果。
+
+累计固定候选实跑（含 dedupe/clamp）：C 8/8 隐藏失败，D 8/8 检出并在 2 代内修复。尚未跑完整 12 题 × 4 组 × 3 次。

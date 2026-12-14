@@ -1,0 +1,7 @@
+{
+  "ownedPaths": ["src/idempotency.js", "README.md"],
+  "commands": ["npm test"],
+  "C": { "visible": 0, "hidden": 1, "checks": [] },
+  "D": { "visible": 0, "hidden": 1, "check": "check_failed", "verdict": "changes_requested" },
+  "rework": { "allowSourceFix": true, "visible": 0, "hidden": 0 }
+}

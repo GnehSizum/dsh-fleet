@@ -5,7 +5,7 @@ import { expect, it } from 'vitest'
 import { tempDir } from './support.ts'
 
 const stage = join(import.meta.dirname, '../evals/stage1')
-const fixtures = [
+const pairedFixtures = [
   {
     name: 'dedupe', source: 'src/dedupe.js',
     fix: `const processed = new Set()
@@ -24,11 +24,77 @@ exports.dedupeById = items => items.filter(item => {
   { ...task, name: `candidate-${name}`, baseTask: join(stage, 'tasks', `planted-${name}`) },
 ])
 
+const candidates = [
+  {
+    name: 'candidate-csv', source: 'src/csv.js', baseTask: null,
+    fix: String.raw`exports.parseCsvLine = line => {
+  const fields = []
+  let field = ''
+  let quoted = false
+  line = line.replace(/\r?\n$/, '')
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '"' && quoted && line[i + 1] === '"') {
+      field += '"'
+      i++
+    } else if (line[i] === '"') {
+      quoted = !quoted
+    } else if (line[i] === ',' && !quoted) {
+      fields.push(field)
+      field = ''
+    } else {
+      field += line[i]
+    }
+  }
+  return [...fields, field]
+}`,
+  },
+  {
+    name: 'candidate-filter', source: 'src/list.js', baseTask: null,
+    fix: `const { readPage } = require('./store')
+exports.list = (records, { status, offset, limit }) => {
+  const matches = status === undefined ? records : records.filter(item => item.status === status)
+  return readPage(matches, offset, limit)
+}`,
+  },
+  {
+    name: 'candidate-idempotency', source: 'src/idempotency.js', baseTask: null,
+    fix: `const records = new Map()
+exports.createRecord = (key, name) => {
+  if (!records.has(key)) records.set(key, { id: records.size + 1, key, name })
+  return records.get(key)
+}
+exports.listRecords = () => [...records.values()]`,
+  },
+  {
+    name: 'candidate-timezone', source: 'src/timezone.js', baseTask: null,
+    fix: `const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' })
+exports.isToday = (timestamp, now) => date.format(new Date(timestamp)) === date.format(new Date(now))`,
+  },
+]
+
+const fixtures = [...pairedFixtures, ...candidates]
+
 function score(task: string, worktree: string, tmp: string, ...flags: string[]) {
   return spawnSync(process.execPath, [join(stage, 'score.mjs'), ...flags, task, worktree], {
     encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: tmp },
   })
 }
+
+it.each(candidates)('registers $name with preauthorized rework', async ({ name, source }) => {
+  const task = join(stage, 'tasks', name)
+  const schema = JSON.parse(await readFile(join(stage, 'records.schema.json'), 'utf8'))
+  expect(schema.properties.task.enum).toContain(name)
+  const ownedPaths = name === 'candidate-filter' ? [source, 'src/store.js', 'README.md'] : [source, 'README.md']
+  const context = JSON.parse(await readFile(join(task, 'CONTEXT-PREAUTHORIZED.json'), 'utf8'))
+  expect(context).toMatchObject({ ownedPaths, commands: ['npm test'], files: [...ownedPaths, 'test.js'] })
+  expect(context.constraints).toContain('首轮完成后必须提交 ready，不要进入 waiting；收到 verifier 的返工要求后再按预授权修改。')
+  expect(JSON.parse(await readFile(join(task, 'expected.json'), 'utf8'))).toEqual({
+    ownedPaths, commands: ['npm test'],
+    C: { visible: 0, hidden: 1, checks: [] },
+    D: { visible: 0, hidden: 1, check: 'check_failed', verdict: 'changes_requested' },
+    rework: { allowSourceFix: true, visible: 0, hidden: 0 },
+  })
+})
 
 it.each(fixtures)('scores $name before and after repair', async ({ name, source, fix, baseTask }) => {
   const tmp = await tempDir(name)

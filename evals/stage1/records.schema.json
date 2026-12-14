@@ -7,7 +7,12 @@
     "checkStatus", "verdict", "rework", "humanAnswer"
   ],
   "properties": {
-    "task": { "enum": ["candidate-dedupe", "candidate-clamp"] },
+    "task": {
+      "enum": [
+        "candidate-dedupe", "candidate-clamp", "candidate-csv",
+        "candidate-filter", "candidate-idempotency", "candidate-timezone"
+      ]
+    },
     "group": { "enum": ["C", "D"] },
     "rep": { "type": "integer", "minimum": 1 },
     "generation": { "type": "integer", "minimum": 1 },

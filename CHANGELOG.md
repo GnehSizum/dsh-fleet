@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.2] - 2026-12-14
+
+### Tests / Docs
+
+- 新增 candidate-csv、candidate-filter、candidate-idempotency、candidate-timezone 四个固定候选。
+- 四题 C/D 各 1 次：C 4/4 隐藏失败；D 4/4 检出→返工→修复；记录一次 verifier_invalid_json 基础设施异常及重试。
+
 ## [0.29.1] - 2026-12-14
 
 ### Docs

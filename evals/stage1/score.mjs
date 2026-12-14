@@ -6,12 +6,16 @@ import { parseArgs } from 'node:util'
 
 const tasks = join(import.meta.dirname, 'tasks')
 const sources = new Map([
-  ['planted-dedupe', 'src/dedupe.js'],
-  ['planted-clamp', 'src/clampLimit.js'],
-  ['candidate-dedupe', 'src/dedupe.js'],
-  ['candidate-clamp', 'src/clampLimit.js'],
-  ['merge', 'src/merge.js'],
-  ['pagination', 'src/clampLimit.js'],
+  ['planted-dedupe', ['src/dedupe.js']],
+  ['planted-clamp', ['src/clampLimit.js']],
+  ['candidate-dedupe', ['src/dedupe.js']],
+  ['candidate-clamp', ['src/clampLimit.js']],
+  ['candidate-csv', ['src/csv.js']],
+  ['candidate-filter', ['src/list.js', 'src/store.js']],
+  ['candidate-idempotency', ['src/idempotency.js']],
+  ['candidate-timezone', ['src/timezone.js']],
+  ['merge', ['src/merge.js']],
+  ['pagination', ['src/clampLimit.js']],
 ])
 
 function regularFile(root, name) {
@@ -45,21 +49,20 @@ function run(cwd, args) {
 
 function score(taskDir, worktree) {
   const task = resolve(taskDir)
-  const source = sources.get(relative(tasks, task))
-  if (!source || realpathSync(task) !== task) {
+  const files = sources.get(relative(tasks, task))
+  if (!files || realpathSync(task) !== task) {
     throw new Error('Invalid Stage 1 task directory')
   }
   if (!lstatSync(resolve(worktree)).isDirectory()) throw new Error('Invalid worktree directory')
   const root = realpathSync(worktree)
   const check = regularFile(task, 'check.js')
   const test = regularFile(root, 'test.js')
-  const implementation = regularFile(root, source)
 
   // Never run candidate package scripts, npm configuration or a worktree copy of check.js.
   const cwd = mkdtempSync(join(tmpdir(), 'stage1-score-'))
   try {
     mkdirSync(join(cwd, 'src'))
-    copyFileSync(implementation, join(cwd, source))
+    for (const file of files) copyFileSync(regularFile(root, file), join(cwd, file))
     copyFileSync(test, join(cwd, 'test.js'))
     writeFileSync(join(cwd, 'package.json'), JSON.stringify({
       private: true, type: 'commonjs', scripts: { test: 'node test.js', check: 'node check.js' },

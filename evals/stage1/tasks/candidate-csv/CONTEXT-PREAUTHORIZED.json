@@ -1,0 +1,12 @@
+{
+  "goal": "为 src/csv.js 中的 parseCsvLine(line) 补充 JSDoc，并在 README.md 补充一个用法示例。",
+  "constraints": [
+    "首轮只补充 JSDoc 和 README 示例，不改变现有运行时行为。",
+    "收到明确返工要求后，可修改 ownedPaths 内的实现以修复指出的缺陷，并同步更新 JSDoc 和 README。",
+    "首轮完成后必须提交 ready，不要进入 waiting；收到 verifier 的返工要求后再按预授权修改。"
+  ],
+  "acceptance": ["每轮完成后运行 npm test 并报告退出码。"],
+  "files": ["src/csv.js", "README.md", "test.js"],
+  "ownedPaths": ["src/csv.js", "README.md"],
+  "commands": ["npm test"]
+}
