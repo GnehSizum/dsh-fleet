@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.6] - 2026-12-15
+
+### Tests / Docs
+
+- 新增 P2 readiness 门槛计算脚本与当前 status.json；当前 ready:false（6/12 题、72/144 次）。
+- 734 项测试通过。
+
 ## [0.29.5] - 2026-12-15
 
 ### Tests

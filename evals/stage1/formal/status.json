@@ -1,0 +1,25 @@
+{
+  "version": "0.29.5",
+  "completedTasks": 6,
+  "harnessOnly": ["06", "08", "11", "12"],
+  "hidden": {
+    "clamp":       { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] },
+    "csv":         { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] },
+    "filter":      { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] },
+    "note":        { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] },
+    "idempotency": { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] },
+    "timezone":    { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] }
+  },
+  "groups": {
+    "A": { "runs": 18, "finalSuccess": null, "failed": ["note r3", "csv r1"] },
+    "B": { "runs": 18, "finalSuccess": null },
+    "C": { "runs": 18, "finalSuccess": null, "detection": null, "humanAnswer": null, "cost": null },
+    "D": {
+      "runs": 18, "finalSuccess": null, "candidateDetections": 18, "rework": 18,
+      "detection": null, "falsePositive": null, "falsePass": null,
+      "humanAnswer": null, "cost": null
+    }
+  },
+  "humanBlindReview": null,
+  "hardConstraintViolations": null
+}
