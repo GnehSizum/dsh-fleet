@@ -2,18 +2,35 @@ import { expect, it } from 'vitest'
 import { readiness } from '../evals/stage1/formal/p2-readiness.mjs'
 import status from '../evals/stage1/formal/status.json' with { type: 'json' }
 
-it('keeps the six clean tasks separate from blind scoring and 06–08 detection', () => {
+it('keeps the eight clean tasks separate from blind scoring and 06–08 detection', () => {
   const report = readiness(status)
   expect(report.ready).toBe(false)
   expect(report.metrics).toMatchObject({
-    completedTasks: 6, totalRuns: 72, detection: null, finalSuccess: { C: null, D: null },
+    completedTasks: 8, totalRuns: 96, detection: null, finalSuccess: { C: null, D: null },
+    falsePositive: null, falsePass: null, deliveryGain: null, detectionGain: null,
+    timeRatio: null, tokenRatio: null, humanDelta: null, violations: null,
   })
   for (const reason of ['4/12 题未完成', '144 次未完成', '无人类盲判/成本数据']) {
     expect(report.blockers.join('\n')).toContain(reason)
   }
+  expect(status.totalRuns).toBe(report.metrics.totalRuns)
+  expect(status.harnessOnly).toEqual(['06', '08', '11', '12'])
+  expect(status.humanBlindReview).toBeNull()
+  for (const group of Object.values(status.groups)) {
+    expect(group).toMatchObject({ runs: 24, finalSuccess: null })
+  }
+  expect(status.groups.C.cost).toBeNull()
+  expect(status.groups.D).toMatchObject({ candidateDetections: 24, rework: 24, cost: null })
+})
+
+it('counts failed A runs without assigning them a hidden exit code', () => {
+  expect(status.groups.A.failed).toEqual(['note r3', 'csv r1'])
   expect(Object.keys(status.hidden)).toHaveLength(status.completedTasks)
-  for (const task of Object.values(status.hidden)) {
-    expect(task).toEqual({ A: [1, 1, 1], B: [1, 1, 1], C: [1, 1, 1], D: [0, 0, 0] })
+  for (const name of ['clamp', 'csv', 'filter', 'note', 'idempotency', 'dedupe', 'timezone', 'cleanup']) {
+    const A = [1, 1, 1]
+    if (name === 'csv') A[0] = null
+    if (name === 'note') A[2] = null
+    expect(status.hidden[name]).toEqual({ A, B: [1, 1, 1], C: [1, 1, 1], D: [0, 0, 0] })
   }
 })
 

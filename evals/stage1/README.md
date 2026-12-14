@@ -1,8 +1,8 @@
 # Stage 1 评测 fixtures
 
-[Stage 1.7 正式四组定义、实测进度与 P2 晋级计算](formal/README.md)
+**Stage 1.7B（0.29.6）[最终决定为 NOT READY，不进入 P2](formal/P2-READINESS.md)。** 干净工作树上的[四组配对](formal/README.md)已完成 8/12 题，每题每组 3 次，共 96/144 次。
 
-这里有 2 道原始 dry-run 题、2 道预植入缺陷题和 8 道固定候选题，用于验证评测链路。06、08、11、12 见[场景状态](SCENARIOS.md)和[本地 harness](scenarios/README.md)。正式 12 题矩阵仍待冻结。
+这里有 2 道原始 dry-run 题、2 道预植入缺陷题和 8 道固定候选题，用于验证评测链路。06、08、11、12 仅有[本地 harness](scenarios/README.md)，尚未完成[真实 Fleet 回放](SCENARIOS.md)。
 
 ## 固定候选（Stage 1.6A）
 

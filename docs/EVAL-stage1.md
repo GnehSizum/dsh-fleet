@@ -1,6 +1,8 @@
 # Stage 1 评测规范
 
-本规范用于检验两件事。宿主复验能否发现不可信的成功报告，独立 Verifier 能否进一步发现测试未覆盖的缺陷，并在有限返工内提高交付质量。以下均为实验设计和预设门槛，本轮没有真实模型成绩。
+本规范用于检验两件事。宿主复验能否发现不可信的成功报告，独立 Verifier 能否进一步发现测试未覆盖的缺陷，并在有限返工内提高交付质量。
+
+**Stage 1.7B（0.29.6）已完成 8/12 题、96/144 次干净工作树配对回放。** 06、08、11、12 仅有本地 harness，尚缺人类盲判和成本数据。[最终决定为 NOT READY，不进入 P2](../evals/stage1/formal/P2-READINESS.md)。
 
 ## 对比组与预算
 
@@ -52,7 +54,7 @@
 
 ## 晋级门槛
 
-[Stage 1.7 正式四组定义、实测进度与 P2 晋级计算](../evals/stage1/formal/README.md)
+[Stage 1.7B 正式四组定义、实测进度与 P2 晋级计算](../evals/stage1/formal/README.md)
 
 D 组同时满足以下条件才进入下一阶段试点，缺项或分母不足时补测。未达标时保留按需调用，按失败题复盘后用新一轮完整配对数据复评。
 
@@ -90,7 +92,7 @@ D 组同时满足以下条件才进入下一阶段试点，缺项或分母不足
 2. worker 交付后，由根会话给 C 的 `fleet_evidence` 和 D 的 `fleet_verify` 传入相同的 `checks`，例如 `[{"id":"integer-adjacency","command":"node /opt/fleet-checks/intervals.cjs"}]`。每轮返工后重新提交检查集。配置和限制见 [可执行验收](VERIFIER.md#工单完成后附加可执行验收)。
 3. 按轮记录 `checksHash`、各项状态、预期与实际退出码、输出哈希和证据摘要。宿主确认边界失败时要求修改，拒绝执行或证据不足时记录原因，均不得判通过。即使全部通过，仍需审查补丁和约束。
 
-以上是后续评测方案。已有 pilot 未使用这组 checks，尚无正式评测结果。
+以上是 pilot 后提出的方案。pilot 未使用这组 checks。Stage 1.7B 的[正式四组](../evals/stage1/formal/README.md#可执行的四组)仅在 D 组附加 checks。
 
 ## Dry-run 记录（2026-12-13）
 

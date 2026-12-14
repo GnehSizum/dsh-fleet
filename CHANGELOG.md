@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.7] - 2026-12-15
+
+### Tests / Docs
+
+- 更新 P2 readiness 状态：8/12 题 clean，96/144 次；新增 P2-READINESS.md，结论 NOT READY，不进入阶段 2。
+- 735 项测试通过。
+
 ## [0.29.6] - 2026-12-15
 
 ### Tests / Docs
