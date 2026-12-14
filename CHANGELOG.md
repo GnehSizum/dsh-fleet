@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.5] - 2026-12-15
+
+### Tests
+
+- 新增 hidden-check materializer：把 check.js 移出 worker 工作树；8 道候选基线验证通过。
+- 719 项测试通过。
+
 ## [0.29.4] - 2026-12-14
 
 ### Tests / Docs

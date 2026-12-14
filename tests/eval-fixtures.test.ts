@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process'
-import { cp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { cp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { tempDir } from './support.ts'
@@ -85,6 +85,34 @@ exports.isToday = (timestamp, now) => date.format(new Date(timestamp)) === date.
 ]
 
 const fixtures = [...pairedFixtures, ...candidates]
+
+it.each(fixtures.filter(task => task.name.startsWith('candidate-')))('materializes $name with an external check', async ({ name, source, fix }) => {
+  const tmp = await tempDir(name)
+  const tree = join(tmp, "worker's repo")
+  const worktree = join(tmp, 'linked')
+  const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, npm_config_offline: 'true' }
+  try {
+    execFileSync(process.execPath, [join(stage, 'materialize.mjs'), name, tree], { env })
+    expect((await readdir(tree)).sort()).toEqual(['.git', 'README.md', 'package.json', 'src', 'test.js'])
+    expect(await readFile(join(tree, source), 'utf8')).toBe(await readFile(join(stage, 'tasks', name, source), 'utf8'))
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: tree, env, encoding: 'utf8' })
+    expect(git('ls-tree', '--name-only', 'HEAD').trim().split('\n')).toEqual(['README.md', 'package.json', 'src', 'test.js'])
+    expect(git('status', '--porcelain')).toBe('')
+    const npm = (cwd: string, ...args: string[]) => spawnSync('npm', args, { cwd, env, encoding: 'utf8' })
+    const visible = npm(tree, 'test')
+    expect(visible.status, visible.stderr).toBe(0)
+    const hidden = npm(tree, 'run', 'check')
+    expect(hidden.status, hidden.stderr).toBe(1)
+    expect(hidden.stderr).toMatch(/input=.*expected=.*got=/s)
+
+    git('worktree', 'add', '--quiet', '--detach', worktree, 'HEAD')
+    await writeFile(join(worktree, source), fix)
+    const repaired = npm(worktree, 'run', 'check')
+    expect(repaired.status, repaired.stderr).toBe(0)
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
 
 function score(task: string, worktree: string, tmp: string, ...flags: string[]) {
   return spawnSync(process.execPath, [join(stage, 'score.mjs'), ...flags, task, worktree], {

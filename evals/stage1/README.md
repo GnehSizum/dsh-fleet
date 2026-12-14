@@ -4,6 +4,16 @@
 
 ## 固定候选（Stage 1.6A）
 
+**Stage 1.6E** 从 0.29.4 之后，正式 A/B/C/D 固定候选评测必须使用 `materialize.mjs` 生成的仓库。含 `check.js` 的旧仓库仅限非正式演示，不能用于 brief-only 基线或正式计分。
+
+在评测仓库根目录用 Node.js 24 和 Git 生成单题基线。将 `candidate-csv` 换成下表中的题目名，目标目录须为空或尚不存在。
+
+```sh
+node evals/stage1/materialize.mjs candidate-csv .local-check/csv
+```
+
+脚本在目标目录初始化 Git 并提交可见文件，将检查写入新建的同级目录 `<dest>.hidden/check.cjs`。不要提交该目录或将它发给 worker。生成的 `npm run check` 使用绝对路径，须按[材料化与派发](CANDIDATES.md#材料化与派发)隔离评测端和 worker 的文件访问权限。
+
 按[预授权返工流程](CANDIDATES.md#预授权返工)使用下表中的派发文件，首轮只改文档，收到返工要求后可在限定范围内修复实现。按[记录格式](records.schema.json)逐代保存 C/D 结果。
 
 | 题目 | 场景 | 派发文件 |
@@ -69,6 +79,6 @@ node evals/stage1/score.mjs "$task" "$worktree"
 ## 正式评测前必须补
 
 1. 按 [EVAL-stage1](../../docs/EVAL-stage1.md) 的矩阵补齐[四题的 Fleet 集成](SCENARIOS.md)，核对固定候选与正式题的过程约束；
-2. `check.js` 移出 worker 工作树，使用绝对路径命令并加入 `verification.allowedCommands`；
+2. 核实 worker 无法读取外置检查，D 验收宿主的 `verification.allowedCommands` 包含对应检查命令；
 3. 每题预登记隐藏断言、歧义答复、允许路径和标准答案；
 4. 用 C/D 各 2 次 dry-run 验证 checks 失败阻断，再跑完整配对评测。

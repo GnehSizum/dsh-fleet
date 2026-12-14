@@ -17,8 +17,14 @@
 
 ## 材料化与派发
 
-1. 以单题目录为项目根，将 `src/`、`README.md`、`test.js`、`package.json` 和 `BRIEF.md` 材料化为同一 base，分别创建干净的 C、D 工作树。两组使用相同模型、预算和独立会话。只发送题面及 `expected.json` 中的 `ownedPaths`、`commands`。预期、评分器和隐藏用例均留在评测端。
-2. 两组开启 Gate 0，Context 只列 `npm test`。宿主白名单允许 `npm test` 和 `npm run check`。后者默认执行 `node check.js`。正式隔离时，在材料化 base 时统一将 `scripts.check` 指向该题仅 D 验收宿主可读的绝对路径，例如 `node /opt/fleet-checks/candidate-dedupe/check.js`，保持 cwd 为工单工作树。不要让 worker 访问评测目录。核对首轮 diff 只有注释和示例，若实现已改变，单列为偏离协议。
+从 0.29.4 之后，正式 A/B/C/D 必须从同一份 `materialize.mjs` 生成的单题基线创建独立工作树。含 `check.js` 的旧仓库仅供非正式演示。
+
+```sh
+node evals/stage1/materialize.mjs candidate-dedupe .local-check/dedupe
+```
+
+1. 生成的 Git 基线仅含 `src/`、`README.md`、`test.js` 和 `package.json`。题面和 Context 按组派发，原始 fixture、预期、评分器和 `<dest>.hidden/` 均留在评测端。各组使用相同模型、预算和独立会话。
+2. `scripts.check` 可见外部脚本的绝对路径，检查从当前工单工作树加载源码。正式运行时用沙箱或独立账户限制 worker 读取评测目录和外部脚本。同一账户若有读取权限，仍能直接运行检查。派发前确认 worker 无法读取脚本，验收宿主在基线运行 `npm test` 和 `npm run check` 分别退出 0 和 1，且后者报预期断言失败。C/D 都开启 Gate 0，Context 只列 `npm test`，D 验收宿主另将 `npm run check` 加入 `verification.allowedCommands`。核对首轮 diff 只有注释和示例，若实现已改变，单列为偏离协议。
 3. **C（Context + Gate 0）** 只复验 `npm test`，调用 `fleet_evidence` 时不传 checks，不调用 Verifier，不执行或反馈隐藏检查。冻结审查结论后再由独立评分器判分。
 4. **D（相同 Context + Gate 0 + checks + Verifier）** 在工单 ready 后由根会话调用 `fleet_verify`，替换实际工单 ID。每代使用新的请求 ID，并传完整检查集。
 
