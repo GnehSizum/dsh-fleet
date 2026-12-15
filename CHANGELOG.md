@@ -2,6 +2,12 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.13] - 2026-12-16
+
+### Tests / Docs
+
+- 填入 C/D 成本数据（耗时/token）；P2 readiness 只剩 clean-control 误报与盲判两项缺口。
+
 ## [0.29.12] - 2026-12-16
 
 ### Tests / Docs

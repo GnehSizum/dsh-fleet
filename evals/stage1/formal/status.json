@@ -30,5 +30,8 @@
   },
   "cleanControl": null,
   "blindReview": null,
-  "cost": null
+  "cost": {
+    "C": { "elapsedMs": 800754, "tokens": 529305 },
+    "D": { "elapsedMs": 1539418, "tokens": 1104443 }
+  }
 }
