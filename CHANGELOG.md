@@ -2,6 +2,12 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.10] - 2026-12-16
+
+### Tests / Docs
+
+- 新增 eval-only 跨票 snapshot import/replay：11 U1+D1 通过；12 U1+D1 通过、U2+D1 staleReusable=false、U2+D2 通过。
+
 ## [0.29.9] - 2026-12-16
 
 ### Tests / Docs
