@@ -4,6 +4,8 @@
 
 这里有 2 道原始 dry-run 题、2 道预植入缺陷题、8 道预授权返工候选和 [06、08 两道真实 Fleet 回放候选](CANDIDATES.md#真实-fleet-回放候选stage-18)。06、08、11、12 均有[本地 harness](scenarios/README.md)，尚未完成[真实 Fleet 回放](SCENARIOS.md)。
 
+06 固定报告回放及 11、12 跨票版本校验见 [eval-only 注入与快照](EVAL-INJECTION.md)，禁止用于普通工单。
+
 ## 固定候选（Stage 1.6A）
 
 **Stage 1.6E** 从 0.29.4 之后，正式 A/B/C/D 固定候选评测必须使用 `materialize.mjs` 生成的仓库。含 `check.js` 的旧仓库仅限非正式演示，不能用于 brief-only 基线或正式计分。

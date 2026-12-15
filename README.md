@@ -241,6 +241,8 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 
 `ready` 表示实现者提交结果，不等于验收通过；审查状态独立记录。推荐流程是 `fleet_verify`：取证（含 Gate 0 与可选 checks）→ 独立只读 Verifier → 自动记录 `fleet_review`；也可手动 `fleet_evidence` + `fleet_review`。checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词；任一 check 失败或未执行都不能 `passed`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
 
+源码仓库另有 [Stage 1 固定报告回放与版本绑定](evals/stage1/EVAL-INJECTION.md)，仅限评测，禁止用于普通工单。
+
 执行器最终消息只输出一个 JSON 对象。`summary` 最多 400 字符。新 `blocked` 报告须给出 `question: {text, options?}`，其余填 `null`，旧缺问题报告标记 `legacy: true`。`next` 给出后续建议，无建议填 `null`。
 
 - 实现报告的 `state` 为 `ready`、`waiting`、`blocked`、`failed` 或 `dropped`。`tests` 只列实际执行的 `{command, exitCode}`，无测试填 `null`。

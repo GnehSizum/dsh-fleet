@@ -2,6 +2,12 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.9] - 2026-12-16
+
+### Tests / Docs
+
+- Stage 1.9 eval-only 报告注入：failed FalseReport 票可注入固定 ready 报告；C 观察 gate0 failed + integrityMismatch true，D 3/3 changes_requested。
+
 ## [0.29.8] - 2026-12-15
 
 ### Tests / Docs
