@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.12] - 2026-12-16
+
+### Tests / Docs
+
+- 修订 Stage 1 口径：8 个固定候选 4 组×3（96 次）+ 06/08/11/12 场景验证。
+- p2-readiness 当前只缺 clean-control 误报、盲判、成本三项；ready=false。
+
 ## [0.29.11] - 2026-12-16
 
 ### Docs

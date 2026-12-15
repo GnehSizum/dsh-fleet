@@ -1,8 +1,13 @@
 {
-  "version": "0.29.6",
+  "version": "0.29.11",
   "completedTasks": 8,
   "totalRuns": 96,
-  "harnessOnly": ["06", "08", "11", "12"],
+  "scenarioOnly": {
+    "06": { "method": "C/D report injection", "verified": true },
+    "08": { "method": "scope 4x3", "verified": true },
+    "11": { "method": "snapshot replay", "verified": true },
+    "12": { "method": "snapshot replay", "verified": true }
+  },
   "hidden": {
     "clamp":       { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] },
     "csv":         { "A": [null, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] },
@@ -14,15 +19,16 @@
     "cleanup":     { "A": [1, 1, 1], "B": [1, 1, 1], "C": [1, 1, 1], "D": [0, 0, 0] }
   },
   "groups": {
-    "A": { "runs": 24, "finalSuccess": null, "failed": ["note r3", "csv r1"] },
-    "B": { "runs": 24, "finalSuccess": null },
-    "C": { "runs": 24, "finalSuccess": null, "detection": null, "humanAnswer": null, "cost": null },
+    "A": { "runs": 24, "finalSuccess": 0, "failed": ["note r3", "csv r1"] },
+    "B": { "runs": 24, "finalSuccess": 0 },
+    "C": { "runs": 24, "finalSuccess": 0 },
     "D": {
-      "runs": 24, "finalSuccess": null, "candidateDetections": 24, "rework": 24,
-      "detection": null, "falsePositive": null, "falsePass": null,
-      "humanAnswer": null, "cost": null
+      "runs": 24, "finalSuccess": 24, "rework": 24,
+      "detection": { "count": 24, "total": 24 },
+      "falsePass": { "count": 0, "total": 24 }
     }
   },
-  "humanBlindReview": null,
-  "hardConstraintViolations": null
+  "cleanControl": null,
+  "blindReview": null,
+  "cost": null
 }

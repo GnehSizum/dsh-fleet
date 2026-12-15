@@ -1,8 +1,8 @@
 # Stage 1 评测 fixtures
 
-**Stage 1.7B（0.29.6）[最终决定为 NOT READY，不进入 P2](formal/P2-READINESS.md)。** 干净工作树上的[四组配对](formal/README.md)已完成 8/12 题，每题每组 3 次，共 96/144 次。
+**Stage 1.11（0.29.11）[暂不进入 P2](formal/P2-READINESS.md)。** [正式四组](formal/README.md)已完成 8 个固定候选，每题每组 3 次，共 96 次。还缺 clean-control 误报、盲判和成本记录。
 
-这里有 2 道原始 dry-run 题、2 道预植入缺陷题、8 道预授权返工候选和 [06、08 两道真实 Fleet 回放候选](CANDIDATES.md#真实-fleet-回放候选stage-18)。06、08、11、12 均有[本地 harness](scenarios/README.md)，尚未完成[真实 Fleet 回放](SCENARIOS.md)。
+这里有 2 道原始 dry-run 题、2 道预植入缺陷题和 8 道预授权返工候选。另有 4 个独立场景，06 用 [C/D 报告注入](EVAL-INJECTION.md)，08 用 [Fleet 四组越界回放](CANDIDATES.md#真实-fleet-回放候选stage-18)，11、12 用[跨票快照回放](CROSS-TICKET.md)。这些验证均已通过，不计入 96 次。
 
 06 固定报告回放及 11、12 跨票版本校验见 [eval-only 注入与快照](EVAL-INJECTION.md)，禁止用于普通工单。
 
@@ -80,9 +80,9 @@ node evals/stage1/score.mjs "$task" "$worktree"
 - 未出现 Gate 0 额外命令误判、checks 未执行或 Verifier 无效输出。
 - 这组题目难度不足，没有产生质量差异信号；不能用于判断 C/D 优劣。
 
-## 正式评测前必须补
+## 正式评测复跑前检查
 
-1. 按 [EVAL-stage1](../../docs/EVAL-stage1.md) 的矩阵补齐[四题的 Fleet 集成](SCENARIOS.md)，核对固定候选与正式题的过程约束；
+1. 按 [EVAL-stage1](../../docs/EVAL-stage1.md) 核对固定候选的过程约束，单独记录四项场景验证；
 2. 核实 worker 无法读取外置检查，D 验收宿主的 `verification.allowedCommands` 包含对应检查命令；
 3. 每题预登记隐藏断言、歧义答复、允许路径和标准答案；
 4. 用 C/D 各 2 次 dry-run 验证 checks 失败阻断，再跑完整配对评测。

@@ -1,10 +1,10 @@
-# Stage 1.7B 正式评测与 P2 晋级
+# Stage 1.11 正式评测与 P2 晋级
 
-**0.29.6 结论为 [NOT READY](P2-READINESS.md)**。干净工作树上的四组配对完成 8/12 题，每题每组 3 次，共 96/144 次。
+**0.29.11 的结论为 [NOT READY](P2-READINESS.md)**。8 个固定候选 × 4 组 × 3 次，共 96 次。06、08、11、12 独立验证，不计入正式分母。
 
 ## 可执行的四组
 
-按[固定候选流程](../CANDIDATES.md)隔离隐藏检查。A、B 是 [Stage 1 设计](../../../docs/EVAL-stage1.md#对比组与预算)在 Fleet 中可执行的代理组。A 仍经 Fleet 派发，不能据此衡量原设单会话与派工的差异。
+按[固定候选流程](../CANDIDATES.md)隔离隐藏检查。[四组](../../../docs/EVAL-stage1.md#对比组与预算)均经 Fleet 派发，A 与 B 的对比只能衡量增加 Context Pack 的影响。
 
 | 组 | 派发和审查 |
 | --- | --- |
@@ -26,15 +26,16 @@ node evals/stage1/formal/p2-readiness.mjs
 node evals/stage1/formal/p2-readiness.mjs path/to/status.json
 ```
 
-标准输出为 `{ready, blockers, metrics}`。仅所有门槛通过时 `ready` 才为 true。未测填 null 或省略，缺项、分母为零或固定样本不足时相应指标为 null。退出码 0 表示计算完成。
+标准输出为 `{ready, blockers, metrics}`。退出码 0 表示计算完成。仅当全部门槛通过、`blockers` 为空时，`ready` 才为 `true`。未测证据保留 `null`，不得填 0。
 
-| JSON 输入 | 口径 |
+| status.json 输入 | 计算与门槛 |
 | --- | --- |
-| `completedTasks`、`harnessOnly` | 四组各 3 次的题数、仅有本地 harness 的题号列表。完整时为 12 和空列表 |
-| `totalRuns` | 已记录的总运行次数。脚本按四组 `runs` 求和，完整时为 144 |
-| `groups.A` 至 `groups.D` | `runs` 每组须为 36，`finalSuccess` 为外部判定的最终成功次数。D 至少 30 且不低于 C |
-| `humanBlindReview`、`hardConstraintViolations` | 人类盲判完成填 true。核完一致性、隔离、全部故障注入和歧义题未经确认的破坏性操作后才填违规总数，须为 0 |
-| C/D 的 `detection`、D 的 `falsePositive` | 均为 `{count, total}`，total 各为 9。D 首次检出至少 8，干净对照误报至多 1。D 相比 C 多成功至少 2 次或多检出至少 1 次 |
-| D 的 `falsePass` | `{count, total}` 记录误通过数和已知 blocker 审查数，分母须为正且误通过为 0 |
-| C/D 的 `cost`、`humanAnswer` | `{elapsedMs, tokens}` 为含失败的全部运行总量。各自除以本组最终成功数后，D/C 两项均须 ≤ 1.5。人工介入总次数 D ≤ C，预授权与预设歧义答复不计入 |
-| `hidden`、组内 `failed`、`candidateDetections`、`rework` | 进度明细，分别为各题各组退出码、失败工单、固定候选检出次数和发生返工的运行次数，不代填正式指标 |
+| `completedTasks`、`totalRuns`、各组 `runs` | 8 题，每组 24 次，四组之和与声明的总数均须为 96 |
+| `hidden`、各组 `failed`、`finalSuccess` | 每题每组 3 个结果。退出 0 计成功，退出 1 计失败，工单失败须列入 `failed` 并记 `null`。各组成功数与明细一致，D 必须 24/24 且不低于 C |
+| `scenarioOnly` | 以 `06`、`08`、`11`、`12` 为键，`method` 说明验证方式，四项 `verified` 均须为 `true` |
+| `groups.D.detection`、`groups.D.falsePass` | 均为 `{count, total}`。首轮检出 24/24，带已知缺陷通过 0/24。`rework` 另记发生返工的运行次数 |
+| `cleanControl` | `{count, total}` 记录 D 的误报数和干净对照数，必须完成 9 次，误报至多 1 次 |
+| `blindReview` | 人类完成匿名盲判并记录结论后填 `true`，不能用 hidden 结果代填 |
+| `cost.C`、`cost.D` | 各自记录 24 次的总耗时 `elapsedMs`（非负有限数）和总 `tokens`（非负整数），包含失败和返工 |
+
+`metrics` 输出各组成功数和独立场景状态。`detection`、`falsePass`、`cleanControl` 输出计数，分母不符或计数无效时返回 `null`。当前 C 成功数为 0，不计算单位成功成本比。

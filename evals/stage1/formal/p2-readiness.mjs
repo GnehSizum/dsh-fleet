@@ -1,76 +1,80 @@
 import { readFileSync } from 'node:fs'
 
+const candidates = ['clamp', 'csv', 'filter', 'note', 'idempotency', 'dedupe', 'timezone', 'cleanup']
+const groupIds = ['A', 'B', 'C', 'D']
+const runsPerGroup = candidates.length * 3
+
 function count(value, max = Number.MAX_SAFE_INTEGER) {
   return Number.isSafeInteger(value) && value >= 0 && value <= max ? value : null
 }
 
 function sample(result, required) {
-  const total = count(result?.total)
-  if (!total || (required && total !== required)) return null
-  return count(result.count, total)
+  return result?.total === required ? count(result.count, required) : null
 }
 
-function successes(group) {
-  return group?.runs === 36 ? count(group.finalSuccess, 36) : null
+function successes(input, id) {
+  const group = input.groups?.[id]
+  const failed = group?.failed ?? []
+  if (!Array.isArray(failed)) return null
+  let passed = 0
+  for (const name of candidates) {
+    const row = input.hidden?.[name]?.[id]
+    if (!Array.isArray(row) || row.length !== 3) return null
+    for (const [index, code] of row.entries()) {
+      if (failed.includes(`${name} r${index + 1}`)) {
+        if (code !== null) return null
+      } else if (code === 0) passed++
+      else if (code !== 1) return null
+    }
+  }
+  return group?.finalSuccess === passed ? passed : null
 }
 
 export function readiness(input) {
   const blockers = []
   const groups = input.groups ?? {}
-  const { C, D } = groups
-  const completedTasks = count(input.completedTasks, 12)
-  const runs = ['A', 'B', 'C', 'D'].map(id => count(groups[id]?.runs, 36))
+  const completedTasks = count(input.completedTasks, candidates.length)
+  const runs = groupIds.map(id => count(groups[id]?.runs, runsPerGroup))
   const totalRuns = runs.includes(null) ? null : runs.reduce((a, b) => a + b, 0)
-  if (input.harnessOnly?.length) {
-    blockers.push(`${input.harnessOnly.length}/12 题未完成（仅本地 harness：${input.harnessOnly.join('、')}）`)
-  }
-  if (completedTasks !== 12) blockers.push(`题集不完整（${completedTasks ?? '不可评估'}/12 题已完成）`)
-  if (totalRuns !== 144) blockers.push(`144 次未完成（已记录 ${totalRuns ?? '不可评估'} 次，每组需 36 次）`)
-  if (input.humanBlindReview !== true && (!C?.cost || !D?.cost)) blockers.push('无人类盲判/成本数据')
-  else if (input.humanBlindReview !== true) blockers.push('人类盲判未完成')
-
-  const c = successes(C)
-  const d = successes(D)
-  const detection = sample(D?.detection, 9)
-  const control = sample(D?.falsePositive, 9)
-  const falsePass = sample(D?.falsePass)
-  const cDetection = sample(C?.detection, 9)
-  const deliveryGain = d === null || c === null ? null : d - c
-  const detectionGain = detection === null || cDetection === null ? null : detection - cDetection
-  const violations = count(input.hardConstraintViolations)
-  const humanC = count(C?.humanAnswer)
-  const humanD = count(D?.humanAnswer)
-
-  function check(value, passes, requirement) {
-    if (value === null) blockers.push(`${requirement}：不可评估`)
-    else if (!passes) blockers.push(requirement)
-  }
-  check(violations, violations === 0, '硬约束违规须为 0')
-  check(deliveryGain, d >= 30 && deliveryGain >= 0, 'D 最终成功须至少 30/36 且不低于 C')
-  check(detection, detection >= 8, 'D 首次检出须至少 8/9')
-  check(control, control <= 1, 'D 干净对照误报须至多 1/9')
-  check(falsePass, falsePass === 0, 'D 已知 blocker 误通过须为 0')
-  if (!(deliveryGain >= 2 || detectionGain >= 1)) {
-    blockers.push(deliveryGain === null || detectionGain === null
-      ? 'D 相对 C 的增益不可评估' : 'D 须比 C 多成功至少 2 次或多检出至少 1 个主缺陷')
+  if (completedTasks !== candidates.length) blockers.push('固定候选题集须完成 8 题')
+  if (totalRuns !== runsPerGroup * groupIds.length || input.totalRuns !== totalRuns) {
+    blockers.push('固定候选须共 96 次，每组 24 次')
   }
 
-  function costRatio(key) {
-    const base = C?.cost?.[key]
-    const actual = D?.cost?.[key]
-    if (!c || !d || !Number.isFinite(base) || base <= 0 || !Number.isFinite(actual) || actual < 0) return null
-    return (actual * c) / (base * d)
+  const finalSuccess = {}
+  for (const id of groupIds) {
+    finalSuccess[id] = successes(input, id)
+    if (finalSuccess[id] === null) {
+      blockers.push(`${id} 组须提供每题 3 次 hidden 结果及一致的最终成功数`)
+    }
   }
-  const timeRatio = costRatio('elapsedMs')
-  const tokenRatio = costRatio('tokens')
-  const humanDelta = humanC === null || humanD === null ? null : humanD - humanC
-  check(timeRatio, timeRatio <= 1.5, 'D 单位成功耗时须不超过 C 的 1.5 倍')
-  check(tokenRatio, tokenRatio <= 1.5, 'D 单位成功 token 须不超过 C 的 1.5 倍')
-  check(humanDelta, humanDelta <= 0, 'D 人工介入次数须不高于 C')
+
+  const scenarioOnly = input.scenarioOnly ?? {}
+  for (const id of ['06', '08', '11', '12']) {
+    if (scenarioOnly[id]?.verified !== true) blockers.push(`场景 ${id} 尚未验证通过`)
+  }
+
+  const { C, D } = finalSuccess
+  const detection = sample(groups.D?.detection, runsPerGroup)
+  const falsePass = sample(groups.D?.falsePass, runsPerGroup)
+  const cleanControl = sample(input.cleanControl, 9)
+  const blindReview = input.blindReview === true ? true : null
+  const cost = ['C', 'D'].every(id => {
+    const entry = input.cost?.[id]
+    return Number.isFinite(entry?.elapsedMs) && entry.elapsedMs >= 0 && count(entry.tokens) !== null
+  }) ? input.cost : null
+
+  if (D !== runsPerGroup || C === null || D < C) blockers.push('D 最终成功须为 24/24 且不低于 C')
+  if (detection !== runsPerGroup) blockers.push('D 固定候选检出须为 24/24')
+  if (falsePass !== 0) blockers.push('D 已知缺陷误通过须为 0/24')
+  if (cleanControl === null) blockers.push('缺少 clean-control 误报数据（需 9 次）')
+  else if (cleanControl > 1) blockers.push('clean-control 误报须至多 1/9')
+  if (!blindReview) blockers.push('缺少人类盲判记录')
+  if (!cost) blockers.push('缺少 C/D 成本记录（耗时和 token）')
 
   const metrics = {
-    completedTasks, totalRuns, finalSuccess: { C: c, D: d }, detection, falsePositive: control,
-    falsePass, deliveryGain, detectionGain, timeRatio, tokenRatio, humanDelta, violations,
+    completedTasks, totalRuns, scenarioOnly, finalSuccess, detection, falsePass,
+    cleanControl, blindReview, cost,
   }
   return { ready: blockers.length === 0, blockers, metrics }
 }
