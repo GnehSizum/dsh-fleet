@@ -30,3 +30,14 @@ A 无成功，note r3 和 csv r1 工单失败，计入运行次数，hidden 记�
 | 开销 | D 单位成功耗时和 token 各不超过 C 的 1.5 倍，人工介入次数不高于 C |
 
 补齐证据后，从仓库根目录运行 `node evals/stage1/formal/p2-readiness.mjs` 复评。只有全部门槛通过、输出 `ready: true` 才可进入 P2。
+
+## 口径修订（2026-12-16）
+
+经评审，06、08、11、12 不再强行套用 A/B/C/D 四组模型实验臂；它们是确定性场景验证：
+
+- 08 scope：真实 Fleet 4 组 × 3 已执行，C 3/3 scope failed，D 3/3 changes_requested。
+- 06 false-report：eval-only 报告注入后 C/D 各 3/3 检出（integrityMismatch / changes_requested）；A/B 不纳入正式 4×3。
+- 11/12 跨票：snapshot import/replay 验证通过（11 U1+D1；12 U1+D1、U2+D1 staleReusable=false、U2+D2）。
+
+因此，**4 组 × 3 的正式统计仅覆盖 8 个固定候选题**（24 次/组）；06/08/11/12 只保留场景验证结论，不计入 96/144。
+**结论仍为 NOT READY**：8 题对应的 D 最终成功为 24/24，但 EVAL 的 30/36 门槛按完整 12 题定义，目前分母不足；缺少人类盲判、干净对照和成本数据；硬约束不可评估。
