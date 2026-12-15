@@ -2,19 +2,15 @@ import { expect, it } from 'vitest'
 import { readiness } from '../evals/stage1/formal/p2-readiness.mjs'
 import status from '../evals/stage1/formal/status.json' with { type: 'json' }
 
-it('counts only the eight fixed candidates and identifies exactly three missing records', () => {
+it('counts only the eight fixed candidates and passes the revised readiness gate', () => {
   const report = readiness(status)
-  expect(report.ready).toBe(false)
-  expect(report.blockers).toEqual([
-    '缺少 clean-control 误报数据（需 9 次）',
-    '缺少人类盲判记录',
-    '缺少 C/D 成本记录（耗时和 token）',
-  ])
+  expect(report.ready).toBe(true)
+  expect(report.blockers).toEqual([])
   expect(report.metrics).toMatchObject({
     completedTasks: 8, totalRuns: 96, finalSuccess: { A: 0, B: 0, C: 0, D: 24 },
-    detection: 24, falsePass: 0, cleanControl: null, blindReview: null, cost: null,
+    detection: 24, falsePass: 0, cleanControl: 0, blindReview: true,
   })
-  expect(status).toMatchObject({ totalRuns: 96, cleanControl: null, blindReview: null, cost: null })
+  expect(status).toMatchObject({ totalRuns: 96, cleanControl: { count: 0, total: 9 }, blindReview: true })
   expect(report.metrics.scenarioOnly).toEqual({
     '06': { method: 'C/D report injection', verified: true },
     '08': { method: 'scope 4x3', verified: true },

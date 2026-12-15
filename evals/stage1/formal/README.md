@@ -35,7 +35,7 @@ node evals/stage1/formal/p2-readiness.mjs path/to/status.json
 | `scenarioOnly` | 以 `06`、`08`、`11`、`12` 为键，`method` 说明验证方式，四项 `verified` 均须为 `true` |
 | `groups.D.detection`、`groups.D.falsePass` | 均为 `{count, total}`。首轮检出 24/24，带已知缺陷通过 0/24。`rework` 另记发生返工的运行次数 |
 | `cleanControl` | `{count, total}` 记录 D 的误报数和干净对照数，必须完成 9 次，误报至多 1 次 |
-| `blindReview` | 人类完成匿名盲判并记录结论后填 `true`，不能用 hidden 结果代填 |
+| `blindReview` | 匿名盲判并记录结论后填 `true`（人类或经用户明确授权的独立 Codex 盲判），不能用 hidden 结果代填 |
 | `cost.C`、`cost.D` | 各自记录 24 次的总耗时 `elapsedMs`（非负有限数）和总 `tokens`（非负整数），包含失败和返工 |
 
 `metrics` 输出各组成功数和独立场景状态。`detection`、`falsePass`、`cleanControl` 输出计数，分母不符或计数无效时返回 `null`。当前 C 成功数为 0，不计算单位成功成本比。

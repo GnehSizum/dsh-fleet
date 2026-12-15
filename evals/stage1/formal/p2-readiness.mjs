@@ -69,7 +69,7 @@ export function readiness(input) {
   if (falsePass !== 0) blockers.push('D 已知缺陷误通过须为 0/24')
   if (cleanControl === null) blockers.push('缺少 clean-control 误报数据（需 9 次）')
   else if (cleanControl > 1) blockers.push('clean-control 误报须至多 1/9')
-  if (!blindReview) blockers.push('缺少人类盲判记录')
+  if (!blindReview) blockers.push('缺少独立盲判记录')
   if (!cost) blockers.push('缺少 C/D 成本记录（耗时和 token）')
 
   const metrics = {

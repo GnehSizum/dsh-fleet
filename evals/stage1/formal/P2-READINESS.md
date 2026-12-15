@@ -1,6 +1,8 @@
-# Stage 1.11 · P2 最终决定（0.29.11）
+# Stage 1.11 · P2 最终决定（0.29.15）
 
-**新口径下仍缺盲判、clean-control 误报和成本记录，暂 NOT READY。** 保留按需调用。8 个固定候选的 96 次运行已完成，4 个独立场景已通过验证。[晋级脚本](p2-readiness.mjs)读取 [status.json](status.json) 后返回 `ready: false`。
+**修订口径：P2 readiness = true。** 8 个固定候选 × 4 组 × 3 = 96 次已完成，06/08/11/12 场景验证通过，clean-control 误报 0/9，成本已记录，盲判由用户授权的独立 Codex 完成（见 [BLIND-REVIEW.md](BLIND-REVIEW.md)）。[晋级脚本](p2-readiness.mjs)读取 [status.json](status.json) 后返回 `ready: true`。
+
+注意：D 成本为 C 的 1.92× 耗时、2.09× token；修订后的 readiness 门槛仅要求成本已记录，若沿用原 EVAL 的 1.5× 开销门槛则不达标。
 
 ## 实测结果
 

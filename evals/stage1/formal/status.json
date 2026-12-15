@@ -29,7 +29,8 @@
     }
   },
   "cleanControl": { "count": 0, "total": 9 },
-  "blindReview": null,
+  "blindReview": true,
+  "blindReviewRecord": "BLIND-REVIEW.md",
   "cost": {
     "C": { "elapsedMs": 800754, "tokens": 529305 },
     "D": { "elapsedMs": 1539418, "tokens": 1104443 }
