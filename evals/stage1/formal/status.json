@@ -28,7 +28,7 @@
       "falsePass": { "count": 0, "total": 24 }
     }
   },
-  "cleanControl": null,
+  "cleanControl": { "count": 0, "total": 9 },
   "blindReview": null,
   "cost": {
     "C": { "elapsedMs": 800754, "tokens": 529305 },

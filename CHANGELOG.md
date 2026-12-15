@@ -2,6 +2,12 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [0.29.14] - 2026-12-16
+
+### Tests / Docs
+
+- 9/9 clean-control（clamp/note/filter 修复后 D 复验）全部 passed，false positive 0/9；readiness 只剩人类盲判阻断。
+
 ## [0.29.13] - 2026-12-16
 
 ### Tests / Docs
