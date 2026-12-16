@@ -22,6 +22,8 @@ import { sumTokens, tokens, type CostEvent } from '../store/cost.ts'
 import { TicketStore, type AnswerRequest, type ContinuationResult, type TeamBinding, type Ticket, type TicketQuery } from '../store/db.ts'
 import { Foreman } from '../team/foreman.ts'
 import type { PlanInput } from '../team/plan.ts'
+import { teamReport } from '../team/report.ts'
+import { taskTree } from '../team/snapshot.ts'
 import { teamSnapshot, waitForChange, type WaitRequest } from '../team/wait.ts'
 import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { readPatch } from '../worktree/evidence.ts'
@@ -203,8 +205,9 @@ export class FleetRuntime {
         return { cwd: dir, branch, baseCommit: base }
       },
       checkTeamScope: async (ticket, signal) => {
-        const evidence = await this.worktrees.evidence(ticket, signal)
-        return !evidence.scope.violations.length && (ticket.mode !== 'plan' || !evidence.files.length)
+        const { valid, tree } = await taskTree(this.worktrees, ticket, signal)
+        this.store.appendAudit(ticket.id, 'foreman', 'team_tree', JSON.stringify(tree))
+        return valid
       },
       artifacts: async ({ id, cwd, baseCommit }, signal, runId) => {
         try {
@@ -1228,6 +1231,13 @@ export class FleetRuntime {
       if (!team || !teams.inScope(team, session)) return { status: 404, code: 'team_not_found' }
       return teamSnapshot(team, taskKey)
     })
+  }
+
+  async teamReport(teamId: string, session: string) {
+    if (!this.teams || !session) return { status: 403 }
+    const team = await this.teams.getTeam(teamId)
+    if (!team || !this.teams.inScope(team, session)) return { status: 404, code: 'team_not_found' }
+    return teamReport(team, this.store)
   }
 
   async cancelTeam(teamId: string, reason: string, session: string) {

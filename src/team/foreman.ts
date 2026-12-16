@@ -4,6 +4,7 @@ import type { DeploymentConfig } from '../deployment.ts'
 import { frozenExpiry, type TeamBinding, type Ticket, type TicketStore } from '../store/db.ts'
 import { pathsConflict } from '../worktree/path-leases.ts'
 import { bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
+import { beginIntegration, integrate, removeSnapshot, snapshotPath, type Integration } from './integration.ts'
 import { freezePlan, pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
 import { isStatic, isTerminal, type StaticTeam, type Team } from './state.ts'
 
@@ -19,6 +20,7 @@ interface Watch {
   detach(): void
   dirty: boolean
   running?: Promise<void>
+  integration?: { controller: AbortController; work?: Promise<Integration> }
 }
 
 type Fault = { reason: string; taskKey?: string }
@@ -28,7 +30,7 @@ export class Foreman extends TeamCoordinator {
   private closed = false
   private recovered = false
 
-  constructor(config: DeploymentConfig, store: TicketStore, scheduler: Scheduler, private readonly host: Host) {
+  constructor(private readonly config: DeploymentConfig, store: TicketStore, scheduler: Scheduler, private readonly host: Host) {
     super(config, store, scheduler)
   }
 
@@ -38,7 +40,7 @@ export class Foreman extends TeamCoordinator {
 
   async start(input: PlanInput, session: string) {
     if (!this.available) throw new Error('Foreman unavailable')
-    const plan = freezePlan(input, session, this.maxConcurrency, task => this.host.resolve(task, session))
+    const plan = freezePlan(input, session, this.maxConcurrency, task => this.host.resolve(task, session), this.config.verification)
     const { teamId, planDigest, approval } = plan
     const now = Date.now()
     const team = await this.create({
@@ -51,14 +53,31 @@ export class Foreman extends TeamCoordinator {
   }
 
   async resume() {
-    for (const team of await this.listTeams()) this.watch(team)
+    for (const team of await this.listTeams()) {
+      if (this.watches.has(team.teamId)) continue
+      if (isStatic(team) && team.integrationResult?.status === 'running') {
+        // The process may have exited after executing any subset of the checks.
+        // An outstanding claim is never permission to replay it.
+        await this.update(team.teamId, async current => {
+          if (!isStatic(current) || current.integrationResult?.status !== 'running') return
+          const result = current.integrationResult
+          result.reason = 'interrupted'
+          await removeSnapshot(snapshotPath(this.config.stateDir, team.teamId, result))
+            .catch(() => { result.reason = 'cleanup_failed' })
+          this.finishIntegration(current, result)
+        })
+      } else this.watch(team)
+    }
     this.recovered = true
   }
 
   async close() {
     this.closed = true
     const watches = [...this.watches.values()]
-    for (const watch of watches) watch.detach()
+    for (const watch of watches) {
+      watch.integration?.controller.abort()
+      watch.detach()
+    }
     await Promise.allSettled(watches.map(watch => watch.running))
   }
 
@@ -83,7 +102,16 @@ export class Foreman extends TeamCoordinator {
     for (const task of watch.team.tasks) {
       const id = task.attempts[0]?.ticketId
       if (id && !watch.subscriptions.has(id)) {
-        watch.subscriptions.set(id, this.store.changes.subscribe(id, () => this.wake(watch)))
+        watch.subscriptions.set(id, this.store.changes.subscribe(id, () => {
+          if (watch.integration) {
+            try {
+              if (this.observe(watch.team, false)) watch.integration.controller.abort()
+            } catch {
+              watch.integration.controller.abort()
+            }
+          }
+          this.wake(watch)
+        }))
       }
     }
   }
@@ -110,17 +138,28 @@ export class Foreman extends TeamCoordinator {
     while (watch.dirty && !this.closed) {
       watch.dirty = false
       const requestId = randomUUID()
-      const { team, ticket } = await this.update(watch.team.teamId, async team => {
+      const { team, ticket, claim } = await this.update(watch.team.teamId, async team => {
         if (!isStatic(team) || team.planDigest !== watch.team.planDigest ||
             watch.team.tasks.some((task, index) => task.attempts.length &&
               task.attempts[0].requestId !== team.tasks[index].attempts[0]?.requestId)) {
           throw new Error('Static plan or reservation changed')
         }
-        if (isTerminal(team.state) || this.closed) return { team }
+        if (isTerminal(team.state) || team.integrationResult || this.closed) return { team }
         const fault = this.observe(team)
         if (fault) {
           await this.halt(team, fault)
           return { team }
+        }
+        if (team.integration?.checks.length && team.tasks.every(t => t.state === 'succeeded')) {
+          const tickets = team.tasks.map(t => t.attempts[0].ticketId!)
+          if (tickets.some(id => this.store.teamAudit(id, 'integration_started'))) {
+            await this.halt(team, { reason: 'integration_claim_exists' })
+            return { team }
+          }
+          team.integrationResult = beginIntegration(team)
+          this.audit(team, 'integration_started', team.integrationResult.id, tickets, undefined, 'foreman')
+          watch.integration = { controller: new AbortController() }
+          return { team, claim: watch.integration }
         }
         const task = this.reserve(team, requestId)
         if (!task) return { team }
@@ -138,6 +177,23 @@ export class Foreman extends TeamCoordinator {
         }
       }, requestId)
       watch.team = team
+      if (claim && isStatic(team)) {
+        // Run only after the claim is durable, outside the shared ledger lock.
+        if (this.closed) claim.controller.abort()
+        claim.work = integrate(team, this.store, this.worktrees, this.config, claim.controller.signal)
+        const result = await claim.work
+        await this.update(team.teamId, async current => {
+          if (!isStatic(current) || current.integrationResult?.id !== result.id ||
+              current.integrationResult.status !== 'running') return
+          const fault = this.observe(current)
+          if (fault) {
+            if (result.reason !== 'cleanup_failed') result.reason = fault.reason
+            await this.halt(current, fault)
+          }
+          this.finishIntegration(current, result)
+        })
+        return watch.detach()
+      }
       if (isTerminal(team.state) || team.stopReason || this.closed) return watch.detach()
       if (!ticket) continue
       this.subscribe(watch)
@@ -156,6 +212,29 @@ export class Foreman extends TeamCoordinator {
         this.host.error(error)
       })
     }
+  }
+
+  protected override async cancelIntegration(team: StaticTeam) {
+    const active = this.watches.get(team.teamId)?.integration
+    active?.controller.abort()
+    // Only wait for process exit and cleanup here. Publishing the result also
+    // needs the writer lock, which this cancellation already owns.
+    const result = await active?.work ?? team.integrationResult!
+    if (result.reason !== 'cleanup_failed') result.reason = 'host_cancel'
+    this.finishIntegration(team, result)
+  }
+
+  private finishIntegration(team: StaticTeam, result: Integration) {
+    result.endedAt = Math.max(Date.now(), result.startedAt)
+    result.status = result.reason ? 'failed' : 'passed'
+    team.integrationResult = result
+    const tickets = team.tasks.map(t => t.attempts[0].ticketId!)
+    if (result.reason && !team.stopReason) {
+      team.stopReason = 'integration_' + result.reason
+      this.audit(team, 'team_stop', team.stopReason, tickets, undefined, 'foreman')
+    }
+    this.audit(team, 'integration_finished', result.reason ?? 'passed', tickets, undefined, 'foreman')
+    this.store.appendAudit(tickets[0], 'foreman', 'integration_result', JSON.stringify(result))
   }
 
   private reserve(team: StaticTeam, requestId: string) {

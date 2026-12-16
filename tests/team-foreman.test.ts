@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -14,6 +15,7 @@ import { DsAdapter } from '../src/executors/ds.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { planDigest } from '../src/team/plan.ts'
 import { TeamService } from '../src/team/service.ts'
+import { git } from '../src/worktree/manager.ts'
 import { makeRepo, tempDir } from './support.ts'
 
 let dir: string
@@ -58,6 +60,8 @@ async function launch(spec: StartSpec) {
   }
 }
 
+const allowedCommands = ['node check.cjs', 'node a/test.cjs', 'node --version', 'true', 'false', 'missing-command']
+let verification: ReturnType<typeof Config>['verification']
 async function mount(maxConcurrency = 2, enabled = true) {
   const agent = {
     id: 'root', session: { header: { id: 'root' } },
@@ -71,8 +75,10 @@ async function mount(maxConcurrency = 2, enabled = true) {
     effect: (setup: () => () => Promise<void>) => { close = setup() },
   } as unknown as Context
   const catalog = createModelCatalog(ctx, 'mock', async () => '{"models":[]}')
-  fleet = new FleetRuntime(ctx, Config({ stateDir: dir, team: { enabled, maxConcurrency }, deliver: { enabled: false } }),
-    undefined, catalog)
+  const config = Config({ stateDir: dir, team: { enabled, maxConcurrency }, deliver: { enabled: false },
+    verification: { allowedCommands: [...allowedCommands], maxOutputBytes: 128 } })
+  verification = config.verification
+  fleet = new FleetRuntime(ctx, config, undefined, catalog)
   fleet.mount()
   await fleet.whenRecovered()
 }
@@ -446,4 +452,320 @@ it('rejects ledger mutations even when a writer tries to replace the approved di
   await expect(writer.change(false)).rejects.toThrow(/Invalid planDigest/)
   await expect(writer.change(true)).rejects.toThrow(/Immutable team plan/)
   expect(await snapshot()).toMatchObject({ totalBudgetTokens: 500, tasks: [{ brief: 'work on a' }] })
+})
+
+const integration = { checks: [{ id: 'combined', command: 'node check.cjs' }] }
+const sandboxInstalled = existsSync('/usr/bin/bwrap')
+const report = () => call('fleet_team_report', { teamId })
+const cleaned = async () => expect(await readdir(join(dir, 'teams', teamId))).toEqual(['ledger.json'])
+
+// Hosts without Bubblewrap (including macOS CI) must never run a bare command.
+async function expectIsolationFailure() {
+  expect(await wait()).toMatchObject({ state: 'failed', summary: { stopReason: 'integration_check_error',
+    integration: { status: 'failed', checks: expect.arrayContaining([expect.objectContaining({ status: 'error' })]) } } })
+  await cleaned()
+}
+
+it.each(['passed', 'failed', 'timeout', 'rejected', 'limit', 'error'])('records integration check %s and cleans up', async status => {
+  const check = { id: 'exit', command: status === 'error' ? 'missing-command' : 'node a/test.cjs',
+    expectedExitCode: status === 'failed' ? 0 : 1 }
+  const checks = status === 'limit' ? [{ id: 'first', command: 'true' }, check] : [check]
+  expect(await start({ ...plan(task('a')), integration: { checks, timeoutMs: status === 'timeout' ? 50 : 2000 } }))
+    .toMatchObject({ status: 200 })
+  await launched('a')
+  const { cwd } = workers.get('a')!.spec
+  await mkdir(join(cwd, 'a'))
+  await writeFile(join(cwd, 'a/test.cjs'), status === 'timeout' ? 'setInterval(() => {}, 5000)' :
+    "console.log('token=hidden ' + 'x'.repeat(200)); process.exitCode = 1")
+  if (status === 'rejected') verification.allowedCommands = []
+  if (status === 'limit') verification.maxCommands = 1
+  ready('a')
+  if (!sandboxInstalled && status !== 'rejected') return expectIsolationFailure()
+  const success = status === 'passed'
+  expect(await wait()).toMatchObject({ state: success ? 'succeeded' : 'failed', summary: {
+    foreman: { halted: !success }, integration: { status: success ? 'passed' : 'failed',
+      checks: expect.arrayContaining([expect.objectContaining({ ...check, status })]) },
+  } })
+  const team = await snapshot()
+  expect(team.tasks[0].state).toBe('succeeded')
+  if (success) expect(team.integrationResult!.checks[0]).toMatchObject({
+    exitCode: 1, output: expect.stringContaining('[REDACTED]'), outputHash: expect.stringMatching(/^[a-f0-9]{64}$/), truncated: true,
+  })
+  else expect(team.stopReason).toBe('integration_check_' + status)
+  expect(JSON.stringify(team)).not.toContain('hidden')
+  await cleaned()
+})
+
+async function commit(cwd: string) {
+  await git(cwd, ['add', '-A'])
+  await git(cwd, ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', '-c', 'user.name=Fleet Test',
+    '-c', 'user.email=fleet-test@example.invalid', 'commit', '-m', 'fixture'])
+  return (await git(cwd, ['rev-parse', 'HEAD'])).trim()
+}
+
+it.each([1, 2])('integrates the same DAG once with maxConcurrency=%i and reports measured run costs', async maxConcurrency => {
+  for (const key of ['a', 'b']) await mkdir(join(repo, key))
+  await writeFile(join(repo, 'a/mod'), 'before\n')
+  await writeFile(join(repo, 'b/delete'), 'obsolete\n')
+  await writeFile(join(repo, 'check.cjs'), `
+    const fs = require('node:fs')
+    const assert = require('node:assert/strict')
+    const read = path => fs.readFileSync(path, 'utf8').trim()
+    assert.equal(read('a/mod'), 'committed')
+    assert.equal(read('a/staged'), 'staged')
+    assert.equal(read('b/new'), 'untracked')
+    assert.equal(read('b/changed'), 'unstaged')
+    assert.equal(read('out'), 'joined')
+    assert.equal(read('README.md'), 'Original')
+    for (const path of ['b/delete', '.git', '../ledger.json']) assert.equal(fs.existsSync(path), false)
+    assert.ok(Object.values(require('node:os').networkInterfaces()).flat().every(n => n.internal))
+    console.log('checked combination')
+  `)
+  await writeFile(join(repo, 'b/changed'), 'old\n')
+  const baseCommit = await commit(repo)
+  await writeFile(join(repo, 'README.md'), 'dirty host\n')
+  const input = { ...plan(task('a'), task('b'), task('join', ['out'], ['a', 'b'])), integration, maxConcurrency }
+  expect(await start(input)).toMatchObject({ status: 200 })
+  await launched(...(maxConcurrency === 1 ? ['a'] : ['a', 'b']))
+  const { spec: a } = workers.get('a')!
+  await writeFile(join(a.cwd, 'a/mod'), 'committed\n')
+  const head = await commit(a.cwd)
+  await writeFile(join(a.cwd, 'a/staged'), 'staged\n')
+  await git(a.cwd, ['add', 'a/staged'])
+  a.onEvent({ type: 'usage', inputTokens: 6, outputTokens: 4 })
+  ready('a')
+  await launched('a', 'b')
+  await vi.waitFor(async () => expect((await snapshot()).tasks[0].state).toBe('succeeded'), { timeout: 3000 })
+  expect(workers.has('join')).toBe(false)
+  const ticket = store.getTicket(a.ticketId)!
+  const runId = ticket.currentRunId!
+  const reportId = store.latestReportView(ticket.id)!.reportId
+  const event = { runId, eventId: 'judge', stage: 'verifier' as const, startedAt: Date.now(), durationMs: 7,
+    failed: false, usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } }
+  store.recordCost(event)
+  store.recordCost({ ...event, eventId: 'replayed', replay: true })
+  store.recordUsage(runId, { totalTokens: 2 }, 'notification')
+  store.recordCost({ ...event, stage: 'notification', durationMs: 3, eventId: 'notice' })
+  const evidenceDigest = 'd'.repeat(64)
+  expect(store.recordReview({ ticketId: ticket.id, requestId: 'independent', expectedGeneration: 1,
+    expectedRunId: runId, expectedReportId: reportId, verdict: 'passed', summary: 'ok', findings: [] },
+  'reviewer', { head, baseCommit, evidenceDigest, patchDigest: 'a'.repeat(64) }, ticket, 2, undefined,
+  { models: { builder: { family: 'gpt', provider: 'mock', model: 'gpt' },
+    verifier: { family: 'deepseek', provider: 'mock2', model: 'deepseek' }, crossFamily: true, crossProvider: true } }))
+    .toMatchObject({ status: 200 })
+  const { spec: b } = workers.get('b')!
+  await unlink(join(b.cwd, 'b/delete'))
+  await writeFile(join(b.cwd, 'b/new'), 'untracked\n')
+  await writeFile(join(b.cwd, 'b/changed'), 'unstaged\n')
+  ready('b')
+  await launched('a', 'b', 'join')
+  expect(await report()).toMatchObject({ state: 'running', integration: { status: 'pending' } })
+  const listing = await git(repo, ['worktree', 'list', '--porcelain'])
+  const { spec: last } = workers.get('join')!
+  await writeFile(join(last.cwd, 'out'), 'joined\n')
+  last.onEvent({ type: 'usage', totalTokens: 5 })
+  ready('join')
+  for (let i = 0; i < 5; i++) fleet.teams!.changes.publish(teamId)
+  if (!sandboxInstalled) return expectIsolationFailure()
+  const result = await wait()
+  expect(result).toMatchObject({ state: 'succeeded', summary: { integration: { status: 'passed', baseCommit,
+    files: ['a/mod', 'a/staged', 'b/changed', 'b/delete', 'b/new', 'out'],
+    checks: [{ id: 'combined', output: 'checked combination\n', exitCode: 0, expectedExitCode: 0 }] } } })
+  const team = await snapshot()
+  expect(planDigest(team)).toBe(team.planDigest)
+  expect(team.integrationResult!.startedAt).toBeGreaterThanOrEqual(Math.max(...team.tasks.map(t => t.attempts[0].endedAt!)))
+  expect(team.audit!.filter(row => row.action === 'integration_started')).toHaveLength(1)
+  expect(team.audit!.filter(row => row.action === 'integration_finished')).toHaveLength(1)
+  expect(peak).toBe(maxConcurrency)
+  const data = await report()
+  expect(data).toMatchObject({ status: 200, state: 'succeeded', approval, planDigest: team.planDigest,
+    peakConcurrency: maxConcurrency, serialFallbacks: 0, integrationMs: expect.any(Number),
+    foreman: { halted: false }, integration: { status: 'passed', checksSummary: { passed: 1, failed: 0, rejected: 0 } },
+    tasks: [
+      { ticketId: a.ticketId, worktree: a.cwd, branch: ticket.branch, baseCommit, head, files: ['a/mod', 'a/staged'],
+        diffstat: { filesChanged: 2, insertions: 2, deletions: 1 }, reportId, evidenceDigest, productionAccepted: true,
+        attempts: [{ runId, cost: { total: { totalTokens: 15 } }, elapsedMs: expect.any(Number), review: { verdict: 'passed' } }],
+        cost: { stages: { verifier: { count: 1, totalTokens: 3, durationMs: 7 }, notification: { totalTokens: 2 } } } },
+      { ticketId: b.ticketId, worktree: b.cwd, head: baseCommit, diffstat: { filesChanged: 3, insertions: 2, deletions: 2 },
+        evidenceDigest: null, review: null, productionAccepted: null, cost: { total: { totalTokens: null, unknownUsage: 1 } } },
+      { ticketId: last.ticketId, cost: { total: { totalTokens: 5 } } },
+    ],
+    cost: { total: { totalTokens: 20, unknownUsage: 1 }, stages: { builder: { totalTokens: 15 } } },
+  })
+  expect(data).toMatchObject({ elapsedMs: team.updatedAt - team.createdAt })
+  expect(await git(repo, ['worktree', 'list', '--porcelain'])).toBe(listing)
+  expect(await readFile(join(repo, 'README.md'), 'utf8')).toBe('dirty host\n')
+  expect(await readFile(join(a.cwd, 'b/delete'), 'utf8')).toBe('obsolete\n')
+  await cleaned()
+  await close()
+  await mount()
+  fleet.teams!.changes.publish(teamId)
+  expect(await report()).toEqual(data)
+  expect(store.listAudit(a.ticketId, 100).filter(row => row.action === 'integration_result')).toHaveLength(1)
+}, 15000)
+
+it('validates integration policy before dispatch and binds checks to the approved digest', async () => {
+  const check = integration.checks[0]
+  const input = plan(task('a'))
+  for (const config of [
+    { checks: [check, check] }, { checks: [check], timeoutMs: 300001 }, { checks: [], allowedCommands: ['true'] },
+    { checks: Array.from({ length: 6 }, (_, n) => ({ ...check, id: 'test' + n })) },
+    ...[-1, 256, 1.5].map(expectedExitCode => ({ checks: [{ ...check, expectedExitCode }] })),
+    ...['node other.cjs', 'node check.cjs;false', 'node check.cjs\ntrue'].map(command => ({ checks: [{ ...check, command }] })),
+  ]) expect(await start({ ...input, integration: config })).toMatchObject({ status: 400 })
+  verification.enabled = false
+  expect(await start({ ...input, integration })).toMatchObject({ status: 400 })
+  expect(store.listTickets()).toHaveLength(0)
+  expect(await fleet.teams!.listTeams()).toEqual([])
+  verification.enabled = true
+  fleet.control({ paused: true })
+  await start({ ...input, integration })
+  await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
+  await fleet.teams!.close()
+  const team = await snapshot()
+  team.integration!.checks[0].command = 'true'
+  expect(planDigest(team)).not.toBe(team.planDigest)
+  await writeFile(ledgerPath(), JSON.stringify(team))
+  await expect(snapshot()).rejects.toThrow(/Invalid team ledger/)
+})
+
+it('reports unconfigured integration explicitly, with no global or cross-session access', async () => {
+  await start(plan(task('a')))
+  await launched('a')
+  expect(await fleet.teamReport(teamId, 'other')).toMatchObject({ status: 404 })
+  expect(await call('fleet_team_report', { teamId, global: true })).toMatchObject({ status: 400 })
+  expect(await call('fleet_team_report', { teamId: 'unknown' })).toMatchObject({ status: 404 })
+  ready('a')
+  const skipped = { status: 'skipped', reason: 'not_configured' }
+  expect(await wait()).toMatchObject({ state: 'succeeded', summary: { integration: skipped } })
+  expect(await report()).toMatchObject({ integration: skipped, tasks: [{ head: expect.any(String), files: [] }] })
+  expect((await snapshot()).integrationResult).toBeUndefined()
+})
+
+it.each(['path_conflict', 'shared_config_conflict', 'base_mismatch', 'unsafe_or_changed_tree', 'unsafe_snapshot'])(
+  'rejects %s before running a check', async reason => {
+    const path = reason === 'shared_config_conflict' ? 'package.json' : 'same'
+    const overlaps = reason.endsWith('_conflict')
+    if (reason === 'unsafe_snapshot') {
+      await symlink('../other', join(repo, 'link'))
+      await commit(repo)
+    }
+    await start({ ...plan(task('first', [path]), task('second', [overlaps ? path : 'other'])),
+      integration: { checks: [{ id: 'never', command: 'true' }] }, maxConcurrency: overlaps ? 2 : 1 })
+    await launched('first')
+    const first = workers.get('first')!.spec
+    await writeFile(join(first.cwd, path), 'one\n')
+    if (reason === 'base_mismatch') {
+      await writeFile(join(repo, 'changed'), 'new base\n')
+      await commit(repo)
+    }
+    ready('first')
+    await launched('first', 'second')
+    if (reason === 'unsafe_or_changed_tree') {
+      await unlink(join(first.cwd, path))
+      await symlink(join(repo, 'README.md'), join(first.cwd, path))
+    }
+    const second = workers.get('second')!.spec
+    await writeFile(join(second.cwd, overlaps ? path : 'other'), 'two\n')
+    ready('second')
+    expect(await wait()).toMatchObject({ state: 'failed', summary: { tasks: { succeeded: 2 },
+      stopReason: 'integration_' + reason, integration: { status: 'failed', reason, checks: [] } } })
+    const team = await snapshot()
+    expect(team.integrationResult!.tasks).toHaveLength(2)
+    if (reason === 'unsafe_snapshot') expect(team.integrationResult!.conflicts).toEqual([
+      { path: 'link', reason: 'unsupported_base_entry' },
+    ])
+    if (overlaps) {
+      expect(team.integrationResult!.conflicts).toMatchObject([{ path, taskKey: 'second', otherTask: 'first', reason }])
+      expect(await report()).toMatchObject({ serialFallbacks: 1, peakConcurrency: 1 })
+    }
+    await cleaned()
+  })
+
+it.each(['cancelled', 'failed'])('does not begin integration for a %s DAG', async state => {
+  await start({ ...plan(task('a'), task('b')), integration })
+  await launched('a', 'b')
+  if (state === 'cancelled') await cancel()
+  else workers.get('a')!.finish(failure('provider', 'stop', 'provider'))
+  expect(await wait()).toMatchObject({ state, summary: { integration: { status: 'skipped' } } })
+  expect((await snapshot()).audit!.some(row => row.action.startsWith('integration_'))).toBe(false)
+  await cleaned()
+})
+
+it('cancels an active check once and never replays an interrupted claim on restart', async () => {
+  await start({ ...plan(task('a')), integration: { checks: [{ id: 'slow', command: 'node a/test.cjs' }] } })
+  await launched('a')
+  const { cwd, ticketId } = workers.get('a')!.spec
+  await mkdir(join(cwd, 'a'))
+  await writeFile(join(cwd, 'a/test.cjs'), 'setInterval(() => {}, 5000)')
+  ready('a')
+  if (!sandboxInstalled) return expectIsolationFailure()
+  await vi.waitFor(async () => expect((await snapshot()).integrationResult?.status).toBe('running'), { timeout: 3000 })
+  const claimed = await snapshot()
+  const temp = join(dir, 'teams', teamId, 'integration-' + claimed.integrationResult!.id)
+  await vi.waitFor(async () => expect(await readdir(temp)).toContain('a'), { timeout: 3000 })
+  for (let i = 0; i < 5; i++) store.changes.publish(ticketId)
+  expect(await call('fleet_wait', { teamId, timeoutMs: 100 })).toMatchObject({ status: 408 })
+  const responses = await Promise.all([cancel(), cancel()])
+  expect(responses[0]).toEqual(responses[1])
+  expect(await wait()).toMatchObject({ state: 'cancelled', summary: { integration: { status: 'failed', reason: 'host_cancel' } } })
+  await cleaned()
+  await close()
+  await writeFile(ledgerPath(), JSON.stringify(claimed))
+  await mkdir(temp)
+  await mount()
+  expect(await wait()).toMatchObject({ state: 'failed', summary: { stopReason: 'integration_interrupted' } })
+  expect(store.listAudit(ticketId, 100).filter(row => row.action === 'integration_started')).toHaveLength(1)
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledOnce()
+  await cleaned()
+})
+
+it('stops an active integration on late usage without losing completed check evidence', async () => {
+  const checks = [{ id: 'preflight', command: 'true' }, { id: 'slow', command: 'node a/test.cjs' }]
+  await start({ ...plan(task('a')), integration: { checks } })
+  await launched('a')
+  const { cwd, ticketId } = workers.get('a')!.spec
+  await mkdir(join(cwd, 'a'))
+  await writeFile(join(cwd, 'a/test.cjs'), 'setInterval(() => {}, 5000)')
+  ready('a')
+  if (!sandboxInstalled) return expectIsolationFailure()
+  await vi.waitFor(async () => {
+    const team = await snapshot()
+    const temp = join(dir, 'teams', teamId, 'integration-' + team.integrationResult?.id)
+    expect(await readdir(temp)).toContain('a')
+  }, { timeout: 3000 })
+  expect(await call('fleet_wait', { teamId, timeoutMs: 250 })).toMatchObject({ status: 408 })
+  store.recordUsage(store.getTicket(ticketId)!.currentRunId!, { totalTokens: 101 }, 'notification')
+  expect(await wait()).toMatchObject({ state: 'failed', summary: { stopReason: 'task_budget_exceeded',
+    integration: { status: 'failed', checks: [{ id: 'preflight', status: 'passed' }, { id: 'slow', status: 'error' }] } } })
+  expect((await snapshot()).audit).toContainEqual(expect.objectContaining({ action: 'team_budget' }))
+  await cleaned()
+})
+
+it('refuses hidden index changes instead of testing the untouched base', async () => {
+  await start({ ...plan(task('a', ['README.md'])), integration: { checks: [{ id: 'never', command: 'true' }] } })
+  await launched('a')
+  const { cwd } = workers.get('a')!.spec
+  await git(cwd, ['update-index', '--assume-unchanged', 'README.md'])
+  await writeFile(join(cwd, 'README.md'), 'not visible to ordinary diff')
+  ready('a')
+  expect(await wait()).toMatchObject({ state: 'failed', summary: { integration: { status: 'skipped' } } })
+  await cleaned()
+})
+
+it('marks partially measured run_usage groups and separates the budget lower bound', async () => {
+  await start(plan(task('a')))
+  await launched('a')
+  const id = workers.get('a')!.spec.ticketId
+  const runId = store.getTicket(id)!.currentRunId!
+  for (const source of ['executor', 'notification'] as const) {
+    store.recordUsage(runId, { totalTokens: 3 }, source, 1)
+    store.recordUsage(runId, { inputTokens: 4 }, source, 2)
+  }
+  ready('a')
+  expect(await wait()).toMatchObject({ summary: { total: { tokens: { sum: 14 } } } })
+  expect(await report()).toMatchObject({ tasks: [{ attempts: [{ tokens: 14 }] }], cost: {
+    total: { totalTokens: 6, unknownUsage: 2 },
+    stages: { builder: { unknownUsage: 1 }, notification: { unknownUsage: 1 }, verifier: null },
+  } })
 })

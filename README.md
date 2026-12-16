@@ -190,14 +190,32 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 ### 团队账本与静态派发
 
-仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用后根会话增加 `fleet_team_start` 和 `fleet_wait`，`fleet_cancel` 可按团队取消。旧 v1 账本仍由宿主管理，不会自动派工。
+仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用后根会话增加 `fleet_team_start`、`fleet_team_report` 和 `fleet_wait`，`fleet_cancel` 可按团队取消。旧 v1 账本仍由宿主管理，不会自动派工。
 
 **静态团队（v2）** 仅接受宿主预先批准的完整计划。根会话传入唯一的 `teamId`、仓库绝对路径 `repo`、非空 `approval.approvedBy` 和 `approval.reason`、`maxConcurrency`、`totalBudgetTokens` 和非空 `tasks` 数组。审批字段是宿主提供的留痕信息，调用方负责核实授权。当前根会话自动成为发起方。
 
 - 每项必填 `taskKey`、`title`、`brief`、`ownedPaths`、`executor`（仅 `codex` 或 `ds`）、`dependsOn` 和 `budgetTokens`。可选 `context`、`mode`、`model`、`effort`。无依赖用 `[]`，仅 Codex 支持 `plan`。模型与档位按创建时的有效设置冻结。Codex 未指定且无继承模型时，冻结为由 CLI 选择，需锁定具体模型时请显式填写。
 - Foreman 不调用模型做决策。它按清单顺序派发所有前置任务均成功的任务。并发上限为 1 或 2，且不得超过 `team.maxConcurrency`。只有双方显式声明非空、互不重叠的独立路径，且均无需整仓租约时才可双并发。冲突时串行，原因记入 `team_serial`，次数见 `summary.serialFallbacks`。全局、仓库、执行器池上限及 M2 租约继续生效。
 - 两级预算均为正整数。单任务已知用量超过预算或团队已知用量达到总预算时，停止派发并级联取消未完成任务。缺测保留为 `null`，部分计数按已知下限核算。用量上报可能滞后。团队结束时停止监听，汇总反映当时已知成本。
-- 计划、审批、依赖、路径和预算由 `planDigest` 绑定。静态任务禁止追加、重试、返工、续跑或切换执行器。任务失败、阻塞、需人工、超时、取消、越界或身份异常均停止后续派发，保留工单、工作树、尝试和审计。检查 `summary.stopReason` 和 `summary.frozen`。重启不重派已预留的尝试，仅在对账安全时继续未派发任务。团队成功只代表各票已就绪，集成验证另行执行。
+- 计划、审批、依赖、路径和预算由 `planDigest` 绑定。静态任务禁止追加、重试、返工、续跑或切换执行器。任务失败、阻塞、需人工、超时、取消、越界或身份异常均停止后续派发，保留工单、工作树、尝试和审计。检查 `summary.stopReason` 和 `summary.frozen`。重启不重派已预留的尝试，仅在对账安全时继续未派发任务。
+
+**统一集成验证** 由宿主按固定顺序执行，不调用模型。可在创建静态团队时提供以下字段。
+
+```json
+{
+  "integration": {
+    "checks": [{ "id": "combined", "command": "make test", "expectedExitCode": 0 }],
+    "timeoutMs": 30000
+  }
+}
+```
+
+- 检查列表和超时随计划一起冻结。检查 ID 唯一，预期退出码为 0–255 的整数，默认 0。创建时要求宿主启用验证并精确匹配 `verification.allowedCommands`，执行前再次校验。数量受 `maxCommands` 和 5 条硬上限约束，单条超时不能放宽宿主设置，总时限 600 秒。合并标准输出与错误输出，按 `maxOutputBytes` 脱敏截断，另存原始输出 SHA-256。
+- 未配置检查或列表为空时，`succeeded` 仅表示各票已就绪，`summary.integration` 为 `skipped/not_configured`。配置后，全部尝试成功结束才登记一次执行，团队保持 `running` 直至集成结束。只有全部检查通过才返回 `succeeded` 和 `integration.status=passed`。失败保留任务结果并设置 `failed`、`stopReason` 和 `foreman.halted`。取消会终止在途检查。重启发现已登记但未结束的集成，清理快照并按中断失败处理，禁止重放。
+- 宿主在 `teams/<teamId>/integration-<id>/` 从共同 `baseCommit` 的 Git 对象构建临时副本，叠加完成时取证并再次核对的已提交、暂存、未暂存和非忽略未跟踪变更，包含删除。基准不一致、指纹漂移、路径重叠、不同任务同时改共享配置、敏感路径、符号链接或子模块均阻止执行。沿用单票取证上限，基线文件和变更内容分别最多 128 MiB，Git 对象分批读取，每批含头部最多 8 MiB。
+- 集成要求 Linux 的 `/usr/bin/bwrap` 支持独立网络和 PID 命名空间以及 `--json-status-fd`。无法隔离时检查报错。检查只读挂载快照到 `/work`，使用系统工具及宿主 Node，临时文件写入独立的 `/tmp`。不带入 `.git`、宿主工作区的未提交改动或未跟踪依赖。仅选择能在此环境中直接运行的命令。结束即清理副本，原工作树和 Git 注册列表保持不变。
+- `fleet_team_report` 从账本和当前工单记录只读汇总审批、任务、尝试、差异、审查引用、失败和集成明细。检查输出视为不可信数据。工单审计保留变更指纹和集成起止记录，首票另存完整集成结果。旧记录缺少的字段保留 `null`。集成结果仅覆盖该快照和指定检查，不包含 Gate 3 Success Auditor、生产验收、自动合并、提交或推送。
+- `peakConcurrency` 按实际运行时间区间计算。`elapsedMs` 是团队从创建到终态或查询时的墙钟耗时，含排队和集成。`cost` 按运行去重并排除重放，阶段耗时可重叠，按查询时已有记录统计。`totalTokens` 仅合计已知总数，`unknownUsage` 标记用量不全的事件数，`missingAttempts` 标记无法关联运行的尝试数。预算计数还包含部分上报的已知下限。
 
 **旧 v1 账本接口** 保留以下行为。
 
@@ -208,7 +226,7 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 ### 会话、等待与恢复
 
-- 建议 `createTeam` 传入根会话的 `initiatorSession`。团队等待和取消均核验全部关联工单的归属，不接受 `global`。旧 v1 账本没有会话字段时，至少需要一个可验证的关联工单且全部属于当前会话。无法确认归属与目标不存在均返回 404。
+- 建议 `createTeam` 传入根会话的 `initiatorSession`。团队等待、报告和取消均核验全部关联工单的归属，不接受 `global`。旧 v1 账本没有会话字段时，至少需要一个可验证的关联工单且全部属于当前会话。无法确认归属与目标不存在均返回 404。
 - `fleet_wait` 在订阅后立即读取快照，之后仅响应同一宿主进程内的 SQLite 提交或账本发布事件。工单在 `ready/failed/cancelled/blocked` 或旧 `done` 时返回，含 `generation`、`runId` 和待答时的 `attentionId`。工单 `waiting` 仍继续等待。团队或指定任务在 `waiting` 或终态时返回状态、任务及尝试摘要和成本汇总。各请求独立，超时或中止均不取消目标。
 - 团队取消并行中止在途执行，等执行器确认退出后释放路径，保留已有终态和重试历史。重复取消已取消团队不再写入。单票取消同步其关联的活动尝试。团队操作记录在账本 `audit` 和相关工单审计中。
 - 启用后，宿主先对账再恢复普通队列。已完成工单按当前代次和运行绑定补齐报告、审查及已知成本，`ready` 映射到 `succeeded`，不代表生产验收。孤儿尝试和确认已退出但未结算的执行记为失败，不自动重跑。仍存活、身份未确认、进程组未退出或租约与绑定冲突时，冻结相关路径并暂停该尝试。宿主可在 `await runtime.whenRecovered()` 后用 `runtime.teams.summary(teamId)` 查看 `frozen` 列表和原因。冻结不随 TTL 或重启解除，须由宿主核实进程、账本及数据库绑定后人工处理。损坏账本会阻止恢复派工并记录错误。
@@ -271,7 +289,8 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 | `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
 | `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
 | `fleet_cancel`（启用团队时） | `{teamId, reason}` | `{status, teamId, state, cancelled}`。未能确认停止时返回 409。 |
-| `fleet_team_start`（启用团队时） | `{teamId, repo, approval, maxConcurrency, totalBudgetTokens, tasks}` | 成功返回 `{status: 200, teamId, planDigest}`。计划校验失败返回 400，团队已存在或恢复未完成返回 409。 |
+| `fleet_team_start`（启用团队时） | `{teamId, repo, approval, maxConcurrency, totalBudgetTokens, tasks, integration?}` | 成功返回 `{status: 200, teamId, planDigest}`。计划校验失败返回 400，团队已存在或恢复未完成返回 409。 |
+| `fleet_team_report`（启用团队时） | `{teamId}` | 当前根会话的结构化团队报告，未找到或无权查看返回 404。 |
 | `fleet_wait`（启用团队时） | `{ticketId, timeoutMs?}` 或 `{teamId, taskKey?, timeoutMs?}` | 快照返回 200。超时为 `{status: 408, code: "wait_timeout"}`。默认 30 秒，允许 1–300000 整数毫秒，参数非法返回 400。 |
 
 用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。

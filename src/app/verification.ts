@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { delimiter, isAbsolute } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import type { DeploymentConfig } from '../deployment.ts'
 import { signalProcessGroup } from '../executors/process.ts'
 import type { Report } from '../reports/schema.ts'
@@ -19,7 +19,7 @@ export interface HostTest {
   truncated: boolean
 }
 
-const totalTimeoutMs = 600_000
+export const totalTimeoutMs = 600_000
 
 export function summarizeChecks(checks: AcceptanceCheck[], results: HostTest[]) {
   const acceptanceChecks = checks.map(({ id, command, expectedExitCode }) => {
@@ -42,11 +42,30 @@ export function allowedCommand(command: string, allowed: string[]) {
     allowed.some(entry => entry.trim().replace(/ +/g, ' ') === command.replace(/ +/g, ' '))
 }
 
-function execute(cwd: string, command: string, timeoutMs: number, limit: number, signal: AbortSignal): Promise<HostTest> {
+// Offline package-manager flags alone cannot confine repository scripts. Expose only
+// system tools, the host Node toolchain and the immutable, Git-free snapshot.
+function sandbox(cwd: string, argv: string[]) {
+  const modules = join(dirname(process.execPath), '../lib/node_modules')
+  return [
+    '--unshare-all', '--die-with-parent', '--new-session', '--json-status-fd', '3',
+    ...['/usr', '/bin', '/lib', '/lib64'].flatMap(path => ['--ro-bind-try', path, path]),
+    '--ro-bind', process.execPath, '/tools/node',
+    '--ro-bind-try', join(modules, 'npm'), '/tools/npm-lib',
+    '--symlink', '/tools/npm-lib/bin/npm-cli.js', '/tools/npm',
+    '--ro-bind-try', join(modules, 'pnpm'), '/tools/pnpm-lib',
+    '--symlink', '/tools/pnpm-lib/bin/pnpm.mjs', '/tools/pnpm',
+    '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+    '--setenv', 'HOME', '/tmp', '--setenv', 'PATH', '/tools:/usr/local/bin:/usr/bin:/bin',
+    '--ro-bind', cwd, '/work', '--chdir', '/work', '--', ...argv,
+  ]
+}
+
+function execute(cwd: string, command: string, timeoutMs: number, limit: number, signal: AbortSignal,
+  isolated: boolean): Promise<HostTest> {
   const [file, ...args] = command.split(/ +/)
   const start = performance.now()
-  const child = spawn(file, args, {
-    cwd, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+  const child = spawn(isolated ? '/usr/bin/bwrap' : file, isolated ? sandbox(cwd, [file, ...args]) : args, {
+    cwd, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe', isolated ? 'pipe' : 'ignore'],
     env: {
       PATH: process.env.PATH?.split(delimiter).filter(path =>
         isAbsolute(path) && path !== cwd && !path.startsWith(cwd + '/')).join(delimiter) || '/usr/bin:/bin',
@@ -63,14 +82,16 @@ function execute(cwd: string, command: string, timeoutMs: number, limit: number,
     if (bytes < limit) chunks.push(chunk.subarray(0, limit - bytes))
     bytes += chunk.length
   }
-  child.stdout.on('data', collect)
-  child.stderr.on('data', collect)
+  child.stdout!.on('data', collect)
+  child.stderr!.on('data', collect)
+  let lifecycle = ''
+  child.stdio[3]?.on('data', chunk => { lifecycle += chunk })
   return new Promise(resolve => {
     let status: HostTest['status'] = 'completed'
     function stop() {
       signalProcessGroup(child, 'SIGKILL')
-      child.stdout.destroy()
-      child.stderr.destroy()
+      child.stdout!.destroy()
+      child.stderr!.destroy()
     }
     const timer = setTimeout(() => {
       status = 'timeout'
@@ -82,6 +103,8 @@ function execute(cwd: string, command: string, timeoutMs: number, limit: number,
       clearTimeout(timer)
       signal.removeEventListener('abort', stop)
       signalProcessGroup(child, 'SIGKILL')
+      // A sandbox setup/exec failure can itself return the expected nonzero code.
+      if (isolated && status === 'completed' && (code === null || !lifecycle.includes('"exit-code"'))) status = 'error'
       const safe = Buffer.from(redact(Buffer.concat(chunks).toString()))
       resolve({
         command, status, exitCode: status === 'error' ? null : code,
@@ -94,7 +117,7 @@ function execute(cwd: string, command: string, timeoutMs: number, limit: number,
 }
 
 export async function runVerification(cwd: string, commands: string[], config: Settings, signal: AbortSignal,
-  checkTree: () => Promise<void>) {
+  checkTree: (() => Promise<void>) | 'isolated') {
   const results: HostTest[] = []
   if (!config.enabled) return results
   const deadline = performance.now() + totalTimeoutMs
@@ -107,7 +130,14 @@ export async function runVerification(cwd: string, commands: string[], config: S
         durationMs: 0, output: '', outputHash: null, truncated: false })
       continue
     }
-    results.push(await execute(cwd, command, Math.min(config.timeoutMs, remaining), config.maxOutputBytes, signal))
+    results.push(await execute(cwd, command, Math.min(config.timeoutMs, remaining), config.maxOutputBytes, signal,
+      checkTree === 'isolated'))
+    // Keep completed evidence on cancellation. The private read-only mount
+    // cannot change between checks, unlike an ordinary ticket worktree.
+    if (checkTree === 'isolated') {
+      if (signal.aborted) break
+      continue
+    }
     signal.throwIfAborted()
     // Tests are repository code and may have changed the patch or the worktree binding.
     await checkTree()

@@ -518,8 +518,12 @@ export class TicketStore {
   }
 
   teamBinding(id: string): string | undefined {
-    return this.db.prepare(`SELECT detail FROM audit WHERE ticket_id = ? AND action = 'team_dispatch'
-      AND actor = 'foreman' ORDER BY id LIMIT 1`).get(id)?.detail as string | undefined
+    return this.teamAudit(id, 'team_dispatch')
+  }
+
+  teamAudit(id: string, action: 'team_dispatch' | 'team_tree' | 'integration_started'): string | undefined {
+    return this.db.prepare(`SELECT detail FROM audit WHERE ticket_id = ? AND action = ?
+      AND actor = 'foreman' ORDER BY id LIMIT 1`).get(id, action)?.detail as string | undefined
   }
 
   getTicket(id: string): Ticket | undefined {

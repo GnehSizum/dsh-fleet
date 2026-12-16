@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { verdictSchema } from '../app/review.ts'
+import { integrationSchema, type Integration } from './integration.ts'
 import {
   createTeamSchema, frozenFields, id, planDigest, planFields, serialReason, taskSpecSchema, text, type Plan, type PlannedTask,
 } from './plan.ts'
@@ -39,6 +40,16 @@ export function deriveTeamState(tasks: readonly { state: TeamState }[], cancelle
   return 'succeeded'
 }
 
+export function ledgerState(team: {
+  tasks: { state: TeamState }[]; cancelledByHost?: boolean; integration?: { checks: unknown[] }
+  integrationResult?: Integration; stopReason?: string
+}): TeamState {
+  const state = deriveTeamState(team.tasks, team.cancelledByHost)
+  if (state !== 'succeeded' || !team.integration?.checks.length) return state
+  if (team.stopReason || team.integrationResult?.status === 'failed') return 'failed'
+  return team.integrationResult?.status === 'passed' ? 'succeeded' : 'running'
+}
+
 const count = z.int().nonnegative()
 export type TaskSpec = z.input<typeof taskSpecSchema>
 
@@ -68,17 +79,19 @@ export const teamSchema = createTeamSchema.extend({
   ...planFields.partial().shape, planDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(), stopReason: text.optional(),
   schemaVersion: z.union([z.literal(schemaVersion), z.literal(2)]), createdAt: count, updatedAt: count, state: z.enum(states),
   tasks: z.array(taskSchema),
+  integrationResult: integrationSchema.optional(),
   cancelledByHost: z.literal(true).optional(),
   audit: z.array(z.strictObject({
     actor: text, action: z.enum(['team_cancel', 'ticket_cancel', 'team_reconcile', 'team_freeze',
-      'team_approved', 'team_dispatch', 'team_serial', 'team_stop', 'team_budget']),
+      'team_approved', 'team_dispatch', 'team_serial', 'team_stop', 'team_budget', 'integration_started', 'integration_finished']),
     planDigest: text.optional(), tickets: z.array(id), reason: text, at: count, taskKey: id.optional(),
   })).optional(),
 }).superRefine((team, ctx) => {
   const invalid = (message: string) => ctx.addIssue({ code: 'custom', message })
   if (team.cancelledByHost && (!team.tasks.every(task => isTerminal(task.state)) ||
-      team.tasks.length && !team.tasks.some(task => task.state === 'cancelled'))) invalid('Invalid team cancellation')
-  if (team.createdAt > team.updatedAt || team.state !== deriveTeamState(team.tasks, team.cancelledByHost)) invalid('Invalid team state or time')
+      team.tasks.length && !team.tasks.some(task => task.state === 'cancelled') &&
+      !(team.integration?.checks.length && team.stopReason === 'host_cancel'))) invalid('Invalid team cancellation')
+  if (team.createdAt > team.updatedAt || team.state !== ledgerState(team)) invalid('Invalid team state or time')
   const keys = new Set<string>()
   const requests = new Set<string>()
   let active = 0
@@ -110,7 +123,7 @@ export const teamSchema = createTeamSchema.extend({
   if (active > (team.maxConcurrency ?? 2)) invalid('Too many active attempts')
   if (team.schemaVersion === 1) {
     if (team.planDigest || team.stopReason || team.approval || team.maxConcurrency || team.totalBudgetTokens ||
-        team.tasks.some(t => Object.keys(frozenFields.shape).some(key => key in t))) invalid('Unexpected plan fields')
+        team.integration || team.integrationResult || team.tasks.some(t => Object.keys(frozenFields.shape).some(key => key in t))) invalid('Unexpected plan fields')
     return
   }
   try {
@@ -138,6 +151,29 @@ export const teamSchema = createTeamSchema.extend({
     if (!isTerminal(attempt.state)) running.push(task as PlannedTask)
   }
   if (running.length === 2 && serialReason(running[0], running[1])) invalid('Unsafe concurrency')
+  const result = team.integrationResult
+  const starts = team.audit?.filter(row => row.action === 'integration_started') ?? []
+  const finishes = team.audit?.filter(row => row.action === 'integration_finished') ?? []
+  if (!result && (starts.length || finishes.length)) invalid('Missing integration result')
+  if (result) {
+    const checks = team.integration?.checks
+    const { status, startedAt, endedAt, reason } = result
+    if (!checks?.length || active || team.tasks.some(t => t.state !== 'succeeded' ||
+        (t.attempts[0]?.endedAt ?? Infinity) > startedAt)) invalid('Integration before task completion')
+    if (startedAt > team.updatedAt || starts.length !== 1 || starts[0].reason !== result.id ||
+        starts[0].actor !== 'foreman') invalid('Invalid integration claim')
+    if (status === 'running') {
+      if (endedAt !== null || reason || finishes.length || team.stopReason) invalid('Invalid running integration')
+    } else if (endedAt === null || endedAt < startedAt || endedAt > team.updatedAt || finishes.length !== 1 ||
+        finishes[0].actor !== 'foreman' || finishes[0].reason !== (reason ?? 'passed')) invalid('Invalid integration completion')
+    if (status === 'failed' && (!reason || !team.stopReason)) invalid('Missing integration failure reason')
+    if (result.checks.some((c, i) => c.id !== checks?.[i]?.id || c.command !== checks[i].command ||
+        c.expectedExitCode !== checks[i].expectedExitCode)) invalid('Integration checks changed')
+    if (status === 'passed' && (team.stopReason || reason || result.checksSummary.passed !== checks?.length ||
+        !result.baseCommit || result.conflicts.length || result.tasks.length !== team.tasks.length ||
+        result.tasks.some((t, i) => t.taskKey !== team.tasks[i].taskKey ||
+          t.ticketId !== team.tasks[i].attempts[0]?.ticketId || t.baseCommit !== result.baseCommit))) invalid('Invalid integration pass')
+  }
   const dispatched = team.audit?.filter(entry => entry.action === 'team_dispatch') ?? []
   if (tickets.size !== dispatched.length || dispatched.some(entry => {
     const attempt = team.tasks.find(t => t.taskKey === entry.taskKey)?.attempts[0]
@@ -171,6 +207,9 @@ export function summarizeTeam(team: Team) {
     teamId: team.teamId, state: team.state, tasks: counts(team.tasks), attempts: counts(attempts),
     ...(isStatic(team) && {
       planDigest: team.planDigest, stopReason: team.stopReason, totalBudgetTokens: team.totalBudgetTokens,
+      foreman: { halted: !!team.stopReason, stopReason: team.stopReason ?? null, state: team.state },
+      integration: team.integrationResult ?? (!team.integration?.checks.length ? { status: 'skipped', reason: 'not_configured' }
+        : team.stopReason ? { status: 'skipped', reason: team.stopReason } : { status: 'pending', reason: null }),
       serialFallbacks: team.audit!.filter(entry => entry.action === 'team_serial').length,
       budgets: team.tasks.map(task => ({ taskKey: task.taskKey, budgetTokens: task.budgetTokens, ...costs(task.attempts) })),
     }),

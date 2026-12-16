@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { Changes } from '../changes.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { executionHostId, processIdentity } from '../executors/process.ts'
-import { assertTransition, deriveTeamState, teamIdSchema, teamSchema, type Team } from './state.ts'
+import { assertTransition, ledgerState, teamIdSchema, teamSchema, type Team } from './state.ts'
 
 // All instances sharing a stateDir queue here. Other processes must acquire the same exclusive file.
 const writers = new Map<string, Promise<void>>()
@@ -182,7 +182,7 @@ export abstract class TeamLedger {
       if (team.teamId !== teamId) throw new Error('Cannot change teamId')
       if (team.planDigest !== planDigest || team.schemaVersion !== schemaVersion) throw new Error('Immutable team plan')
       if (before === JSON.stringify(team)) return value
-      const next = deriveTeamState(team.tasks, team.cancelledByHost)
+      const next = ledgerState(team)
       if (team.state !== next) assertTransition(team.state, next)
       team.state = next
       team.updatedAt = Math.max(Date.now(), team.updatedAt)

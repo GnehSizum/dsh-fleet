@@ -5,6 +5,9 @@ import { z } from 'zod'
 import { contextSchema } from '../app/context.ts'
 import { effortSchema, modelNameSchema } from '../app/model-settings.ts'
 import { redact } from '../app/redact.ts'
+import { checksSchema } from '../app/review.ts'
+import { allowedCommand, totalTimeoutMs } from '../app/verification.ts'
+import type { DeploymentConfig } from '../deployment.ts'
 import { normalizeOwnedPath, ownedPathSchema, pathLeaseDetails, pathsConflict, repositoryRoot } from '../worktree/path-leases.ts'
 
 export const text = z.string().refine(value => !!value.trim() && redact(value) === value)
@@ -23,6 +26,10 @@ export const planFields = z.strictObject({
   approval: z.strictObject({ approvedBy: text, reason: text }),
   maxConcurrency: z.int().min(1).max(2),
   totalBudgetTokens: z.int().positive(),
+  integration: z.strictObject({
+    checks: checksSchema.refine(checks => checks.every(c => c.expectedExitCode >= 0 && c.expectedExitCode <= 255)),
+    timeoutMs: z.int().positive().max(totalTimeoutMs).optional(),
+  }).optional(),
 })
 const taskFields = z.strictObject({
   dependsOn: z.array(id), budgetTokens: z.int().positive(), context: contextSchema,
@@ -86,9 +93,15 @@ export function planDigest(value: unknown) {
 }
 
 export function freezePlan(input: PlanInput, initiatorSession: string, limit: number,
-  resolve: (task: RequestedTask) => Pick<PlannedTask, 'model' | 'effort'>) {
+  resolve: (task: RequestedTask) => Pick<PlannedTask, 'model' | 'effort'>, verification: DeploymentConfig['verification']) {
   const parsed = planSchema.parse(input)
   if (parsed.maxConcurrency > limit) throw new Error('Team maxConcurrency exceeded')
+  const { integration } = parsed
+  if (integration && (integration.checks.length > verification.maxCommands ||
+      (integration.timeoutMs ?? 0) > verification.timeoutMs ||
+      integration.checks.some(c => !verification.enabled || !allowedCommand(c.command, verification.allowedCommands)))) {
+    throw new Error('Integration exceeds host verification policy')
+  }
   const repo = repositoryRoot(parsed.repo)
   const tasks = parsed.tasks.map(task => {
     const ownedPaths = task.ownedPaths.map(normalizeOwnedPath)

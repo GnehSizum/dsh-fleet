@@ -7,7 +7,7 @@ import { WorktreeManager } from '../worktree/manager.ts'
 import { pathLeaseScopes, repositoryRoot } from '../worktree/path-leases.ts'
 import { TeamService } from './service.ts'
 import { pathsUnchanged, type PlannedTask } from './plan.ts'
-import { isStatic, isTerminal, type Attempt, type Task, type Team } from './state.ts'
+import { isStatic, isTerminal, type Attempt, type StaticTeam, type Task, type Team } from './state.ts'
 
 type Binding = { ticket: Ticket; run?: ExecutionRun; leases: PathLease[] }
 type Audit = NonNullable<Team['audit']>[number]
@@ -43,7 +43,7 @@ export function bindingFor(team: Team, task: Task, attempt: Attempt) {
 }
 
 export class TeamCoordinator extends TeamService {
-  private readonly worktrees: WorktreeManager
+  protected readonly worktrees: WorktreeManager
 
   constructor(config: DeploymentConfig, protected readonly store: TicketStore, protected readonly scheduler: Scheduler) {
     super(config)
@@ -235,6 +235,7 @@ export class TeamCoordinator extends TeamService {
   }
 
   protected afterReconcile?(team: Team): Promise<void>
+  protected cancelIntegration?(team: StaticTeam): Promise<void>
 
   async reconcile(signal: AbortSignal) {
     const snapshots = await this.listTeams()
@@ -348,10 +349,14 @@ export class TeamCoordinator extends TeamService {
         if (id) tickets.add(id)
       }
       const safeReason = redact(reason)
-      if (isStatic(team)) team.stopReason ??= 'host_cancel'
+      if (isStatic(team)) {
+        team.stopReason ??= 'host_cancel'
+        if (team.integrationResult?.status === 'running') await this.cancelIntegration?.(team)
+      }
       await this.cascade(team, safeReason)
       if (team.tasks.every(task => isTerminal(task.state)) &&
-          (!team.tasks.length || team.tasks.some(task => task.state === 'cancelled'))) team.cancelledByHost = true
+          (!team.tasks.length || team.tasks.some(task => task.state === 'cancelled') ||
+            (team.integration?.checks.length && team.stopReason === 'host_cancel'))) team.cancelledByHost = true
       this.audit(team, 'team_cancel', reason, [...tickets], undefined, session)
       return team
     })

@@ -1,6 +1,6 @@
 import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
-import { readGit, readPatch } from './evidence.ts'
+import { readGit, readPatch, type SnapshotFiles } from './evidence.ts'
 import { runProcess } from '../executors/process.ts'
 
 export async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
@@ -47,7 +47,7 @@ export class WorktreeManager {
   async evidence(ticket: {
     id: string; title: string; repo: string; cwd: string; branch: string; baseCommit?: string | null
     context?: { ownedPaths?: string[] }
-  }, signal?: AbortSignal) {
+  }, signal?: AbortSignal, capture?: SnapshotFiles) {
     const expected = this.location({ ticketId: ticket.id, slug: ticket.title })
     if (ticket.cwd !== expected.dir || ticket.branch !== expected.branch || !ticket.baseCommit) {
       throw new Error('工作树路径、分支或基准提交与工单绑定不符')
@@ -63,7 +63,7 @@ export class WorktreeManager {
     }
     await verify()
     const before = await readPatch(ticket.cwd, ticket.baseCommit, signal)
-    const { scan, ...after } = await readPatch(ticket.cwd, ticket.baseCommit, signal, ticket.context?.ownedPaths)
+    const { scan, ...after } = await readPatch(ticket.cwd, ticket.baseCommit, signal, ticket.context?.ownedPaths, capture)
     await verify()
     if (before.head !== after.head || before.fingerprint !== after.fingerprint) throw new Error('取证期间工作树内容变化，请重新取证')
     return { ...after, antiCheat: await scan() }

@@ -41,24 +41,30 @@ export async function readGit(cwd: string, args: string[], signal?: AbortSignal)
   return data.toString()
 }
 
+export async function readBlobs(dir: string, blobs: Map<string, string>, signal?: AbortSignal) {
+  const result = new Map<string, Buffer>()
+  if (!blobs.size) return result
+  const data = await gitBytes(dir, ['cat-file', '--batch'], signal, [...blobs.values()].join('\n') + '\n')
+  let offset = 0
+  for (const [file, id] of blobs) {
+    const end = data.indexOf(10, offset)
+    const [oid, type, size] = data.toString('ascii', offset, end).split(' ')
+    const next = end + 1 + Number(size)
+    if (end < 0 || oid !== id || type !== 'blob' || data[next] !== 10) throw new Error('无法确认基准文件内容')
+    result.set(file, data.subarray(end + 1, next))
+    offset = next + 1
+  }
+  return result
+}
+
 async function scanChanges(dir: string, changes: Map<string, FileChange>, blobs: Map<string, string>, signal?: AbortSignal) {
-  if (blobs.size) {
-    // Object ids come from the first raw delta for each validated path, never the displayed patch.
-    const data = await gitBytes(dir, ['cat-file', '--batch'], signal, [...blobs.values()].join('\n') + '\n')
-    let offset = 0
-    for (const [file, id] of blobs) {
-      const end = data.indexOf(10, offset)
-      const [oid, type, size] = data.toString('ascii', offset, end).split(' ')
-      const next = end + 1 + Number(size)
-      if (end < 0 || oid !== id || type !== 'blob' || data[next] !== 10) throw new Error('无法确认基准文件内容')
-      changes.get(file)!.before = data.toString('utf8', end + 1, next)
-      offset = next + 1
-    }
+  for (const [file, data] of await readBlobs(dir, blobs, signal)) {
+    changes.get(file)!.before = data.toString()
   }
   return scanAntiCheat([...changes.values()])
 }
 
-function validatePath(path: string) {
+export function validatePath(path: string) {
   if (path.length > 512 || /[\\\p{Cc}]/u.test(path) || path.split('/').some(part => !part || part === '.' || part === '..') ||
       sensitive.test(path)) throw new Error('证据包含敏感文件或不安全路径，拒绝读取')
 }
@@ -88,7 +94,10 @@ export function checkScope(files: string[], ownedPaths: string[] = [], added?: R
   }
 }
 
-export async function readPatch(dir: string, baseCommit: string, signal?: AbortSignal, ownedPaths?: string[]) {
+export type SnapshotFiles = Map<string, { data: Buffer; mode: number; untracked: boolean } | null>
+
+export async function readPatch(dir: string, baseCommit: string, signal?: AbortSignal, ownedPaths?: string[],
+  capture?: SnapshotFiles) {
   const run = (...args: string[]) => readGit(dir, args, signal)
   // --no-textconv does not disable clean/process filters on unstaged files.
   if (await run('config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$')) {
@@ -131,7 +140,10 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
       if (error.code !== 'ENOENT') throw error
     })
     hash.update(JSON.stringify([path, others.has(path), stat?.mode, stat?.size]))
-    if (!stat && !others.has(path)) continue
+    if (!stat && !others.has(path)) {
+      capture?.set(path, null)
+      continue
+    }
     if (!stat?.isFile() || stat.nlink !== 1 || await realpath(full) !== full) {
       throw new Error('证据路径异常或包含链接，拒绝读取')
     }
@@ -144,6 +156,7 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
       const data = Buffer.alloc(stat.size)
       if ((await file.read(data)).bytesRead !== stat.size) throw new Error('取证期间文件变化')
       hash.update(data)
+      capture?.set(path, { data, mode: stat.mode, untracked: others.has(path) })
       const change = changes.get(path)
       if (change) change.after = data.toString()
       if (others.has(path)) additions += newFilePatch(path, stat.mode, data)

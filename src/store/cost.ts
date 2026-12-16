@@ -61,6 +61,7 @@ export function insertCost(db: DatabaseSync, event: CostEvent) {
 }
 
 type Row = TokenSummary & {
+  partialUsage?: true
   eventId: string; runId: string; generation: number; stage: Stage; requestId: string | null; target: string
   startedAt: number; durationMs: number; failed: boolean; contextBytes: number | null
   patchBytes?: number | null; verifierInputBytes?: number | null; scopeTier?: string | null
@@ -72,24 +73,27 @@ export type CostFilter = Partial<Pick<Row, 'generation' | 'runId' | 'stage' | 'r
 function workerCosts(db: DatabaseSync, ticketId: string, now: number) {
   // Group first so multiple DSH steps never multiply run wall time or prompt bytes.
   type Run = TokenSummary & {
+    missingTotals: number
     runId: string; generation: number; target: string; outcome: string | null; requestId: string | null
     startedAt: number | null; finishedAt: number | null; contextBytes: number | null; inputKind: string | null
   }
   const runs = db.prepare(`SELECT r.run_id AS runId, r.generation, r.kind AS target, r.outcome,
       r.started_at AS startedAt, r.finished_at AS finishedAt, r.context_bytes AS contextBytes,
       i.kind AS inputKind, coalesce(i.request_id, a.request_id) AS requestId,
-      sum(u.input_tokens) AS inputTokens, sum(u.output_tokens) AS outputTokens, sum(u.total_tokens) AS totalTokens
+      sum(u.input_tokens) AS inputTokens, sum(u.output_tokens) AS outputTokens, sum(u.total_tokens) AS totalTokens,
+      count(u.run_id) - count(u.total_tokens) AS missingTotals
     FROM runs r LEFT JOIN run_usage u ON u.run_id = r.run_id AND u.source = 'executor'
     LEFT JOIN inputs i ON i.ticket_id = r.ticket_id AND i.generation = r.generation
     LEFT JOIN attention a ON a.ticket_id = r.ticket_id AND a.generation = r.generation - 1 AND a.state = 'answered'
     WHERE r.ticket_id = ? GROUP BY r.run_id ORDER BY r.generation`).all(ticketId) as Run[]
   let requestId: string | null = null
-  return runs.map(({ outcome, inputKind, finishedAt, ...run }, index): Row => {
+  return runs.map(({ outcome, inputKind, finishedAt, missingTotals, ...run }, index): Row => {
     const previous = runs[index - 1]?.outcome
     const stage = previous === 'fallback' ? 'fallback'
       : previous === 'retry' || previous === 'recovered' || inputKind === 'retry' ? 'retry' : 'builder'
     requestId = run.requestId ?? (stage === 'builder' ? null : requestId)
     return { ...run, eventId: run.runId, stage, requestId: requestId && redact(requestId), startedAt: run.startedAt ?? finishedAt ?? now,
+      ...(missingTotals && run.totalTokens !== null ? { partialUsage: true } : {}),
       durationMs: run.startedAt === null ? 0 : Math.max(0, (finishedAt ?? now) - run.startedAt),
       failed: outcome !== null && ['failed', 'retry', 'fallback', 'cancelled', 'dropped', 'recovered'].includes(outcome) }
   })
@@ -100,7 +104,8 @@ function summarize(rows: Row[]) {
   const duration = (events: Row[]) => events.reduce((ms, row) => ms + row.durationMs, 0)
   return {
     count: rows.length, durationMs: duration(rows), ...sumTokens(rows),
-    unknownUsage: rows.filter(row => row.totalTokens === null && row.stage !== 'evidence' && row.stage !== 'review').length,
+    unknownUsage: rows.filter(row => row.partialUsage ||
+      (row.totalTokens === null && row.stage !== 'evidence' && row.stage !== 'review')).length,
     failed: { count: failed.length, durationMs: duration(failed), ...sumTokens(failed) },
     cacheHit: rows.filter(row => row.cacheHit).length,
     snapshotHit: rows.filter(row => row.snapshotHit).length,
@@ -112,10 +117,22 @@ function summarize(rows: Row[]) {
   }
 }
 
+export function summarizeEvents(events: Row[]) {
+  const byStage = (stage: Stage) => summarize(events.filter(row => row.stage === stage))
+  return {
+    total: summarize(events),
+    stages: {
+      builder: byStage('builder'), retry: byStage('retry'), fallback: byStage('fallback'),
+      evidence: byStage('evidence'), verifier: byStage('verifier'), review: byStage('review'),
+      notification: byStage('notification'),
+    },
+  }
+}
+
 export function summarizeCost(db: DatabaseSync, ticket: Ticket, filter?: CostFilter) {
   const now = Date.now()
   const rows = workerCosts(db, ticket.id, now)
-  type Stored = Omit<Row, 'failed' | 'cacheHit' | 'snapshotHit' | 'replay'> & {
+  type Stored = Omit<Row, 'partialUsage' | 'failed' | 'cacheHit' | 'snapshotHit' | 'replay'> & {
     failed: number; cacheHit: number | null; snapshotHit: number | null; replay: number
   }
   const recorded = db.prepare(`SELECT e.event_id AS eventId, e.run_id AS runId, r.generation, e.stage, e.request_id AS requestId,
@@ -132,23 +149,25 @@ export function summarizeCost(db: DatabaseSync, ticket: Ticket, filter?: CostFil
   }
   const deliveries = new Map(rows.filter(row => row.stage === 'notification' && !row.failed).map(row => [row.runId, row]))
   const notices = db.prepare(`SELECT r.run_id AS runId, r.generation, r.finished_at AS startedAt,
-      sum(input_tokens) AS inputTokens, sum(output_tokens) AS outputTokens, sum(total_tokens) AS totalTokens
+      sum(input_tokens) AS inputTokens, sum(output_tokens) AS outputTokens, sum(total_tokens) AS totalTokens,
+      count(*) - count(total_tokens) AS missingTotals
     FROM runs r JOIN run_usage USING (run_id) WHERE ticket_id = ? AND source = 'notification'
     GROUP BY r.run_id`).all(ticket.id) as
-    (TokenSummary & { runId: string; generation: number; startedAt: number | null })[]
-  for (const notice of notices) {
+    (TokenSummary & { runId: string; generation: number; startedAt: number | null; missingTotals: number })[]
+  for (const { missingTotals, ...notice } of notices) {
+    const partial = missingTotals && notice.totalTokens !== null ? { partialUsage: true as const } : {}
     const delivery = deliveries.get(notice.runId)
     if (delivery) {
       const { inputTokens, outputTokens, totalTokens } = notice
-      Object.assign(delivery, { inputTokens, outputTokens, totalTokens })
-    } else rows.push({ ...notice, eventId: notice.runId, stage: 'notification', target: 'session',
+      Object.assign(delivery, { inputTokens, outputTokens, totalTokens, ...partial })
+    } else rows.push({ ...notice, ...partial, eventId: notice.runId, stage: 'notification', target: 'session',
       startedAt: notice.startedAt ?? now, durationMs: 0,
       requestId: null, failed: false, contextBytes: null })
   }
   const keys = Object.keys(filter ?? {}) as (keyof CostFilter)[]
   const selected = rows.filter(row => keys.every(key => row[key] === filter?.[key]))
   const events = selected.filter(row => !row.replay)
-  const byStage = (stage: Stage) => summarize(events.filter(row => row.stage === stage))
+  const { total, stages } = summarizeEvents(events)
   // Ticket wall time includes queues and gaps, once. A filtered view spans only its matching work.
   let start = keys.length ? Infinity : ticket.createdAt
   let end = keys.length ? 0 : ['running', 'queued'].includes(ticket.state) ? now : ticket.updatedAt
@@ -158,12 +177,7 @@ export function summarizeCost(db: DatabaseSync, ticket: Ticket, filter?: CostFil
   }
   return {
     ticketId: ticket.id, target: ticket.kind, generation: filter?.generation ?? ticket.generation,
-    total: { ...summarize(events), durationMs: Math.max(0, end - start) },
-    stages: {
-      builder: byStage('builder'), retry: byStage('retry'), fallback: byStage('fallback'),
-      evidence: byStage('evidence'), verifier: byStage('verifier'), review: byStage('review'),
-      notification: byStage('notification'),
-    },
+    total: { ...total, durationMs: Math.max(0, end - start) }, stages,
     replay: { verify: selected.filter(row => row.replay && row.stage === 'verifier').length,
       review: selected.filter(row => row.replay && row.stage === 'review').length },
     events,
