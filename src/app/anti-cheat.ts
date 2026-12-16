@@ -15,7 +15,7 @@ interface Finding {
   excerpt?: string
 }
 
-const testPath = /(?:^|\/)(?:__tests__|tests?|specs?)\/|(?:^|[./_-])(?:tests?|spec)(?:[._-]|$)/i
+export const testPath = /(?:^|\/)(?:__tests__|tests?|specs?)\/|(?:^|[./_-])(?:tests?|spec)(?:[._-]|$)/i
 export const scanSource = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|html?|py|go|rb|rs|java|kt|php|cs|c|cpp|cc|h)$/i
 const maxFindings = 100
 const suppression = /@ts-(?:ignore|expect-error|nocheck)\b|\beslint-disable(?:-next-line|-line)?\b/gi

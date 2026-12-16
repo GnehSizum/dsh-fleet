@@ -1606,6 +1606,7 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     const ticket = runtime.detail(ticketId)!.ticket
     expect(start.mock.calls[0][0].prompt).toContain('[上下文]')
     expect(start.mock.calls[0][0].prompt).not.toContain('fixture-marker')
+    expect(runtime.detail(ticketId)?.cost?.stages.builder.bytes.context).toBeGreaterThan(0)
     expect(ticket.context?.decisions?.[0].reason).toBe('token=[REDACTED]')
     await expect(other.call('fleet_evidence', { ticketId })).rejects.toThrow('不属于当前会话')
     const config = join(ticket.cwd, 'package.json')
@@ -1788,6 +1789,7 @@ async function verifierFixture(review = {}, verification = {}) {
   const dispose = vi.fn(async () => {})
   const children: ReturnType<typeof hostAgent>[] = []
   const childModel = { provider: 'deepseek-account', model: 'deepseek-flash' }
+  let emit!: (session: { id: string }, event: object) => void
   let created: (payload: { agent: typeof root.agent }) => void
   const reply = { verdict: 'passed', summary: 'OK', findings: [] as object[] }
   const startActivation = vi.fn<Subagents['startActivation']>(async ({ childId, cwd }) => {
@@ -1804,7 +1806,10 @@ async function verifierFixture(review = {}, verification = {}) {
     agents: { list: () => [root.agent, other.agent],
       get: (id: string) => children.find(child => child.agent.id === id)?.agent },
     get: (key: string) => services.get(key),
-    on(event: string, callback: typeof created) { if (event === 'agent/created') created = callback },
+    on(event: string, callback: typeof created & typeof emit) {
+      if (event === 'agent/created') created = callback
+      if (event === 'session/event') emit = callback
+    },
     effect: (setup: () => () => Promise<void>) => { close = setup() },
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as Context
@@ -1814,7 +1819,7 @@ async function verifierFixture(review = {}, verification = {}) {
   runtime.control({ paused: true })
   const verify = (args = {}) => root.call('fleet_verify', { ticketId, ...args })
   return { config, runtime, root, other, children, ticketId, runId, dir, file, store, ready, verify, reply,
-    services, startActivation, dispose, childModel }
+    services, startActivation, dispose, childModel, emit }
 }
 
 it('validates acceptance checks on both tools without starting a verifier', async () => {
@@ -2177,4 +2182,106 @@ it('atomically audits non-production overrides and preserves their status on rep
   expect(manual).toMatchObject({ status: 200, result: flags })
   expect(await manualReview(root, ticketId, 'debug-manual')).toEqual(manual)
   expect(store.listAudit(ticketId, 20).filter(row => row.action === 'review_degraded')).toHaveLength(2)
+}, 30_000)
+
+it('attributes only active verifier steps, memoizes host work and rejects stale verify and review receipts', async () => {
+  const { config, runtime, store, startActivation, verify, file, emit, ticketId, runId, root } = await verifierFixture()
+  const calls = join(config.stateDir, 'calls')
+  await writeFile(file, `require('node:fs').appendFileSync(${JSON.stringify(calls)}, 'x')`)
+  const activate = startActivation.getMockImplementation()!
+  const message = { type: 'assistant/message', seq: 3, data: {
+    usage: { inputTokens: 10, cacheReadTokens: 2, outputTokens: 4, totalTokens: 16 },
+    stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { totalTokens: 16 } } }],
+  } }
+  startActivation.mockImplementationOnce(async spec => {
+    const session = { id: spec.childId }
+    emit({ id: 'fleet-verifier-unrelated' }, message)
+    emit(session, message)
+    emit(session, message)
+    emit(session, { type: 'assistant/attempt', seq: 4, data: {
+      stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } } }],
+    } })
+    return activate(spec)
+  })
+  const requestId = 'measured'
+  const first = await verify({ requestId })
+  expect(first).toMatchObject({ status: 200 })
+  const { childId, prompt } = startActivation.mock.calls[0][0]
+  emit({ id: childId }, { ...message, seq: 5 })
+  if (prompt[0].type !== 'text') throw new Error('missing input')
+  const data = JSON.parse(prompt[0].text.split('\n\n').at(-1)!)
+  const cost = runtime.detail(ticketId)!.cost!
+  expect(cost).toMatchObject({
+    ticketId, total: { inputTokens: 14, outputTokens: 5, totalTokens: 19 },
+    stages: {
+      evidence: { count: 2, cacheHit: 1, snapshotHit: 1 },
+      verifier: { count: 1, bytes: { verifierInput: Buffer.byteLength(prompt[0].text) }, totalTokens: 19 },
+      review: { count: 1, failed: { count: 0 } },
+    },
+  })
+  expect(store.ticketUsage(ticketId).totalTokens).toBeNull()
+  expect(store.costSummary(ticketId, { requestId, runId })!.events).toMatchObject([
+    { stage: 'evidence', scopeTier: 'source', cacheHit: false, snapshotHit: false,
+      patchBytes: Buffer.byteLength(data.patch), contextBytes: Buffer.byteLength(JSON.stringify(data.context)) },
+    { stage: 'verifier', eventId: childId, scopeTier: 'source', target: 'deepseek-flash', totalTokens: 19 },
+    { stage: 'evidence', cacheHit: true, snapshotHit: true }, { stage: 'review', failed: false },
+  ])
+  expect(await verify({ requestId })).toEqual(first)
+  expect(await verify({ requestId })).toEqual(first)
+  expect(store.costSummary(ticketId)).toMatchObject({ total: cost.total, replay: { verify: 1 } })
+  const review = () => root.call('fleet_review', { ticketId, requestId: 'manual', expectedGeneration: 1,
+    expectedRunId: runId, expectedReportId: data.reportId, expectedEvidenceDigest: data.evidenceDigest,
+    verdict: 'passed', summary: 'ok', findings: [] })
+  const [manual, concurrent] = await Promise.all([review(), review()])
+  expect(manual).toMatchObject({ status: 200 })
+  expect(concurrent).toEqual(manual)
+  expect(store.costSummary(ticketId, { requestId: 'manual' })).toMatchObject({
+    stages: { evidence: { count: 1 }, review: { count: 1 } }, replay: { review: 1 },
+  })
+  const before = store.costSummary(ticketId)!
+  expect(await review()).toEqual(manual)
+  expect(store.costSummary(ticketId)).toMatchObject({ total: before.total, replay: { verify: 1, review: 1 } })
+  await writeFile(file, '// fingerprint changed, same HEAD')
+  expect(await verify({ requestId })).toMatchObject({ status: 409 })
+  expect(await review()).toMatchObject({ status: 409 })
+  expect(await readFile(calls, 'utf8')).toBe('x')
+  expect(startActivation).toHaveBeenCalledOnce()
+  expect(await verify({ requestId: 'unknown' })).toMatchObject({ status: 200 })
+  expect(store.costSummary(ticketId, { requestId: 'unknown' })!.stages.verifier)
+    .toMatchObject({ count: 1, inputTokens: null, outputTokens: null, totalTokens: null })
+}, 30_000)
+
+it('keeps actual verifier consumption after a failed activation, including a real retry of the same request', async () => {
+  const { verify, startActivation, store, ticketId, emit } = await verifierFixture()
+  startActivation.mockImplementationOnce(async ({ childId }) => {
+    emit({ id: childId }, { type: 'assistant/message', seq: 1, data: { usage: { totalTokens: 12 } } })
+    throw new Error('startup failure')
+  })
+  const args = { requestId: 'retry' }
+  expect(await verify(args)).toMatchObject({ status: 503 })
+  expect(await verify(args)).toMatchObject({ status: 200 })
+  expect(store.costSummary(ticketId, args)!.stages.verifier).toMatchObject({
+    count: 2, totalTokens: 12, unknownUsage: 1, failed: { count: 1, totalTokens: 12 },
+  })
+}, 30_000)
+
+it.each([
+  ['docs', ['README.md']], ['tests', ['check.test.ts']], ['source', ['check.cjs']],
+  ['config', ['package.json']], ['mixed', ['check.cjs', 'README.md']],
+] as const)('never bypasses verification or a failed host check for %s changes', async (tier, paths) => {
+  const { file, dir, verify, startActivation, store, ticketId } = await verifierFixture()
+  await rm(file)
+  for (const name of paths) await writeFile(join(dir, name), name === 'package.json' ? '{}' : '// changed')
+  // A missing script exits 1, a present script exits 0. Neither matches the requested exit code.
+  expect(await verify({ checks: [{ id: 'bad', command: 'node check.cjs', expectedExitCode: 7 }] }))
+    .toMatchObject({ status: 409, code: 'check_failed' })
+  expect(startActivation).toHaveBeenCalledOnce()
+  const prompt = startActivation.mock.calls[0][0].prompt[0]
+  if (prompt.type !== 'text') throw new Error('missing input')
+  const data = JSON.parse(prompt.text.split('\n\n').at(-1)!)
+  expect(data).toMatchObject({ scopeTier: tier, antiCheat: expect.any(Object), gate0: { executed: 1 },
+    acceptanceChecks: [{ status: 'failed', output: expect.any(String) }] })
+  expect(data.patch).toContain(paths[0])
+  expect(store.latestReview(ticketId)).toBeNull()
+  expect(store.costSummary(ticketId)!.stages.review.failed.count).toBe(1)
 }, 30_000)

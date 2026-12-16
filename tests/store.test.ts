@@ -781,3 +781,57 @@ it('rolls back a rework if recording its review fails and rejects a superseded r
   expect(submit()).toEqual({ status: 409 })
   expect(store.getTicket(ticket.id)).toEqual(ready)
 })
+
+it('counts each run and usage step once, preserving failed attempts, handoffs and wall time', () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(100)
+    const ticket = insert('cost')
+    vi.setSystemTime(105)
+    const builder = store.beginRun(ticket, 'host')!
+    store.recordUsage(builder, { inputTokens: 5, outputTokens: 3 })
+    store.recordUsage(builder, { totalTokens: 8 })
+    vi.setSystemTime(115)
+    store.finishRun(builder, 'failed', { state: 'failed', summary: 'failed', usage: { totalTokens: 8 } }, 'failed')
+    vi.setSystemTime(120)
+    expect(store.retryTicket(ticket.id, { requestId: 'again' })).toMatchObject({ status: 200 })
+    const manual = store.beginRun(store.getTicket(ticket.id)!, 'host')!
+    store.recordUsage(manual, { totalTokens: 4 })
+    vi.setSystemTime(140)
+    const automatic = store.nextAttempt(manual, 'host', 'timeout', true)!
+    store.recordUsage(automatic, { totalTokens: 2 })
+    vi.setSystemTime(150)
+    const queued = store.handoffRun(automatic, 'host', { from: 'codex', to: 'ds', code: 'unavailable' })!
+    vi.setSystemTime(160)
+    const fallback = store.beginRun(queued, 'host')!
+    for (const seq of [5, 5, 6]) store.recordUsage(fallback, { inputTokens: 2, outputTokens: 1 }, 'executor', seq)
+    vi.setSystemTime(180)
+    store.finishRun(fallback, 'ready', { state: 'ready', summary: 'done', usage: { totalTokens: 6 } }, 'done')
+    const event = { stage: 'verifier' as const, runId: fallback, eventId: 'activation', requestId: 'verify',
+      startedAt: 195, durationMs: 10, failed: true, usage: { inputTokens: 3, outputTokens: 1, totalTokens: 4 } }
+    expect(store.recordCost(event)).toBe(true)
+    expect(store.recordCost(event)).toBe(false)
+    store.recordCost({ ...event, stage: 'evidence', startedAt: 190, failed: false, usage: undefined,
+      cacheHit: true, patchBytes: 120, contextBytes: 12 })
+    expect(store.costSummary(ticket.id)).toMatchObject({
+      ticketId: ticket.id, target: 'ds', generation: 4,
+      total: { durationMs: 105, totalTokens: 24, failed: { durationMs: 50, totalTokens: 18 } },
+      stages: {
+        builder: { count: 1, durationMs: 10, totalTokens: 8, failed: { count: 1 } },
+        retry: { count: 2, durationMs: 30, totalTokens: 6, failed: { count: 2 } },
+        fallback: { count: 1, durationMs: 20, inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+        evidence: { durationMs: 10, cacheHit: 1, bytes: { patch: 120, context: 12 }, totalTokens: null },
+        verifier: { count: 1, durationMs: 10, failed: { totalTokens: 4 } },
+      },
+    })
+    expect(store.costSummary(ticket.id, { requestId: 'again' })?.total.totalTokens).toBe(12)
+    expect(store.costSummary(ticket.id, { requestId: 'verify' })?.total.durationMs).toBe(15)
+    expect(store.costSummary(ticket.id, { generation: 4, runId: fallback, stage: 'verifier' })?.events)
+      .toMatchObject([{ requestId: 'verify', totalTokens: 4 }])
+    expect(store.costSummary(ticket.id, { generation: 3, runId: fallback })?.events).toEqual([])
+    expect(store.ticketUsage(ticket.id).totalTokens).toBe(20)
+    expect(store.costSummary(insert('unrelated').id)?.total.totalTokens).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
+})

@@ -378,7 +378,7 @@ it('returns the ticket list and looks up detail by decoded ticket ID', async () 
     id: 'ticket-a', title: 'Example', kind: 'codex', mode: 'implement', state: 'queued', acknowledged: false,
     brief: 'Example', repo: '/repo', cwd: '/repo', branch: 'fleet/example', attempts: 0, generation: 0, createdAt: 1, updatedAt: 1,
   } as const
-  const detail = { ticket, review: null, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
+  const detail = { ticket, cost: undefined, review: null, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
     usage: { inputTokens: null, outputTokens: null, totalTokens: null }, usageByRun: [] }
   fleet.detail.mockReturnValueOnce(detail)
   expect(await call(prefix)).toEqual({ status: 200, payload: { tickets: [], total: 0, offset: 0, limit: 50 } })

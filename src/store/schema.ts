@@ -225,10 +225,26 @@ function addReviewModels(db: DatabaseSync): void {
   if (!columns.has('models')) db.exec('ALTER TABLE reviews ADD COLUMN models TEXT CHECK (models IS NULL OR json_valid(models))')
 }
 
+function addCostEvents(db: DatabaseSync): void {
+  if (!db.prepare('PRAGMA table_info(runs)').all().some(row => row.name === 'context_bytes')) {
+    db.exec('ALTER TABLE runs ADD COLUMN context_bytes INTEGER')
+  }
+  // run_id binds ticket and generation. Existing run_usage stays authoritative for workers and notifications.
+  db.exec(`CREATE TABLE IF NOT EXISTS cost_events (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    stage TEXT NOT NULL, event_id TEXT NOT NULL, request_id TEXT,
+    started_at INTEGER NOT NULL, duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+    failed INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+    scope_tier TEXT, patch_bytes INTEGER, context_bytes INTEGER, verifier_input_bytes INTEGER,
+    cache_hit INTEGER, snapshot_hit INTEGER, replay INTEGER NOT NULL, target TEXT,
+    PRIMARY KEY (run_id, stage, event_id)
+  )`)
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
   addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
-  addPathLeases, addReviewModels,
+  addPathLeases, addReviewModels, addCostEvents,
 ]
 
 function version(db: DatabaseSync): number {

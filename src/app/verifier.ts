@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { isSharedConfig } from '../worktree/path-leases.ts'
+import { testPath } from './anti-cheat.ts'
+import { compactContext } from './context.ts'
+import type { FleetRuntime } from './runtime.ts'
 import { agentIdentity } from './model-identity.ts'
 import { verdictSchema } from './review.ts'
 import { service } from './service.ts'
@@ -31,6 +35,47 @@ const instructions = [
   'summary 为 1–1000 字符，findings 最多 50 条，无发现用 []。file、line、evidence 可省略，行号从 1 开始。',
 ].join('\n')
 
+function fileTier(path: string) {
+  if (isSharedConfig(path) || /(?:^|\/)(?:\.github\/|Dockerfile\b|Makefile$)|\.config\.|\.(?:jsonc?|toml|ya?ml|ini|lock)$/i.test(path)) return 'config'
+  if (testPath.test(path)) return 'tests'
+  // A script under docs/ is still executable. Only unambiguous prose can lose passing output.
+  if (/\.(?:md|markdown|rst|adoc)$/i.test(path)) return 'docs'
+  return 'source'
+}
+
+export type ScopeTier = 'config' | 'tests' | 'docs' | 'source' | 'mixed'
+
+export function scopeTier(files: string[]): ScopeTier {
+  const tiers = new Set(files.map(fileTier))
+  return tiers.size === 1 ? [...tiers][0] : 'mixed'
+}
+
+type Evidence = Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }>
+
+// Whitelist decision evidence. In particular, report artifacts may contain duplicate diff stats and local paths.
+export function verifierPayload(evidence: Evidence) {
+  const { ticketId, generation, runId, reportId, head, baseCommit, evidenceDigest, builder, brief, context,
+    files, patch, truncated, scope, gate0, integrityMismatch, unverifiedCommands, antiCheat, checksSummary,
+    acceptanceChecks, hostVerifiedTests, report, tests, audit, snapshotVersion } = evidence
+  const tier = scopeTier(files)
+  const { state, summary } = report
+  return {
+    ticketId, generation, runId, reportId, head, baseCommit, evidenceDigest, builder, brief,
+    context: context && compactContext(context), files, patch, truncated, scopeTier: tier, scope, gate0,
+    integrityMismatch, unverifiedCommands, antiCheat, checksSummary,
+    acceptanceChecks: acceptanceChecks.map(({ output, ...check }) =>
+      tier === 'docs' && check.status === 'passed' ? check : { ...check, output }),
+    hostVerifiedTests: hostVerifiedTests.map(({ output, ...test }) =>
+      tier === 'docs' && test.status === 'completed' && test.exitCode === 0 ? test : { ...test, output }),
+    report: { state, summary, ...('plan' in report && { plan: report.plan }), ...('truncated' in report && { truncated: report.truncated }) },
+    tests, audit, snapshotVersion,
+  }
+}
+
+export function verifierPrompt(payload: object) {
+  return instructions + '\n\n' + JSON.stringify(payload)
+}
+
 function parseOutput(output: readonly ContentBlock[]) {
   if (output.some(block => block.type !== 'text' && block.type !== 'reasoning')) return
   const text = output.map(block => block.type === 'text' ? block.text : '').join('')
@@ -42,7 +87,8 @@ function parseOutput(output: readonly ContentBlock[]) {
 }
 
 export async function runVerifier(ctx: Context, parent: Agent, cwd: string, evidence: object,
-  agentPreset: string, timeoutMs: number, caller: AbortSignal) {
+  agentPreset: string, timeoutMs: number, caller: AbortSignal,
+  onInput?: (childId: string, bytes: number) => void) {
   const deadline = new AbortController()
   const signal = AbortSignal.any([caller, deadline.signal])
   const timer = setTimeout(() => deadline.abort(), timeoutMs)
@@ -55,10 +101,13 @@ export async function runVerifier(ctx: Context, parent: Agent, cwd: string, evid
     const subagents = service<Subagents>(ctx, 'subagents')
     if (!subagents?.startActivation) throw new Error('subagents unavailable')
     // DSH mounts the explicit preset or rejects startup. Never retry without it.
+    const childId = (verifierPrefix + randomUUID()) as Agent['id']
+    const text = verifierPrompt(evidence)
+    onInput?.(childId, Buffer.byteLength(text))
     const activation = await subagents.startActivation({
-      provider: 'spawn', delivery: 'caller', parent, childId: (verifierPrefix + randomUUID()) as Agent['id'],
+      provider: 'spawn', delivery: 'caller', parent, childId,
       label: 'Fleet Verifier', cwd, agentPreset, signal,
-      prompt: [{ type: 'text', text: instructions + '\n\n' + JSON.stringify(evidence) }],
+      prompt: [{ type: 'text', text }],
     })
     try {
       const result = await Promise.race([activation.result, interrupted.promise])

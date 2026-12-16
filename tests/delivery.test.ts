@@ -594,6 +594,9 @@ it('counts usage only for the notification turn matched by session, message and 
     { source: 'executor', generation: 1, totalTokens: 5 },
     { source: 'notification', generation: 1, totalTokens: 6 },
   ])
+  expect(runtime.detail(ticketId)?.cost).toMatchObject({
+    total: { totalTokens: 11 }, stages: { builder: { totalTokens: 5 }, notification: { count: 1, totalTokens: 6 } },
+  })
   expect(runtime.status({ ticketId }).tickets[0].usage).toEqual({ inputTokens: 9, outputTokens: 2, totalTokens: 11 })
 })
 

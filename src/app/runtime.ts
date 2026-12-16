@@ -18,6 +18,7 @@ import {
   type ModelSettingsView, type SessionModelSettingsView,
 } from '../model-settings.ts'
 import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
+import { sumTokens, tokens, type CostEvent } from '../store/cost.ts'
 import { TicketStore, type AnswerRequest, type ContinuationResult, type Ticket, type TicketQuery } from '../store/db.ts'
 import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { readPatch } from '../worktree/evidence.ts'
@@ -47,7 +48,7 @@ import { service } from './service.ts'
 import { attachTools, isFleetRoot, type Delegation } from './tools.ts'
 import { TraceStore, type TraceEntry } from './trace.ts'
 import { runVerification, summarizeChecks, summarizeVerification, type HostTest } from './verification.ts'
-import { runVerifier, verifierPrefix } from './verifier.ts'
+import { runVerifier, scopeTier, verifierPayload, verifierPrefix } from './verifier.ts'
 
 const controlKey = 'fleet.control'
 const judgeKey = 'fleet.judge'
@@ -84,6 +85,8 @@ export class FleetRuntime {
   private readonly reviewConfig: DeploymentConfig['review']
   private readonly dsProvider: string
   private readonly pendingReviews = new Map<string, ReturnType<FleetRuntime['verifyOnce']>>()
+  private readonly pendingManualReviews = new Map<string, ReturnType<FleetRuntime['recordReview']>>()
+  private readonly activeVerifiers = new Map<string, { runId: string; requestId: string; steps: Map<number, ReturnType<typeof tokens>> }>()
   private verifierHook = false
   private readonly restrictedVerifiers = new WeakSet<Agent>()
   private readonly verifying = new Map<string, Promise<HostTest[]>>()
@@ -328,11 +331,17 @@ export class FleetRuntime {
           }
         }
         const turn = usageTurns.get(session)
-        if (!turn || (event.type !== 'assistant/message' && event.type !== 'assistant/attempt')) return
+        const verifier = this.activeVerifiers.get(session.id)
+        if ((!turn && !verifier) || (event.type !== 'assistant/message' && event.type !== 'assistant/attempt')) return
         const chunk = event.data.stream?.findLast(item => item.type === 'chunk' && item.chunk.type === 'usage')
         const usage = (event.type === 'assistant/message' && event.data.usage) ||
           (chunk?.type === 'chunk' && chunk.chunk.type === 'usage' && chunk.chunk.usage)
-        if (usage) this.store.recordUsage(turn.runId, usage, turn.source, event.seq)
+        if (!usage) return
+        if (verifier) {
+          // DSH reports disjoint cached and uncached prompt counts. A message and its stream describe one step.
+          const inputTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+          verifier.steps.set(event.seq, tokens({ ...usage, inputTokens }))
+        } else if (turn) this.store.recordUsage(turn.runId, usage, turn.source, event.seq)
       })
     } catch (error) {
       this.ctx.logger.warn('Fleet agent hooks unavailable; trying existing agents: %s', redact(String(error)))
@@ -707,7 +716,30 @@ export class FleetRuntime {
       runId: view.runId, generation: view.generation }
   }
 
-  private async readEvidence(ticket: Ticket, signal?: AbortSignal, requestedChecks?: AcceptanceCheck[]) {
+  private async readEvidence(ticket: Ticket, signal?: AbortSignal, requestedChecks?: AcceptanceCheck[], requestId?: string) {
+    const metrics: Pick<CostEvent, 'cacheHit' | 'snapshotHit'> = {}
+    const startedAt = Date.now()
+    let result: Awaited<ReturnType<FleetRuntime['collectEvidence']>> | undefined
+    try {
+      result = await this.collectEvidence(ticket, signal, requestedChecks, metrics)
+      return result
+    } finally {
+      if (ticket.currentRunId && !this.cleanup.signal.aborted) {
+        const evidence = result?.status === 200 ? result : undefined
+        this.store.recordCost({
+          runId: ticket.currentRunId, stage: 'evidence', eventId: randomUUID(), requestId,
+          startedAt, durationMs: Math.max(0, Date.now() - startedAt), ...metrics,
+          failed: !evidence || evidence.gate0.status === 'failed' || !!evidence.scope.violations.length ||
+            !!evidence.checksSummary.failed || !!evidence.checksSummary.rejected,
+          ...(evidence && { scopeTier: scopeTier(evidence.files), patchBytes: Buffer.byteLength(evidence.patch),
+            contextBytes: evidence.context ? Buffer.byteLength(JSON.stringify(evidence.context)) : 0 }),
+        })
+      }
+    }
+  }
+
+  private async collectEvidence(ticket: Ticket, signal?: AbortSignal, requestedChecks?: AcceptanceCheck[],
+    metrics: Pick<CostEvent, 'cacheHit' | 'snapshotHit'> = {}) {
     const { id: ticketId, generation, currentRunId: runId, baseCommit } = ticket
     const view = this.store.latestReportView(ticketId)
     const run = runId && this.store.getRun(runId)
@@ -748,6 +780,7 @@ export class FleetRuntime {
         if (checks.length) cacheKey.push(hashOfChecks)
         const hash = createHash('sha256').update(JSON.stringify(cacheKey)).digest('hex')
         const cached = this.store.verifiedTests(key, hash)
+        metrics.cacheHit = !!cached
         if (cached) hostTests = cached
         else {
           if (!requestedChecks) throw new Error('缺少当前补丁的宿主测试结果，请先调用 fleet_evidence')
@@ -757,6 +790,7 @@ export class FleetRuntime {
           const id = JSON.stringify([key, hash])
           const pending = this.verifying.get(id)
           if (pending) {
+            metrics.cacheHit = true
             hostTests = await pending
             await checkTree()
           } else {
@@ -776,7 +810,8 @@ export class FleetRuntime {
     const { fingerprint, ...patch } = tree
     const builder = builderIdentity(ticket, run, this.modelDefaults[ticket.kind].model, this.dsProvider)
     const identity = { ticketId, generation, runId, reportId: view.reportId, baseCommit, head: tree.head }
-    const snapshot = this.store.evidenceSnapshot(identity, requestedChecks)
+    metrics.snapshotHit = false
+    const snapshot = this.store.evidenceSnapshot(identity, requestedChecks, () => { metrics.snapshotHit = true })
     // Only public commands are part of the worker's reporting contract.
     const verification = summarizeVerification(this.verification.enabled, hostTests.slice(0, contextCommands.length),
       view.report.tests, patch.antiCheat.status === 'blocked')
@@ -812,6 +847,25 @@ export class FleetRuntime {
     return result
   }
 
+  private markReplay(runId: string, requestId: string, stage: 'verifier' | 'review') {
+    this.store.recordCost({ runId, requestId, stage, eventId: 'replay:' + requestId,
+      startedAt: Date.now(), durationMs: 0, failed: false, replay: true })
+  }
+
+  private async reuseReview(ticket: Ticket, requestId: string, stage: 'verifier' | 'review', signal?: AbortSignal) {
+    const binding = this.store.reviewBinding(ticket.id, requestId)
+    if (!binding) return false
+    // A queued rework receipt acknowledges a past side effect. It cannot approve the successor generation.
+    if (!(binding.rework && ticket.generation > binding.generation)) {
+      if (ticket.generation !== binding.generation || ticket.currentRunId !== binding.runId) return false
+      // Recompute the digest from fresh HEAD/fingerprint and cached tests only. Never bill a replay again.
+      const current = await this.collectEvidence(ticket, signal)
+      if (current.status !== 200 || current.evidenceDigest !== binding.evidenceDigest) return false
+    }
+    this.markReplay(binding.runId, requestId, stage)
+    return true
+  }
+
   async verify(input: VerifyRequest, parent: Agent, signal: AbortSignal) {
     const { ticketId, requestId = randomUUID(), rework, timeoutMs } = input
     if (!isFleetRoot(parent)) return { status: 403, error: '仅根会话可验收' }
@@ -824,10 +878,19 @@ export class FleetRuntime {
     // Look up the original request before checking ready: its rework may already be running.
     const options = JSON.stringify(input.checks?.length ? [rework, timeoutMs, checksHash(input.checks)] : [rework, timeoutMs])
     const replay = this.store.replayVerify(ticketId, requestId, options)
-    if (replay) return replay
+    if (replay) {
+      if (replay.status === 200 && !await this.reuseReview(ticket, requestId, 'verifier', signal)) {
+        return { status: 409, error: '证据已变化，请重新取证并独立审查' }
+      }
+      return replay
+    }
     const key = JSON.stringify([ticketId, requestId, options])
     const pending = this.pendingReviews.get(key)
-    if (pending) return pending
+    if (pending) {
+      const result = await pending
+      if (result.status === 200 && ticket.currentRunId) this.markReplay(ticket.currentRunId, requestId, 'verifier')
+      return result
+    }
     const active = AbortSignal.any([signal, this.cleanup.signal])
     const task = this.verifyOnce(ticket, parent, input, requestId, options, active)
       .finally(() => this.pendingReviews.delete(key))
@@ -836,12 +899,33 @@ export class FleetRuntime {
   }
 
   private async verifyOnce(ticket: Ticket, parent: Agent, input: VerifyRequest, requestId: string, options: string, signal: AbortSignal) {
-    const evidence = await this.readEvidence(ticket, signal, input.checks ?? [])
+    const evidence = await this.readEvidence(ticket, signal, input.checks ?? [], requestId)
     if (evidence.status !== 200) return evidence
     if (!this.verifierHook) return { status: 503, code: 'verifier_unavailable', error: '无法安装只读验收保护' }
-    const { patchDigest: _, ...data } = evidence
     const { agentPreset, timeoutMs } = this.reviewConfig
-    const outcome = await runVerifier(this.ctx, parent, ticket.cwd, data, agentPreset, input.timeoutMs ?? timeoutMs, signal)
+    const payload = verifierPayload(evidence)
+    const active = { runId: evidence.runId, requestId, steps: new Map<number, ReturnType<typeof tokens>>() }
+    const startedAt = Date.now()
+    let outcome: Awaited<ReturnType<typeof runVerifier>> | undefined
+    let childId: string | undefined
+    let verifierInputBytes: number | undefined
+    try {
+      outcome = await runVerifier(this.ctx, parent, ticket.cwd, payload, agentPreset, input.timeoutMs ?? timeoutMs,
+        signal, (id, bytes) => {
+          // Register before activation: startup itself can synchronously publish session events.
+          childId = id
+          verifierInputBytes = bytes
+          this.activeVerifiers.set(id, active)
+        })
+    } finally {
+      if (childId) this.activeVerifiers.delete(childId)
+      if (!this.cleanup.signal.aborted) this.store.recordCost({
+        runId: active.runId, requestId: active.requestId, stage: 'verifier', eventId: childId ?? randomUUID(),
+        startedAt, durationMs: Math.max(0, Date.now() - startedAt), failed: outcome?.status !== 200,
+        target: outcome?.status === 200 ? outcome.verifier.model : undefined,
+        scopeTier: payload.scopeTier, verifierInputBytes, usage: sumTokens(active.steps.values()),
+      })
+    }
     if (outcome.status !== 200) return outcome
     signal.throwIfAborted()
     const { ticketId, generation, runId, reportId, evidenceDigest } = evidence
@@ -854,8 +938,20 @@ export class FleetRuntime {
   }
 
   async review(input: ReviewRequest, reviewer: Agent | string, session?: string, signal?: AbortSignal) {
-    return this.recordReview(input, typeof reviewer === 'string' ? reviewer : reviewer.id,
-      agentIdentity(this.ctx, reviewer), session, signal)
+    const id = typeof reviewer === 'string' ? reviewer : reviewer.id
+    const verifier = agentIdentity(this.ctx, reviewer)
+    // Identical concurrent reviews share one fresh binding check, even before the receipt exists.
+    const key = JSON.stringify([session, id, verifier, input])
+    const pending = this.pendingManualReviews.get(key)
+    if (pending) {
+      const result = await pending
+      if (result.status === 200) this.markReplay(input.expectedRunId, input.requestId, 'review')
+      return result
+    }
+    const task = this.recordReview(input, id, verifier, session, signal)
+      .finally(() => this.pendingManualReviews.delete(key))
+    this.pendingManualReviews.set(key, task)
+    return task
   }
 
   private async recordReview(input: ReviewRequest, reviewer: string, verifier: ModelIdentity,
@@ -865,17 +961,39 @@ export class FleetRuntime {
     const ticket = this.scopedTicket(ticketId, session)
     if (!ticket) return { status: 404, error: '工单不存在' }
     const replay = this.store.replayReview(request, reviewer)
-    if (replay) return this.scheduleContinuation('input', replay)
+    if (replay) {
+      if (replay.status === 200 && !await this.reuseReview(ticket, request.requestId, 'review', signal)) {
+        return { status: 409, error: '证据已变化，请重新取证并独立审查' }
+      }
+      return this.scheduleContinuation('input', replay)
+    }
     const digest = expectedEvidenceDigest ?? this.seenEvidence.get(JSON.stringify([reviewer, ticketId, expectedReportId]))
     if (!digest || ticket.generation !== expectedGeneration || ticket.currentRunId !== expectedRunId ||
         this.store.latestReportView(ticketId)?.reportId !== expectedReportId) {
       return { status: 409, error: '缺少明确证据或工单已变化，请重新取证并传入 expectedEvidenceDigest' }
     }
-    const evidence = await this.readEvidence(ticket, signal)
+    const evidence = await this.readEvidence(ticket, signal, undefined, request.requestId)
     if (evidence.status !== 200) {
       // A duplicate request may have queued its rework while Git was being read.
       return this.store.replayReview(request, reviewer) ?? evidence
     }
+    const startedAt = Date.now()
+    let failed = true
+    try {
+      const result = this.decideReview(ticket, evidence, digest, request, reviewer, verifier, verifyRequest)
+      failed = result.status !== 200
+      return result
+    } finally {
+      this.store.recordCost({
+        runId: evidence.runId, requestId: request.requestId, stage: 'review',
+        eventId: failed ? randomUUID() : 'record:' + request.requestId,
+        startedAt, durationMs: Math.max(0, Date.now() - startedAt), failed, scopeTier: scopeTier(evidence.files),
+      })
+    }
+  }
+
+  private decideReview(ticket: Ticket, evidence: Extract<Awaited<ReturnType<FleetRuntime['collectEvidence']>>, { status: 200 }>,
+    digest: string, request: ReviewRequest, reviewer: string, verifier: ModelIdentity, verifyRequest?: string) {
     if (digest !== evidence.evidenceDigest) return { status: 409, error: '证据已变化，请重新取证并独立审查' }
     const policy: ReviewPolicy = { models: compareModels(evidence.builder, verifier) }
     if (request.verdict === 'passed') {
@@ -926,7 +1044,7 @@ export class FleetRuntime {
         settings: ticketOverrides(ticket), inherited: this.inheritedModel(ticket),
         catalog: this.modelCatalog.current()[ticket.kind], status: this.modelCatalog.status()[ticket.kind],
       } }),
-      ticket, usage: this.store.ticketUsage(ticketId), usageByRun: this.store.usageByRun(ticketId),
+      ticket, cost: this.store.costSummary(ticketId), usage: this.store.ticketUsage(ticketId), usageByRun: this.store.usageByRun(ticketId),
       ...(run && {
         promptVersion: run.promptVersion, promptFragments: run.promptFragments, packageVersion: run.packageVersion,
         promptRevision: run.promptRevision, overrides: run.overrides,

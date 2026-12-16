@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
 import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
-import { contextSchema, type ContextPack } from '../app/context.ts'
+import { contextSchema, renderContext, type ContextPack } from '../app/context.ts'
 import type { HostTest } from '../app/verification.ts'
 import type { ReviewPolicy, ReviewModels } from '../app/model-identity.ts'
 import {
@@ -16,6 +16,7 @@ import type { PromptMetadata } from '../app/prompt.ts'
 import { reportSchema, type Report, type Usage } from '../reports/schema.ts'
 import { maxBatchReadSize, type AppendInputRequest, type CancelRequest, type ExpectedRun, type RetryRequest } from '../ticket-input.ts'
 import { pathLeaseScopes, pathsConflict } from '../worktree/path-leases.ts'
+import { insertCost, summarizeCost, tokens, type CostEvent, type CostFilter, type TokenSummary } from './cost.ts'
 import { migrateDatabase } from './schema.ts'
 
 const ticketStates = ['queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done'] as const
@@ -72,7 +73,6 @@ export interface Ticket extends ModelOptions {
   updatedAt: number
 }
 
-type TokenSummary = { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null }
 const tokenSums = `sum(input_tokens) AS inputTokens, sum(output_tokens) AS outputTokens,
   sum(total_tokens) AS totalTokens`
 
@@ -697,11 +697,17 @@ export class TicketStore {
       (RunIdentity & TokenSummary & { kind: AgentKind; source: 'executor' | 'notification' })[]
   }
 
+  recordCost(event: CostEvent) {
+    return insertCost(this.db, event)
+  }
+
+  costSummary(ticketId: string, filter?: CostFilter) {
+    const ticket = this.getTicket(ticketId)
+    if (ticket) return summarizeCost(this.db, ticket, filter)
+  }
+
   recordUsage(runId: string, usage: Usage, source: 'executor' | 'notification' = 'executor', seq = -1) {
-    const count = (value?: number) => value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : null
-    const input = count(usage.inputTokens)
-    const output = count(usage.outputTokens)
-    const total = count(usage.totalTokens) ?? (input !== null && output !== null ? input + output : null)
+    const { inputTokens: input, outputTokens: output, totalTokens: total } = tokens(usage)
     if (input === null && output === null && total === null) return
     // CLI events and final results repeat the same snapshot. DSH steps have distinct sequence numbers.
     this.db.prepare(`INSERT INTO run_usage VALUES (?, ?, ?, ?, ?, ?)
@@ -866,11 +872,13 @@ export class TicketStore {
       const updated = this.saveTicket(ticket.id, ticketPatch)
       this.db.prepare(`UPDATE runs SET external_id = ?, pid = ?, pid_start = ?,
         prompt_version = ?, prompt_fragments = ?, package_version = ?, prompt_revision = ?, prompt_overrides = ?,
-        model = ?, effort = ?, model_source = ?, effort_source = ?, ds_turn = ?, permissions = coalesce(?, permissions) WHERE run_id = ?`)
+        model = ?, effort = ?, model_source = ?, effort_source = ?, ds_turn = ?, permissions = coalesce(?, permissions),
+        context_bytes = coalesce(?, context_bytes) WHERE run_id = ?`)
         .run(updated.externalId ?? null, pid, pidStart, promptVersion,
           promptFragments === null ? null : JSON.stringify(promptFragments), packageVersion, promptRevision,
           overrides === null ? null : JSON.stringify(overrides), model, effort, modelSource, effortSource,
-          dsTurn === null ? null : JSON.stringify(dsTurn), permissions ? redactedJson(permissions) : null, runId)
+          dsTurn === null ? null : JSON.stringify(dsTurn), permissions ? redactedJson(permissions) : null,
+          patch.promptFragments?.includes('context') && ticket.context ? Buffer.byteLength(renderContext(ticket.context)) : null, runId)
       return true
     })
   }
@@ -1098,7 +1106,8 @@ export class TicketStore {
     return row ? JSON.parse(row.checks as string) : []
   }
 
-  evidenceSnapshot({ ticketId, generation, runId, reportId, head }: EvidenceKey & { reportId: string }, checks?: AcceptanceCheck[]) {
+  evidenceSnapshot({ ticketId, generation, runId, reportId, head }: EvidenceKey & { reportId: string }, checks?: AcceptanceCheck[],
+    onReuse?: () => void) {
     const snapshotVersion = 1
     const key = [ticketId, generation, runId, reportId, head, snapshotVersion]
     return this.write(() => {
@@ -1110,6 +1119,7 @@ export class TicketStore {
             WHERE ticket_id = ? AND generation = ? AND run_id = ? AND report_id = ? AND head = ? AND version = ?`)
             .run(JSON.stringify(checks), ...key)
         }
+        onReuse?.()
         return { snapshotVersion, audit: JSON.parse(row.audit as string) as AuditEntry[] }
       }
       const audit = this.listAudit(ticketId, 20).map(({ actor, action, detail, createdAt }) => ({
@@ -1149,6 +1159,12 @@ export class TicketStore {
     if (!row) return null
     const findings: ReviewRequest['findings'] = JSON.parse(row.findings)
     return { ...row, ...reviewMetadata(row), findings, findingsCount: findings.length }
+  }
+
+  reviewBinding(ticketId: string, requestId: string) {
+    return this.db.prepare(`SELECT generation, run_id AS runId, evidence_digest AS evidenceDigest, rework
+      FROM reviews WHERE ticket_id = ? AND request_id = ?`).get(ticketId, requestId) as
+      (RunIdentity & { evidenceDigest: string; rework: number }) | undefined
   }
 
   replayVerify(ticketId: string, requestId: string, verifyRequest: string) {

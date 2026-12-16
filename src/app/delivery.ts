@@ -96,7 +96,14 @@ export class ResultDeliveryQueue {
     try {
       for (const delivery of this.store.claimDueDeliveries(Date.now(), batchSize)) {
         if (this.signal.aborted) break
-        await this.deliverResult(delivery)
+        const { ticketId, sessionId, messageId, generation, lockedAt } = delivery
+        const runId = this.store.notificationRun(sessionId, messageId, ticketId, generation)
+        const startedAt = Date.now()
+        const sent = await this.deliverResult(delivery)
+        if (runId && sent !== undefined && !this.signal.aborted) this.store.recordCost({
+          runId, stage: 'notification', eventId: `${messageId}:${lockedAt}`, requestId: messageId,
+          startedAt, durationMs: Math.max(0, Date.now() - startedAt), failed: !sent,
+        })
       }
     } catch (error) {
       this.ctx.logger.warn('Could not flush Fleet result deliveries (%s)', errorCode(error))
@@ -105,7 +112,7 @@ export class ResultDeliveryQueue {
     }
   }
 
-  private async deliverResult(delivery: ClaimedDelivery): Promise<void> {
+  private async deliverResult(delivery: ClaimedDelivery) {
     const { runKey, ticketId, generation, sessionId, messageId, text, attempts, lockedAt } = delivery
     try {
       const agent = await this.resolveRecipient(sessionId as Agent['id'])
@@ -124,7 +131,7 @@ export class ResultDeliveryQueue {
       const reason = errorCode(error)
       if (permanentDeliveryErrors.has(reason)) {
         this.store.markDropped(runKey, reason, lockedAt)
-        return
+        return false
       }
       const failures = attempts + 1
       if (failures >= maxAttempts) {
@@ -134,9 +141,10 @@ export class ResultDeliveryQueue {
         this.store.markRetry(runKey, reason, Date.now() + backoff, lockedAt)
       }
       this.ctx.logger.warn('Could not deliver Fleet result for ticket %s (%s)', ticketId, reason)
-      return
+      return false
     }
     this.store.markDelivered(runKey, lockedAt)
+    return true
   }
 
   private async resolveRecipient(id: Agent['id']): Promise<Agent> {
