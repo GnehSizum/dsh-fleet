@@ -5,6 +5,7 @@ import { constants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { scanAntiCheat, scanSource, type FileChange } from '../app/anti-cheat.ts'
 import { redact } from '../app/redact.ts'
 import { coversPath, isSharedConfig, normalizeOwnedPath } from './path-leases.ts'
 
@@ -15,9 +16,9 @@ const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-co
 const sensitive = /(^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.git|credentials(?:\.json)?|id_(?:rsa|ed25519)|[^/]*\.(?:pem|key|p12|pfx))(?:\/|$)/i
 
 // No inherited Git overrides, optional index writes, lazy fetches, hooks or external diff helpers.
-export async function readGit(cwd: string, args: string[], signal?: AbortSignal) {
+async function gitBytes(cwd: string, args: string[], signal?: AbortSignal, input?: string) {
   try {
-    const { stdout } = await exec('git', [
+    const command = exec('git', [
       '--no-pager', '--no-replace-objects', '--literal-pathspecs',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'diff.autoRefreshIndex=false', ...args,
     ], {
@@ -25,12 +26,36 @@ export async function readGit(cwd: string, args: string[], signal?: AbortSignal)
       env: { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
         GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
     })
-    return new TextDecoder('utf-8', { fatal: true }).decode(stdout)
+    if (input) command.child.stdin!.on('error', () => command.child.kill()).end(input)
+    return (await command).stdout
   } catch (error) {
     signal?.throwIfAborted()
-    if (args[0] === 'config' && (error as { code?: number }).code === 1) return ''
+    if (args[0] === 'config' && (error as { code?: number }).code === 1) return Buffer.alloc(0)
     throw new Error('无法安全读取 Git 证据，请检查工作树绑定、编码及大小限制')
   }
+}
+
+export async function readGit(cwd: string, args: string[], signal?: AbortSignal) {
+  const data = await gitBytes(cwd, args, signal)
+  if (!isUtf8(data)) throw new Error('无法安全读取 Git 证据，请检查编码')
+  return data.toString()
+}
+
+async function scanChanges(dir: string, changes: Map<string, FileChange>, blobs: Map<string, string>, signal?: AbortSignal) {
+  if (blobs.size) {
+    // Object ids come from the first raw delta for each validated path, never the displayed patch.
+    const data = await gitBytes(dir, ['cat-file', '--batch'], signal, [...blobs.values()].join('\n') + '\n')
+    let offset = 0
+    for (const [file, id] of blobs) {
+      const end = data.indexOf(10, offset)
+      const [oid, type, size] = data.toString('ascii', offset, end).split(' ')
+      const next = end + 1 + Number(size)
+      if (end < 0 || oid !== id || type !== 'blob' || data[next] !== 10) throw new Error('无法确认基准文件内容')
+      changes.get(file)!.before = data.toString('utf8', end + 1, next)
+      offset = next + 1
+    }
+  }
+  return scanAntiCheat([...changes.values()])
 }
 
 function validatePath(path: string) {
@@ -74,6 +99,7 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   const hash = createHash('sha256').update(head)
   const files = new Set<string>()
   const added = new Set<string>()
+  const blobs = new Map<string, string>()
   for (const range of ranges) {
     const raw = await run(...diff, '--raw', '--no-abbrev', '-z', ...range, '--')
     hash.update(JSON.stringify(raw))
@@ -83,6 +109,7 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
         throw new Error('证据包含符号链接、子模块或未合并文件，拒绝读取')
       }
       if (parts[i].endsWith(' A')) added.add(parts[i + 1])
+      else if (!files.has(parts[i + 1]) && scanSource.test(parts[i + 1])) blobs.set(parts[i + 1], parts[i].split(' ')[2])
       files.add(parts[i + 1])
     }
   }
@@ -93,10 +120,12 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   }
   if (files.size > 500) throw new Error('证据超过 500 个变更文件，请缩小变更范围')
   const root = await realpath(dir)
+  const changes = new Map<string, FileChange>()
   let size = 0
   let additions = ''
   for (const path of files) {
     validatePath(path)
+    if (scanSource.test(path)) changes.set(path, { file: path })
     const full = join(root, path)
     const stat = await lstat(full).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error
@@ -115,6 +144,8 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
       const data = Buffer.alloc(stat.size)
       if ((await file.read(data)).bytesRead !== stat.size) throw new Error('取证期间文件变化')
       hash.update(data)
+      const change = changes.get(path)
+      if (change) change.after = data.toString()
       if (others.has(path)) additions += newFilePatch(path, stat.mode, data)
     } finally {
       await file.close()
@@ -134,5 +165,6 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   const safe = Buffer.from(redact(patch))
   const truncated = safe.length > maxPatch || /^Binary files .*differ$/m.test(patch)
   return { head, files: [...files].map(redact), scope: checkScope([...files], ownedPaths, added), fingerprint: hash.digest('hex'), truncated,
+    scan: () => scanChanges(dir, changes, blobs, signal),
     patch: safe.subarray(0, maxPatch).toString().replace(/\uFFFD$/, '') }
 }

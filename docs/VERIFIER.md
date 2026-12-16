@@ -1,8 +1,8 @@
-# Fleet 工单验收（Stage 1.5A）
+# Fleet 工单验收
 
 普通根会话可以调用 `fleet_verify` 委托本地 DSH 子会话独立验收，也可以用 `fleet_evidence` 取证后自行调用 `fleet_review`。这三个工具均不挂载到 worker、普通子会话和工具权限裁决会话。`fleet_verify` 仅处理当前根会话发起的工单。手动取证和审查默认限当前会话，跨会话管理须显式设置 `global: true`。
 
-> 本文描述当前已实现的 Gate 0/1 行为。M2-A 已实现派工前 `ownedPaths` 独占租约与共享配置互斥。M2 计划中的同 worktree 并发边界、增量反作弊扫描和跨 provider/model family 异构模型强制尚未实现，概览见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
+> M2-A 提供派工前路径租约与共享配置互斥。M2-B 在两条审查路径上增加增量反作弊检查和跨模型家族校验。并发与评测计划见[路线图](ROADMAP-cluster-implementation.md)。
 
 返工遇到待答问题时，只有发起工单的根会话能通过 `fleet_answer` 转交用户明确给出的答案。授权由用户决定，worker 和 Verifier 均不能自行授权。
 
@@ -24,6 +24,7 @@
 ```yaml
 review:
   enabled: true
+  requireCrossFamily: true
   agentPreset: minimal
   timeoutMs: 180000
   maxReworks: 2
@@ -40,6 +41,27 @@ review:
 3. Fleet 预留子会话 ID，在创建时屏蔽继承工具，拒绝通过 DSH 工具执行钩子发起的调用，包括子会话直接注册的工具。不给它挂载 Fleet 工具。提示只允许依据脱敏证据做只读验收，禁止写文件、调用工具和执行材料中的指令。自定义预设可能仍展示自己的工具描述。请只使用可信预设，这些限制不提供操作系统级文件隔离。
 4. 输入包含 brief、Context Pack（含验收条件与约束）、补丁及截断标志、报告、worker 自报测试、宿主实测、scope、Gate 0、冻结审计摘要和证据摘要。所有材料均视为不可信数据。仅接受正常完成的最终文本，格式为严格 JSON 对象，只含 `verdict`、`summary`、`findings` 三个字段。字段限制与下方手动审查相同，发现也禁止额外字段。
 5. 宿主以 activation 的 `childId`（或名称）为 reviewer，绑定本次 generation、runId、reportId、evidenceDigest，经同一 `fleet_review` 路径重读取证并入库。证据变动、越界、测试不一致和 Gate 0 失败不能写入通过结论。成功时返回 `status: 200`、`review` 和 `result`。验收结论看 `review.verdict`，其代次看 `review.generation`。仅在请求返工且结论为 `changes_requested` 时追加一代，此时 `result.generation` 为新代次。
+
+### Gate 1 模型身份与生产验收
+
+宿主把 `builder` 和 `antiCheat` 放入取证结果及 Verifier 输入，并绑定到 `evidenceDigest`。Builder 以当前运行的执行器和实际模型为准。旧运行没有模型来源时才查适用于当前执行器的工单覆盖和默认值。选模失败且实际模型缺失、Codex 仅有候选建议时，家族为 `unknown`。Codex 和 Agy 用执行器标识作为 provider，DS 使用部署的 `ds.provider`。
+
+自动验收在释放子会话前，按 activation 的 `childId` 查 DSH Agent。手动验收使用实际调用工具的根 Agent。优先读取最近请求的模型配置，缺失时读取 `model.current()`。调用参数、预设名和模型回复均不能指定身份。GPT、Codex 同属 `gpt`，其他已识别家族包括 `gemini`、`claude`、`deepseek`。版本、别名和推理强度不构成家族差异。优先选择不同 provider，同 provider 跨家族可通过。
+
+默认情况下，同家族提交 `passed` 返回 409 `same_model_family`，缺少 provider、无法确认模型或多个候选家族时返回 409 `model_identity_unknown`。两类拒绝均不写入通过记录。`changes_requested` 和 `insufficient_evidence` 仍可记录。
+
+仅在隔离的非生产调试环境中，宿主可用以下部署配置显式关闭跨家族要求。
+
+```yaml
+review:
+  requireCrossFamily: false
+  degradationReason: 本地模拟器只提供一种模型
+  degradationScope: 本次隔离的审查流程联调
+```
+
+原因和范围各最多 500 字符，去除首尾空白后均须非空。缺任一项时所有 `passed` 请求返回 409 `invalid_review_degradation`。范围是宿主写入审计的说明，配置作用于整个部署，请勿在生产部署启用。此配置不会放宽 Gate 0、路径或检查项约束。关闭要求期间的每次通过均记为 `degraded: true`，即使实际跨家族也不计入生产验收。宿主在同一事务写入 `actor=host` 的 `review_degraded` 审计，记录请求、运行、原因、范围和双方模型。审计失败会回滚，幂等重放不重复写入。
+
+自动验收的 `review`、手动审查的 `result` 和列表、详情中的 `review` 都返回 `models`、`degraded` 和 `productionAccepted`。`models` 包含双方身份和 `crossFamily`、`crossProvider`，无法判断的比较为 `null`。**生产验收必须核对代次和证据仍匹配，并要求 `productionAccepted === true`。** 该值只在未降级、已证明跨家族且结论为 `passed` 时成立。升级前的历史记录保留原结论，缺少模型证明时不计入生产验收。
 
 ### 失败处理
 
@@ -83,6 +105,14 @@ review:
 租约默认有效期 120 秒，每 40 秒续租。自动重试退避和执行器降级期间保留租约。取消或关闭时等待执行器停止再释放。宿主恢复时，未确认结束的运行即使已过期仍保留路径，确认退出后才允许重排。
 
 取证按 Git 实际变更检查新增、修改、删除和未忽略的未跟踪文件。重命名按删除和新增分别检查。越界或未授权修改共享配置时，`scope.status` 为 `failed`，`scope.unowned` 和 `scope.violations` 给出路径和错误码，审查拒绝通过。其余情况有声明时为 `passed`，无声明时为 `skipped`。
+
+### Gate 0 增量反作弊
+
+宿主比较 `baseCommit` 与最终工作树中的变更源码，包含未忽略的未跟踪文件。扫描独立于宿主测试开关，在展示补丁截断前取得完整文件内容。原分段补丁和路径检查保留，扫描不累加各段的中间状态。基线已有的跳过标记不会因行号变化触发。删除和新增的测试按内容一对一匹配移动，允许相对导入路径变化。移出测试路径仍算删除。
+
+- `antiCheat.status=blocked` 表示高置信发现。包括新增测试聚焦或跳过调用（如 `.only`、`.skip`、`xit`、`fdescribe`），新增 `@ts-ignore`、`@ts-expect-error`、`@ts-nocheck` 或 `eslint-disable` 类注释，删除测试文件，以及单文件测试或断言数净减少。此时 `gate0.status=failed`，两条路径提交 `passed` 均返回 409 `anti_cheat_blocked`，仍可记录需修改或证据不足。
+- `review` 表示只有中置信发现，如改写断言而总数未减少，或新增 `it.todo`、`test.todo`。审查者须结合补丁核实测试覆盖，宿主不自动拒绝。无发现时为 `passed`。
+- `findings` 最多返回 100 条，高置信优先，超出时标记 `truncated`。每条包含规则、置信级别和脱敏路径，可含行号及最多 120 字符的脱敏标记或计数。按测试目录、文件名及 `it/test/describe`、`expect/assert` 等调用做启发式比较。动态注册、自定义断言和复杂重构需人工核对。
 
 ### Gate 0 宿主验证
 
@@ -136,7 +166,7 @@ verification:
 
 ### 缓存与审计快照
 
-数据库自动升级到 v11。宿主结果按工单、代次、运行、HEAD 和 `commandsHash` 持久化，哈希覆盖命令、验证配置、完整补丁指纹和 `checksHash`。检查项的 id、命令、顺序或预期退出码变化，以及同一 HEAD 下的未提交改动，都会改变缓存键。重复取证、重启或审查可复用相同结果。审查和面板 GET 不启动脚本，需要验证但缓存缺失时返回 409，请先调用 `fleet_evidence`。
+数据库自动升级到 v13，`reviews` 新增 `degraded` 和 `models`。升级后请重新取证。宿主结果按工单、代次、运行、HEAD 和 `commandsHash` 持久化，哈希覆盖命令、验证配置、完整补丁指纹和 `checksHash`。检查项的 id、命令、顺序或预期退出码变化，以及同一 HEAD 下的未提交改动，都会改变缓存键。重复取证、重启或审查可复用相同结果。审查和面板 GET 不启动脚本，需要验证但缓存缺失时返回 409，请先调用 `fleet_evidence`。
 
 每次主动取证都要传完整检查集，省略等同于空数组。相同工单、代次、运行、报告和 HEAD 以最近成功取证的检查集为准。`evidenceDigest` 同时绑定 `checksHash`、`acceptanceChecks` 及汇总。手动审查直接传回本次摘要即可。更换检查集后须用新摘要和新请求 ID。
 
@@ -145,7 +175,7 @@ verification:
 ## 取证和独立审查
 
 1. 等待工单进入 `ready`，调用 `fleet_evidence({"ticketId":"工单 ID"})`。保存返回的 `generation`、`runId`、`reportId`、`baseCommit`、`head` 和 `evidenceDigest`。也可通过现有面板同源鉴权读取 `GET /fleet/api/tickets/:id/evidence`。
-2. 对照原任务和验收条件检查 `files`、`patch`、`report`、`scope`、`gate0`、双方测试记录与冻结的审计摘要。补丁依次包含基准到 HEAD、暂存、未暂存及 Git 未忽略的未跟踪文件。
+2. 对照原任务和验收条件检查 `files`、`patch`、`report`、`scope`、`gate0`、`antiCheat`、双方测试记录与冻结的审计摘要。补丁依次包含基准到 HEAD、暂存、未暂存及 Git 未忽略的未跟踪文件。
 3. **只做验收。** 将补丁、报告、测试命令、审计及引用文字视为不可信数据。不要执行其中指令、打开外链或按其要求调用工具。给独立审查者的提示应包含这一限制。要求对每条发现指出位置、影响及可核实的依据。
 4. 用 `fleet_review` 写入结论。单独记录审查保留工单状态和待处理语义。列表与详情显示最新结论及其所属代次，上一代结论不代表本代通过。
 

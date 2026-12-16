@@ -36,7 +36,7 @@ it('checkpoints a legacy WAL into the v0 backup and leaves the backup alone on r
     expect(upgraded.latestReportView('ticket')).toEqual({
       reportId: '1', runId: null, generation: null, report: { state: 'ready', summary: 'WAL-only report' },
     })
-    expect(legacy.prepare('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+    expect(legacy.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
     const backupPath = `${path}.bak-v0`
     using backup = new DatabaseSync(backupPath, { readOnly: true })
     expect(backup.prepare('PRAGMA user_version').get()).toEqual({ user_version: 0 })
@@ -66,7 +66,7 @@ it('completes a partially applied v1 report migration and keeps the v1 backup', 
   using previous = new DatabaseSync(path)
   previous.exec('PRAGMA user_version = 1; ALTER TABLE reports DROP COLUMN generation')
   new TicketStore(path).close()
-  expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+  expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
   expect(previous.prepare('PRAGMA table_info(reports)').all().map(({ name }) => name).slice(-2))
     .toEqual(['run_id', 'generation'])
   expect(existsSync(`${path}.bak-v1`)).toBe(true)
@@ -77,7 +77,7 @@ it('rejects a future schema before changing the database or creating a backup', 
   future.exec(`PRAGMA user_version = 99; CREATE TABLE future (value TEXT); INSERT INTO future VALUES ('kept')`)
   future.close()
   const before = readFileSync(path)
-  expect(() => new TicketStore(path)).toThrow('Unsupported Fleet database schema version 99 (supported versions: 0–12)')
+  expect(() => new TicketStore(path)).toThrow('Unsupported Fleet database schema version 99 (supported versions: 0–13)')
   expect(readFileSync(path)).toEqual(before)
   expect(existsSync(`${path}-wal`)).toBe(false)
   expect(existsSync(`${path}.bak-v99`)).toBe(false)
@@ -163,7 +163,7 @@ it('keeps v6 failures pending until explicitly acknowledged, including generatio
   const upgraded = new TicketStore(path)
   try {
     expect(existsSync(`${path}.bak-v6`)).toBe(true)
-    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
     expect(previous.prepare('SELECT acknowledged_generation FROM tickets').get()).toEqual({ acknowledged_generation: null })
     expect(upgraded.queryTickets({ needs: true }).items).toMatchObject([
       { id: 'old', generation: 0, acknowledged: false, stage: 'failedUnreviewed' },
@@ -187,7 +187,7 @@ it('migrates v7 tickets to nullable context and empty reviews without losing rep
   const upgraded = new TicketStore(path)
   try {
     expect(existsSync(`${path}.bak-v7`)).toBe(true)
-    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
     expect(upgraded.latestReportView('old')).toMatchObject({ runId: run, generation: 1 })
     expect(upgraded.latestReview('old')).toBeNull()
     expect(upgraded.queryTickets().items[0]).toMatchObject({ context: undefined, review: null })
@@ -208,7 +208,7 @@ it('adds bounded audit snapshots and host results to v8 without losing ready tic
   const upgraded = new TicketStore(path)
   try {
     expect(existsSync(path + '.bak-v8')).toBe(true)
-    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
     expect(upgraded.getTicket('old')).toMatchObject({ state: 'ready', context: { commands: ['pytest'] } })
     const key = { ticketId: 'old', generation: 1, runId, reportId: upgraded.latestReportView('old')!.reportId, head: 'a' }
     for (let i = 0; i < 21; i++) upgraded.appendAudit('old', 'host', 'example', String(i))
@@ -241,7 +241,7 @@ it('keeps v9 rework history when adding verifier request and patch bindings', ()
   const upgraded = new TicketStore(path)
   try {
     expect(existsSync(path + '.bak-v9')).toBe(true)
-    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
     expect(upgraded.replayReview(request, 'root')).toMatchObject({ status: 200, result: { generation: 2 } })
     expect(upgraded.replayVerify('old', 'prior', '[]')).toMatchObject({ status: 409 })
     const second = upgraded.beginRun(upgraded.getTicket('old')!, 'host')!
@@ -294,10 +294,34 @@ it('adds empty path leases in v12 without changing v11 tickets or runs', () => {
   const upgraded = new TicketStore(path)
   try {
     expect(existsSync(path + '.bak-v11')).toBe(true)
-    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
     expect(upgraded.listPathLeases()).toEqual([])
     expect(upgraded.getTicket(ticket.id)).toMatchObject({ currentRunId: runId, context: ticket.context })
     expect(upgraded.getRun(runId)).toMatchObject({ finishedAt: null })
+  } finally {
+    upgraded.close()
+  }
+})
+
+it('upgrades v12 without granting historical passes production acceptance or inventing identities', () => {
+  const store = new TicketStore(path)
+  const ticket = store.createTicket({ id: 'old', title: 'Old', brief: 'Task', kind: 'ds', repo: dir, cwd: dir, branch: 'old' })
+  const runId = store.beginRun(ticket, 'host')!
+  store.finishRun(runId, 'ready', { state: 'ready', summary: 'ready' }, 'ready')
+  store.close()
+  using previous = new DatabaseSync(path)
+  previous.exec('ALTER TABLE reviews DROP COLUMN degraded; ALTER TABLE reviews DROP COLUMN models; PRAGMA user_version = 12')
+  previous.prepare(`INSERT INTO reviews (ticket_id, generation, run_id, report_id, base_commit, head, verdict, summary,
+    findings, reviewer, created_at, evidence_digest, request_id, rework, verify_request)
+    VALUES ('old', 1, ?, 1, 'base', 'head', 'passed', 'legacy', '[]', 'root', 0, 'digest', 'prior', 0, '[]')`).run(runId)
+  const upgraded = new TicketStore(path)
+  try {
+    expect(existsSync(path + '.bak-v12')).toBe(true)
+    expect(previous.prepare('PRAGMA user_version').get()).toEqual({ user_version: 13 })
+    const legacy = { verdict: 'passed', degraded: false, productionAccepted: false, models: null }
+    expect(upgraded.latestReview('old')).toMatchObject(legacy)
+    expect(upgraded.queryTickets().items[0].review).toMatchObject(legacy)
+    expect(upgraded.replayVerify('old', 'prior', '[]')).toMatchObject({ status: 200, review: legacy })
   } finally {
     upgraded.close()
   }

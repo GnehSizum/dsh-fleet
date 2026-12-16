@@ -30,6 +30,7 @@ function hostAgent(parentSession?: string, id = 'root-session', cwd?: string, or
   const agent = {
     id,
     session,
+    model: { current: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }) },
     ctx: {
       on(_event: 'tools/pre-execute', hook: Hook) {
         hooks.add(hook)
@@ -1584,8 +1585,9 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as Context
   const report = { state: 'ready' as const, summary: 'Check password=fixture-marker', tests: [{ command: 'pnpm test', exitCode: 0 }] }
-  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockResolvedValue({
-    externalId: 'worker-thread', cancel: async () => {}, done: Promise.resolve({ ok: true, finalText: JSON.stringify(report), report }),
+  const start = vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation(async ({ onEvent }) => {
+    onEvent({ type: 'usage', model: 'gpt-5.4' })
+    return { externalId: 'worker-thread', cancel: async () => {}, done: Promise.resolve({ ok: true as const, finalText: JSON.stringify(report), report }) }
   })
   try {
     const repo = await makeRepo(stateDir)
@@ -1683,7 +1685,7 @@ it('freezes audit, reuses verified results across restarts and rejects stale, mi
   let close: (() => Promise<void>) | undefined
   function open() {
     const runtime = new FleetRuntime({
-      agents: { list: () => [] }, on() {},
+      agents: { list: () => [], get: () => hostAgent(undefined, 'root').agent }, on() {},
       effect: (setup: () => () => Promise<void>) => { close = setup() },
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     } as unknown as Context, config)
@@ -1697,7 +1699,7 @@ it('freezes audit, reuses verified results across restarts and rejects stale, mi
     const ticket = store.createTicket({ id: ticketId, title: 'test', brief: 'check', repo, cwd: dir, branch, kind: 'codex',
       context: { commands: [command], ownedPaths: ['check.cjs', '.gitignore'] } })
     const runId = store.beginRun(ticket, 'host')!
-    store.updateRun(runId, { baseCommit })
+    store.updateRun(runId, { baseCommit, model: 'gpt-5.4' })
     await writeFile(join(dir, '.gitignore'), 'calls\n')
     await writeFile(join(dir, 'check.cjs'), "require('node:fs').appendFileSync('calls', '1')")
     store.finishRun(runId, 'ready', { state: 'ready', summary: 'done', tests: [{ command, exitCode: 0 }] }, 'done')
@@ -1775,20 +1777,22 @@ async function verifierFixture(review = {}, verification = {}) {
   await writeFile(file, '// initial patch')
   store.createTicket({ id: ticketId, title: 'test', brief: 'Verify this', repo, cwd: dir, branch, kind: 'codex',
     initiatorSession: root.agent.id,
-    context: { commands: [command], ownedPaths: ['check.cjs'], acceptance: ['exit zero'], constraints: ['keep API'] } })
+    context: { commands: [command], ownedPaths: ['check.cjs', 'check.test.ts'], acceptance: ['exit zero'], constraints: ['keep API'] } })
   function ready() {
     const runId = store.beginRun(store.getTicket(ticketId)!, 'host')!
-    store.updateRun(runId, { baseCommit })
+    store.updateRun(runId, { baseCommit, model: 'gpt-5.4' })
     store.finishRun(runId, 'ready', { state: 'ready', summary: 'done', tests: [{ command, exitCode: 0 }] }, 'done')
     return runId
   }
   const runId = ready()
   const dispose = vi.fn(async () => {})
   const children: ReturnType<typeof hostAgent>[] = []
+  const childModel = { provider: 'deepseek-account', model: 'deepseek-flash' }
   let created: (payload: { agent: typeof root.agent }) => void
   const reply = { verdict: 'passed', summary: 'OK', findings: [] as object[] }
   const startActivation = vi.fn<Subagents['startActivation']>(async ({ childId, cwd }) => {
     const child = hostAgent(root.agent.id, childId, cwd, 'subagent')
+    child.agent.model.current = () => childModel
     children.push(child)
     created({ agent: child.agent })
     return { childId, name: 'agent-1', dispose, result: Promise.resolve({
@@ -1797,7 +1801,8 @@ async function verifierFixture(review = {}, verification = {}) {
   })
   const services = new Map<string, unknown>([['subagents', { startActivation }]])
   const ctx = {
-    agents: { list: () => [root.agent, other.agent] },
+    agents: { list: () => [root.agent, other.agent],
+      get: (id: string) => children.find(child => child.agent.id === id)?.agent },
     get: (key: string) => services.get(key),
     on(event: string, callback: typeof created) { if (event === 'agent/created') created = callback },
     effect: (setup: () => () => Promise<void>) => { close = setup() },
@@ -1809,7 +1814,7 @@ async function verifierFixture(review = {}, verification = {}) {
   runtime.control({ paused: true })
   const verify = (args = {}) => root.call('fleet_verify', { ticketId, ...args })
   return { config, runtime, root, other, children, ticketId, runId, dir, file, store, ready, verify, reply,
-    services, startActivation, dispose }
+    services, startActivation, dispose, childModel }
 }
 
 it('validates acceptance checks on both tools without starting a verifier', async () => {
@@ -1939,7 +1944,7 @@ it('never accepts a skipped check when host verification is disabled', async () 
 
 it('spawns a restricted independent verifier from the owning root and records a bound pass only on demand', async () => {
   const { config, runtime, root, other, children, ticketId, runId, dir, verify, startActivation, dispose } = await verifierFixture()
-  expect(config.review).toEqual({ enabled: true, agentPreset: 'minimal', timeoutMs: 180000, maxReworks: 2 })
+  expect(config.review).toEqual({ enabled: true, agentPreset: 'minimal', timeoutMs: 180000, maxReworks: 2, requireCrossFamily: true })
   expect(startActivation).not.toHaveBeenCalled()
   await expect(other.call('fleet_verify', { ticketId })).rejects.toThrow('不属于当前会话')
   for (const args of [{ parent: 'root' }, { global: true }, { rework: true }, { timeoutMs: 0 }, { agentPreset: 'other' }]) {
@@ -2051,3 +2056,125 @@ it('disables automatic verification before host tests or child startup', async (
   expect(await verify()).toMatchObject({ code: 'disabled' })
   expect(startActivation).not.toHaveBeenCalled()
 })
+
+async function manualReview(root: ReturnType<typeof hostAgent>, ticketId: string, requestId: string, verdict = 'passed') {
+  const evidence = await root.call('fleet_evidence', { ticketId }) as Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }>
+  return root.call('fleet_review', { ticketId, expectedGeneration: evidence.generation, expectedRunId: evidence.runId,
+    expectedReportId: evidence.reportId, expectedEvidenceDigest: evidence.evidenceDigest, requestId, verdict, summary: 'review', findings: [] })
+}
+
+it('blocks both pass paths on high findings even in debug and admits non-pass findings', async () => {
+  const { root, ticketId, verify, reply, file, store } = await verifierFixture({
+    requireCrossFamily: false, degradationReason: 'local fixture', degradationScope: 'integration',
+  })
+  await writeFile(file, '// @ts-ignore\n// test')
+  expect(await root.call('fleet_evidence', { ticketId })).toMatchObject({
+    gate0: { status: 'failed', reason: 'anti_cheat_blocked' }, hostVerifiedTests: [{ exitCode: 0 }],
+    antiCheat: { status: 'blocked', findings: [{ rule: 'suppression', line: 1 }] }, patch: expect.stringContaining('@ts-ignore'),
+  })
+  const blocked = { status: 409, code: 'anti_cheat_blocked', antiCheat: { status: 'blocked' } }
+  expect(await verify()).toMatchObject(blocked)
+  expect(await manualReview(root, ticketId, 'manual')).toMatchObject(blocked)
+  expect(store.latestReview(ticketId)).toBeNull()
+  reply.verdict = 'changes_requested'
+  expect(await verify()).toMatchObject({ status: 200, review: { verdict: reply.verdict, degraded: false } })
+  expect(await manualReview(root, ticketId, 'manual', 'insufficient_evidence')).toMatchObject({ status: 200 })
+  expect(store.listAudit(ticketId, 20).some(row => row.action === 'review_degraded')).toBe(false)
+}, 30_000)
+
+it('places medium findings and the builder in the verifier input without blocking a cross-family pass', async () => {
+  const { dir, verify, startActivation, childModel } = await verifierFixture()
+  await writeFile(join(dir, 'check.test.ts'), "test.todo('add boundary case')")
+  Object.assign(childModel, { provider: 'codex', model: 'claude-sonnet-4' })
+  const result = await verify()
+  const prompt = startActivation.mock.calls[0][0].prompt[0]
+  if (prompt.type !== 'text') throw new Error('missing prompt')
+  const data = JSON.parse(prompt.text.split('\n\n').at(-1)!)
+  expect(data).toMatchObject({ antiCheat: { status: 'review', findings: [{ severity: 'medium', rule: 'test_todo' }] },
+    builder: { provider: 'codex', model: 'gpt-5.4', family: 'gpt' }, patch: expect.stringContaining('test.todo') })
+  expect(result).toMatchObject({ status: 200, review: { verdict: 'passed', productionAccepted: true, degraded: false,
+    models: { crossFamily: true, crossProvider: false, verifier: { family: 'claude' } } } })
+}, 30_000)
+
+it('binds the scan and actual builder to the digest even if the patch is unchanged', async () => {
+  const { config, runtime, store, ticketId, runId, verify } = await verifierFixture()
+  const initial = await runtime.evidence(ticketId)
+  if (initial.status !== 200) throw new Error(initial.error)
+  const tree = await new WorktreeManager(config.stateDir).evidence(store.getTicket(ticketId)!)
+  const read = vi.spyOn(WorktreeManager.prototype, 'evidence').mockResolvedValueOnce({
+    ...tree, antiCheat: { ...tree.antiCheat, status: 'review', findings: [
+      { severity: 'medium', rule: 'assertion_rewritten', file: 'check.test.ts' },
+    ] },
+  })
+  try {
+    const revised = await runtime.evidence(ticketId)
+    if (revised.status !== 200) throw new Error(revised.error)
+    expect(revised.evidenceDigest).not.toBe(initial.evidenceDigest)
+  } finally {
+    read.mockRestore()
+  }
+  using db = new DatabaseSync(join(config.stateDir, 'fleet.sqlite'))
+  db.prepare('UPDATE runs SET model = NULL WHERE run_id = ?').run(runId)
+  const missing = await runtime.evidence(ticketId)
+  if (missing.status !== 200) throw new Error(missing.error)
+  expect(missing.evidenceDigest).not.toBe(initial.evidenceDigest)
+  expect(await verify()).toMatchObject({ status: 409, code: 'model_identity_unknown', models: { builder: { family: 'unknown' } } })
+  expect(store.latestReview(ticketId)).toBeNull()
+}, 30_000)
+
+it('enforces the actual child and manual reviewer families independently, including unknown models', async () => {
+  const { root, ticketId, verify, childModel, store, reply } = await verifierFixture()
+  childModel.model = 'openai/gpt-5.3-codex'
+  expect(await verify()).toMatchObject({ status: 409, code: 'same_model_family', models: { crossProvider: true } })
+  childModel.model = 'default'
+  expect(await verify()).toMatchObject({ status: 409, code: 'model_identity_unknown' })
+  root.agent.model.current = () => ({ provider: 'other', model: 'codex-mini-latest' })
+  expect(await manualReview(root, ticketId, 'same')).toMatchObject({ status: 409, code: 'same_model_family' })
+  root.agent.model.current = () => ({ provider: '', model: 'gemini-4' })
+  expect(await manualReview(root, ticketId, 'unknown')).toMatchObject({ status: 409, code: 'model_identity_unknown' })
+  expect(store.latestReview(ticketId)).toBeNull()
+  reply.verdict = 'insufficient_evidence'
+  expect(await verify()).toMatchObject({ status: 200, review: { productionAccepted: false } })
+  expect(await manualReview(root, ticketId, 'negative', 'changes_requested')).toMatchObject({ status: 200 })
+  root.agent.model.current = () => ({ provider: 'other', model: 'gemini-4' })
+  expect(await manualReview(root, ticketId, 'cross')).toMatchObject({ status: 200,
+    result: { productionAccepted: true, degraded: false, models: { crossFamily: true, crossProvider: true } } })
+}, 30_000)
+
+it.each([{ degradationReason: 'debug' }, { degradationScope: 'local' },
+  { degradationReason: '  ', degradationScope: 'local' }, { degradationReason: 'debug', degradationScope: '  ' }])(
+  'rejects incomplete host override %o even with a cross-family pair', async settings => {
+    const { verify, ticketId, store } = await verifierFixture({ requireCrossFamily: false, ...settings })
+    expect(await verify()).toMatchObject({ status: 409, code: 'invalid_review_degradation' })
+    expect(store.latestReview(ticketId)).toBeNull()
+  }, 30_000)
+
+it('atomically audits non-production overrides and preserves their status on replay, detail and list', async () => {
+  const { config, root, verify, childModel, store, ticketId, runtime } = await verifierFixture({
+    requireCrossFamily: false, degradationReason: 'debug token=fixture-marker', degradationScope: ' local ',
+  })
+  childModel.model = 'gpt-5.4'
+  const request = { requestId: 'debug-verify' }
+  using db = new DatabaseSync(join(config.stateDir, 'fleet.sqlite'))
+  db.exec("CREATE TRIGGER fail_override BEFORE INSERT ON audit WHEN new.action = 'review_degraded' BEGIN SELECT raise(ABORT, 'audit failed'); END")
+  await expect(verify(request)).rejects.toThrow('audit failed')
+  expect(store.latestReview(ticketId)).toBeNull()
+  db.exec('DROP TRIGGER fail_override')
+  const first = await verify(request)
+  const flags = { degraded: true, productionAccepted: false, models: { crossFamily: false, crossProvider: true } }
+  expect(first).toMatchObject({ status: 200, review: { verdict: 'passed', ...flags }, result: flags })
+  expect(await verify(request)).toEqual(first)
+  expect(runtime.detail(ticketId)?.review).toMatchObject(flags)
+  expect(runtime.status({ ticketId }).tickets[0].review).toMatchObject(flags)
+  const audits = store.listAudit(ticketId, 20).filter(row => row.action === 'review_degraded')
+  expect(audits).toHaveLength(1)
+  expect(audits[0].actor).toBe('host')
+  expect(JSON.parse(audits[0].detail)).toMatchObject({ requestId: request.requestId, reason: 'debug token=[REDACTED]', scope: 'local',
+    builder: { provider: 'codex', model: 'gpt-5.4' }, verifier: { provider: 'deepseek-account', model: 'gpt-5.4' } })
+  expect(db.prepare('SELECT degraded FROM reviews').get()).toEqual({ degraded: 1 })
+  root.agent.model.current = () => childModel
+  const manual = await manualReview(root, ticketId, 'debug-manual')
+  expect(manual).toMatchObject({ status: 200, result: flags })
+  expect(await manualReview(root, ticketId, 'debug-manual')).toEqual(manual)
+  expect(store.listAudit(ticketId, 20).filter(row => row.action === 'review_degraded')).toHaveLength(2)
+}, 30_000)

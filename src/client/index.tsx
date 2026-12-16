@@ -10,6 +10,7 @@ import type { PropsRuntime, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react'
 import type { FleetControlUpdate } from '../app/control.ts'
 import type { ExternalRuns } from '../app/external-runs.ts'
+import type { ReviewSummary } from '../app/review.ts'
 import type { RetryModel } from '../app/model-settings.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 import type { TraceEvent } from '../app/trace.ts'
@@ -76,6 +77,7 @@ const zh = {
   ...clusterZh,
   ...ticketReportZh,
   review: '审查', unreviewed: '未审查', passed: '通过', changes_requested: '需修改', insufficient_evidence: '证据不足',
+  debugPass: '调试降级通过（非生产）', legacyPass: '历史通过（未核实模型）',
   needsFix: '需修复', reviewedGeneration: '审查代次 {generation}', blocker: '阻断', major: '严重', minor: '轻微',
   retryUnchanged: '按原覆盖重试', retryModel: '修正本票模型后重试', clearOverride: '清除单次覆盖', nextConfig: '下一轮预览（继承值以启动时为准）',
   noCatalogModel: '能力未知，目录未收录此模型。', noCatalogEffort: '能力未知，目录未提供推理档位。',
@@ -215,6 +217,7 @@ const en: Record<keyof typeof zh, string> = {
   ...clusterEn,
   ...ticketReportEn,
   review: 'Review', unreviewed: 'Not reviewed', passed: 'Passed', changes_requested: 'Changes requested', insufficient_evidence: 'Insufficient evidence',
+  debugPass: 'Debug override (non-production)', legacyPass: 'Historical pass (models unverified)',
   needsFix: 'Needs fix', reviewedGeneration: 'Reviewed generation {generation}', blocker: 'Blocker', major: 'Major', minor: 'Minor',
   retryUnchanged: 'Retry with unchanged overrides', retryModel: 'Correct ticket model and retry', clearOverride: 'Clear ticket overrides', nextConfig: 'Next run preview (defaults resolve at launch)',
   noCatalogModel: 'Capabilities unknown. Model missing from catalog.', noCatalogEffort: 'Capabilities unknown. No effort levels listed.',
@@ -1227,13 +1230,20 @@ function reportRunLabel(t: T, { generation, runId }: { generation: number | null
   return t('reportRun', { generation: generation == null ? t('unknownVersion') : String(generation), runId: runId ?? t('unknownVersion') })
 }
 
+function reviewLabel(review: ReviewSummary | null, t: T) {
+  if (!review) return t('unreviewed')
+  if (review.degraded) return t('debugPass')
+  if (review.verdict === 'passed' && !review.productionAccepted) return t('legacyPass')
+  return t(review.verdict)
+}
+
 function ReviewCard({ data: { review, ticket }, t }: { data: TicketDetailData; t: T }) {
   const current = review?.generation === ticket.generation
   return <section className="fleet-review fleet-report-section fleet-cluster-card">
-    <h3>{t('review')} · {t(current ? review.verdict : 'unreviewed')}</h3>
+    <h3>{t('review')} · {reviewLabel(current ? review : null, t)}</h3>
     {review && <>
       <p className="fleet-muted">{t('reviewedGeneration', { generation: String(review.generation) })}
-        {!current && ` · ${t(review.verdict)}`}
+        {!current && ` · ${reviewLabel(review, t)}`}
         {review.verdict === 'changes_requested' && <> <Pill tone="warning">{t('needsFix')}</Pill></>}
       </p>
       <p className="fleet-wrap">{review.summary}</p>
@@ -1734,7 +1744,7 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, batch, narrow,
       <span className="fleet-ticket-summary fleet-wrap fleet-muted">{row.repo}</span>
       {(row.review || state === 'ready') && <span className="fleet-ticket-summary fleet-review-status">
         {row.review ? <>
-          {t('reviewedGeneration', { generation: String(row.review.generation) })} · {t(row.review.verdict)}
+          {t('reviewedGeneration', { generation: String(row.review.generation) })} · {reviewLabel(row.review, t)}
           {row.review.verdict === 'changes_requested' && <> <Pill tone="warning">{t('needsFix')}</Pill></>}
         </> : t('unreviewed')}
       </span>}

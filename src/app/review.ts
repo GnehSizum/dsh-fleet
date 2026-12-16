@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { maxInputLength } from '../ticket-input.ts'
+import type { ReviewModels } from './model-identity.ts'
 import { redact } from './redact.ts'
 
 const text = (max: number) => z.string().trim().min(1).max(max).transform(redact).pipe(z.string().max(max))
@@ -56,7 +57,9 @@ export const reviewSchema = verdictSchema.extend({
   '仅 changes_requested 可请求返工')
 
 export type ReviewRequest = z.output<typeof reviewSchema>
-export type ReviewSummary = Pick<ReviewRequest, 'verdict' | 'summary'> & { generation: number; findingsCount: number }
+export type ReviewSummary = Pick<ReviewRequest, 'verdict' | 'summary'> & {
+  generation: number; findingsCount: number; degraded: boolean; productionAccepted: boolean; models: ReviewModels | null
+}
 export type EvidenceBinding = { baseCommit: string; head: string; evidenceDigest: string }
 
 export function findingSignature(findings: ReviewRequest['findings']) {

@@ -219,10 +219,16 @@ function addPathLeases(db: DatabaseSync): void {
   CREATE INDEX IF NOT EXISTS path_leases_expiry ON path_leases (expires_at)`)
 }
 
+function addReviewModels(db: DatabaseSync): void {
+  const columns = new Set(db.prepare('PRAGMA table_info(reviews)').all().map(({ name }) => name))
+  if (!columns.has('degraded')) db.exec('ALTER TABLE reviews ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0 CHECK (degraded IN (0, 1))')
+  if (!columns.has('models')) db.exec('ALTER TABLE reviews ADD COLUMN models TEXT CHECK (models IS NULL OR json_valid(models))')
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
   addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
-  addPathLeases,
+  addPathLeases, addReviewModels,
 ]
 
 function version(db: DatabaseSync): number {

@@ -205,7 +205,7 @@ DeepSeek（主循环）、Codex、Agy 的独立提案高度收敛：
 - 同根因连续出现、补丁震荡、预算耗尽 → **withhold + blocked + 人工**；
 - 验证者不可用 → 保持 `unreviewed`，绝不静默 `passed`。
 
-**进度说明**：Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acceptance checks 已在 0.28.0 落地。当前仍待补齐的是 M1 的执行器默认关闸与 `idleTimeoutMs`/`maxDurationMs` 超时治理，以及 M2 的派工前 `ownedPaths` 租约、同 worktree 并发边界、增量反作弊扫描和跨家族异构 Verifier 强制；其余阶段见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
+Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acceptance checks 已在 0.28.0 落地。M2-A 增加派工前 `ownedPaths` 租约与共享配置互斥。M2-B 增加[增量反作弊扫描和跨家族校验](VERIFIER.md)。同 worktree 双并发与固定评测复测见[路线图](ROADMAP-cluster-implementation.md)。
 
 ## 8. 调度、成本与恢复
 

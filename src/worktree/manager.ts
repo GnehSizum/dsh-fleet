@@ -63,10 +63,10 @@ export class WorktreeManager {
     }
     await verify()
     const before = await readPatch(ticket.cwd, ticket.baseCommit, signal)
-    const after = await readPatch(ticket.cwd, ticket.baseCommit, signal, ticket.context?.ownedPaths)
+    const { scan, ...after } = await readPatch(ticket.cwd, ticket.baseCommit, signal, ticket.context?.ownedPaths)
     await verify()
     if (before.head !== after.head || before.fingerprint !== after.fingerprint) throw new Error('取证期间工作树内容变化，请重新取证')
-    return after
+    return { ...after, antiCheat: await scan() }
   }
 
   private async existing(repo: string, location: Worktree, baseCommit?: string | null, signal?: AbortSignal, run = git) {

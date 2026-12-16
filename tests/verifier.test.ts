@@ -11,11 +11,21 @@ function verifier() {
   const dispose = vi.fn(async () => {})
   const startActivation = vi.fn<Subagents['startActivation']>(async ({ childId }) =>
     ({ childId, name: 'agent-1', dispose, result: Promise.resolve(result) }))
-  const ctx = { get: () => ({ startActivation }) } as unknown as Context
+  const get = vi.fn((id: string) => ({ id, model: { current: () => ({ provider: 'google', model: 'gemini-4' }) } }))
+  const ctx = { get: () => ({ startActivation }), agents: { get } } as unknown as Context
   const caller = new AbortController()
   const run = () => runVerifier(ctx, {} as Agent, '/work', {}, 'minimal', 50, caller.signal)
-  return { result, run, startActivation, dispose, caller }
+  return { result, run, startActivation, dispose, caller, get }
 }
+
+it('reads the activated child before disposal and never infers a model from its preset', async () => {
+  const { run, startActivation, dispose, get } = verifier()
+  expect(await run()).toMatchObject({ status: 200, verifier: { provider: 'google', family: 'gemini' } })
+  expect(get).toHaveBeenCalledWith(startActivation.mock.calls[0][0].childId)
+  expect(get).toHaveBeenCalledBefore(dispose)
+  get.mockImplementationOnce(() => { throw new Error('agent gone') })
+  expect(await run()).toMatchObject({ status: 200, verifier: { family: 'unknown' } })
+})
 
 it('requires strict verdict and finding objects even when the response contains valid JSON', async () => {
   const { result, run, dispose } = verifier()

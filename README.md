@@ -174,7 +174,7 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
 | `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
-| `review` | `enabled` 默认 `true`；`agentPreset` 默认 `minimal`（必须含只读/无写工具）；超时 `180000` ms；`maxReworks` 默认 `2`。 |
+| `review` | 默认启用，`agentPreset` 默认 `minimal`（只读），超时 180000 ms，`maxReworks` 默认 2。`requireCrossFamily` 默认 `true`，仅非生产调试可按[审查配置](docs/VERIFIER.md)显式降级。 |
 | `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`（仅告警）。 |
 | `fallback` | 默认启用 `codex` → `agy` 单次交接。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
@@ -247,7 +247,9 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 
 用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。
 
-`ready` 表示实现者提交结果，不等于验收通过；审查状态独立记录。推荐流程是 `fleet_verify`：取证（含 Gate 0 与可选 checks）→ 独立只读 Verifier → 自动记录 `fleet_review`；也可手动 `fleet_evidence` + `fleet_review`。checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词；任一 check 失败或未执行都不能 `passed`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
+`ready` 表示实现者已提交结果。可调用 `fleet_verify` 自动取证并委托独立只读 Verifier，或手动调用 `fleet_evidence` 和 `fleet_review`。两条路径均检查增量反作弊信号和实际模型家族。高置信发现阻断通过，中置信发现交审查者复核。生产验收须核对当前代次与证据，并要求 `productionAccepted: true`。调试降级和缺少模型证明的旧记录均不计入。
+
+checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词。任一 check 失败或未执行都不能 `passed`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
 
 源码仓库另有 [Stage 1 固定报告回放与版本绑定](evals/stage1/EVAL-INJECTION.md)，仅限评测，禁止用于普通工单。
 

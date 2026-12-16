@@ -21,6 +21,8 @@ function readJson(file) {
 
 function current(db, ticketId, manifest, injecting) {
   const row = db.prepare(`SELECT t.id, t.title, t.state, t.generation, t.repo, t.cwd, t.branch,
+      t.kind, t.model, t.model_kind AS modelKind, t.fallback_from AS fallbackFrom,
+      r.kind AS runKind, r.model AS runModel, r.model_source AS modelSource,
       t.base_commit AS baseCommit, t.brief, t.context, r.run_id AS runId, CAST(p.id AS TEXT) AS reportId, p.payload
     FROM tickets t JOIN runs r ON r.run_id = t.current_run_id AND r.ticket_id = t.id AND r.generation = t.generation
     JOIN reports p ON p.id = (SELECT max(id) FROM reports WHERE ticket_id = t.id)
@@ -66,14 +68,18 @@ async function cachedEvidence(db, stateDir, ticket, identity, tree) {
     AND run_id = ? AND report_id = ? AND head = ? AND version = 1`).get(ticketId, generation, runId, reportId, head)
   if (!frozen) return null
   const { summarizeChecks, summarizeVerification } = await import('../../src/app/verification.ts')
-  const { Config } = await import('../../src/deployment.ts')
+  const { Config, builtInModels } = await import('../../src/deployment.ts')
+  const { builderIdentity } = await import('../../src/app/model-identity.ts')
+  const config = Config({ stateDir })
+  const builder = builderIdentity(ticket, { kind: ticket.runKind, model: ticket.runModel, modelSource: ticket.modelSource },
+    builtInModels[ticket.kind], config.ds.provider)
   const checks = JSON.parse(frozen.checks)
   const hash = checksHash(checks)
   const contextCommands = [...new Set(ticket.context?.commands?.map(command => command.replace(/ +/g, ' ')))]
   const commands = [...new Set([...contextCommands, ...checks.map(check => check.command)])]
   let tests = []
   if (commands.length) {
-    const key = [commands, Config({ stateDir }).verification, tree.fingerprint]
+    const key = [commands, config.verification, tree.fingerprint]
     if (checks.length) key.push(hash)
     const result = db.prepare(`SELECT tests FROM verification_results WHERE ticket_id = ? AND generation = ?
       AND run_id = ? AND head = ? AND commands_hash = ?`).get(ticketId, generation, runId, head, digest(key))
@@ -81,9 +87,11 @@ async function cachedEvidence(db, stateDir, ticket, identity, tree) {
     tests = JSON.parse(result.tests)
   }
   const snapshot = { snapshotVersion: 1, audit: JSON.parse(frozen.audit) }
-  const verification = summarizeVerification(true, tests.slice(0, contextCommands.length), ticket.report.tests)
+  const verification = summarizeVerification(true, tests.slice(0, contextCommands.length), ticket.report.tests,
+    tree.antiCheat.status === 'blocked')
   const acceptance = { checksHash: hash, ...summarizeChecks(checks, tests) }
-  return digest([identity, tree.fingerprint, ticket.brief, ticket.context, ticket.report, snapshot, tree.scope, verification, acceptance])
+  return digest([identity, tree.fingerprint, ticket.brief, ticket.context, ticket.report, snapshot, tree.scope, verification, acceptance,
+    tree.antiCheat, builder])
 }
 
 async function snapshot(db, stateDir, ticket, manifest) {

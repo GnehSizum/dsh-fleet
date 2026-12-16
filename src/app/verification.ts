@@ -115,7 +115,8 @@ export async function runVerification(cwd: string, commands: string[], config: S
   return results
 }
 
-export function summarizeVerification(enabled: boolean, hostVerifiedTests: HostTest[], worker: Report['tests'] = []) {
+export function summarizeVerification(enabled: boolean, hostVerifiedTests: HostTest[], worker: Report['tests'] = [],
+  antiCheatBlocked = false) {
   const executed = hostVerifiedTests.filter(test => test.status === 'completed' || test.status === 'timeout' || test.status === 'error')
   const skipped = !enabled ? 'disabled' : !executed.length ? 'no_commands' : null
   const normalize = (command: string) => command.trim().replace(/ +/g, ' ')
@@ -133,8 +134,8 @@ export function summarizeVerification(enabled: boolean, hostVerifiedTests: HostT
   return {
     hostVerifiedTests, integrityMismatch, unverifiedCommands, 
     gate0: {
-      status: skipped ? 'skipped' : failed || integrityMismatch ? 'failed' : 'passed',
-      reason: skipped ?? (failed ? 'verification_failed' : integrityMismatch ? 'integrity_mismatch' : null),
+      status: antiCheatBlocked ? 'failed' : skipped ? 'skipped' : failed || integrityMismatch ? 'failed' : 'passed',
+      reason: antiCheatBlocked ? 'anti_cheat_blocked' : skipped ?? (failed ? 'verification_failed' : integrityMismatch ? 'integrity_mismatch' : null),
       executed: executed.length, workerReported: worker.length,
     },
   }

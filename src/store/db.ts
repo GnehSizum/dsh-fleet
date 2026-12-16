@@ -4,6 +4,7 @@ import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope 
 import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
 import { contextSchema, type ContextPack } from '../app/context.ts'
 import type { HostTest } from '../app/verification.ts'
+import type { ReviewPolicy, ReviewModels } from '../app/model-identity.ts'
 import {
   checksHash, findingSignature, reviewSchema, reworkText, type AcceptanceCheck, type EvidenceBinding, type ReviewRequest, type ReviewSummary,
 } from '../app/review.ts'
@@ -132,8 +133,15 @@ export type AnswerResult =
   | { status: 200; result: { ticketId: string; attentionId: string; requestId: string; generation: number }; queued?: Ticket }
   | { status: 404 | 409 }
 
+function reviewMetadata(row: { verdict: unknown; degraded: unknown; models: unknown }) {
+  const models: ReviewModels | null = row.models ? JSON.parse(String(row.models)) : null
+  const degraded = !!row.degraded
+  // Pre-v13 records have no attested pair. A historical verdict alone is never production acceptance.
+  return { degraded, models, productionAccepted: row.verdict === 'passed' && !degraded && models?.crossFamily === true }
+}
+
 export type ContinuationResult =
-  | { status: 200; result: { ticketId: string; requestId: string; generation: number }; queued?: Ticket }
+  | { status: 200; result: { ticketId: string; requestId: string; generation: number } & Partial<ReturnType<typeof reviewMetadata>>; queued?: Ticket }
   | { status: 404 | 409; currentGeneration?: number; code?: string; error?: string }
 
 function staleRun(ticket: Ticket, expected: ExpectedRun): boolean {
@@ -556,6 +564,7 @@ export class TicketStore {
       )
       SELECT ${ticketColumns}, ${ticketSummary} AS summary,
         (SELECT json_object('generation', generation, 'verdict', verdict, 'summary', summary,
+          'degraded', degraded, 'models', models,
           'findingsCount', json_array_length(findings)) FROM reviews WHERE ticket_id = tickets.id ORDER BY id DESC LIMIT 1) AS review,
         runModel, runEffort, startedAt, finishedAt, priority, total, running,
         inputTokens, outputTokens, totalTokens
@@ -586,7 +595,7 @@ export class TicketStore {
     return {
       items: rows.filter(({ id }) => id !== null)
         .map(({ total: _total, running: _running, priority, review, summary, runModel, runEffort, startedAt, finishedAt, inputTokens, outputTokens, totalTokens, ...ticket }) => ({
-          review: review ? JSON.parse(String(review)) as ReviewSummary : null,
+          review: review ? this.reviewSummary(String(review)) : null,
           ...toTicket(ticket), stage: ticketStages[Number(priority)], summary: summary as string | null,
           usage: { inputTokens, outputTokens, totalTokens } as TokenSummary,
           runModel: runModel as string | null, runEffort: runEffort as string | null,
@@ -1124,20 +1133,26 @@ export class TicketStore {
     return this.verifiedTests(key, commandsHash)!
   }
 
+  private reviewSummary(json: string): ReviewSummary {
+    const row = JSON.parse(json)
+    return { ...row, ...reviewMetadata(row) }
+  }
+
   latestReview(ticketId: string) {
-    const row = this.db.prepare(`SELECT generation, verdict, summary, findings, reviewer, created_at AS createdAt,
+    const row = this.db.prepare(`SELECT generation, verdict, summary, findings, reviewer, degraded, models, created_at AS createdAt,
       run_id AS runId, CAST(report_id AS TEXT) AS reportId, base_commit AS baseCommit, head, evidence_digest AS evidenceDigest
       FROM reviews WHERE ticket_id = ? ORDER BY id DESC LIMIT 1`).get(ticketId) as
-      (Omit<ReviewSummary, 'findingsCount'> & EvidenceBinding & {
+      (Pick<ReviewSummary, 'generation' | 'verdict' | 'summary'> & EvidenceBinding & {
+        degraded: number; models: string | null
         runId: string; reportId: string; findings: string; reviewer: string | null; createdAt: number
       }) | undefined
     if (!row) return null
     const findings: ReviewRequest['findings'] = JSON.parse(row.findings)
-    return { ...row, findings, findingsCount: findings.length }
+    return { ...row, ...reviewMetadata(row), findings, findingsCount: findings.length }
   }
 
   replayVerify(ticketId: string, requestId: string, verifyRequest: string) {
-    const row = this.db.prepare(`SELECT ticket_id, verify_request, rework, generation, verdict, summary, findings,
+    const row = this.db.prepare(`SELECT ticket_id, verify_request, rework, generation, verdict, summary, findings, degraded, models,
       reviewer, evidence_digest AS evidenceDigest, run_id AS runId, CAST(report_id AS TEXT) AS reportId
       FROM reviews WHERE request_id = ?`).get(requestId)
     if (!row) return
@@ -1145,8 +1160,9 @@ export class TicketStore {
       return { status: 409 as const, error: 'requestId 已被其他请求使用' }
     }
     const { generation, runId, reportId, evidenceDigest, reviewer, verdict, summary, findings, rework } = row
-    return { status: 200 as const, result: { ticketId, requestId, generation: Number(generation) + Number(rework) },
-      review: { generation, runId, reportId, evidenceDigest, reviewer, verdict, summary,
+    const metadata = reviewMetadata({ verdict, degraded: row.degraded, models: row.models })
+    return { status: 200 as const, result: { ticketId, requestId, generation: Number(generation) + Number(rework), ...metadata },
+      review: { generation, runId, reportId, evidenceDigest, reviewer, verdict, summary, ...metadata,
         findings: JSON.parse(String(findings)), rework: !!rework } }
   }
 
@@ -1158,16 +1174,22 @@ export class TicketStore {
         String(row.report_id) !== expectedReportId || (expectedEvidenceDigest && row.evidence_digest !== expectedEvidenceDigest) ||
         row.reviewer !== redact(reviewer) || row.verdict !== request.verdict || row.summary !== request.summary ||
         row.findings !== JSON.stringify(request.findings) || !!row.rework !== !!request.rework) return { status: 409 }
-    return { status: 200, result: { ticketId, requestId, generation: expectedGeneration + Number(row.rework) } }
+    return { status: 200, result: { ticketId, requestId, generation: expectedGeneration + Number(row.rework),
+      ...reviewMetadata({ verdict: row.verdict, degraded: row.degraded, models: row.models }) } }
   }
 
   recordReview(input: ReviewRequest, reviewer: string, binding: EvidenceBinding & { patchDigest: string; checksHash?: string }, snapshot: Ticket,
-    maxReworks = 2, verifyRequest?: string): ContinuationResult {
+    maxReworks = 2, verifyRequest?: string, policy?: ReviewPolicy): ContinuationResult {
     const request = reviewSchema.parse(input)
     return this.write(() => {
       const replay = this.replayReview(request, reviewer)
       if (replay) return replay
       const { ticketId, requestId, expectedGeneration, expectedRunId, expectedReportId, verdict, summary, findings, rework } = request
+      const degradation = policy?.degradation
+      if (verdict === 'passed' && !policy?.models.crossFamily && !degradation) return { status: 409, code: 'cross_family_required' }
+      if (degradation && (!degradation.reason.trim() || !degradation.scope.trim() || verdict !== 'passed')) {
+        return { status: 409, code: 'invalid_review_degradation' }
+      }
       const ticket = this.getTicket(ticketId)
       if (!ticket) return { status: 404 }
       const view = this.latestReportView(ticketId)
@@ -1198,13 +1220,17 @@ export class TicketStore {
         ? this.continueTicket(ticketId, request, 'input', reworkText(request, checks))
         : { status: 200 as const, result: { ticketId, requestId, generation: expectedGeneration } }
       if (result.status !== 200) return result
+      const models = policy ? JSON.stringify(policy.models) : null
       this.db.prepare(`INSERT INTO reviews (ticket_id, generation, run_id, report_id, base_commit, head,
-        verdict, summary, findings, reviewer, created_at, evidence_digest, request_id, rework, patch_digest, verify_request)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        verdict, summary, findings, reviewer, created_at, evidence_digest, request_id, rework, patch_digest, verify_request, degraded, models)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(ticketId, expectedGeneration, expectedRunId, expectedReportId, binding.baseCommit, binding.head,
           verdict, summary, JSON.stringify(findings), redact(reviewer), Date.now(), binding.evidenceDigest, requestId, Number(!!rework),
-          binding.patchDigest, verifyRequest ?? null)
-      return result
+          binding.patchDigest, verifyRequest ?? null, Number(!!degradation), models)
+      if (degradation) this.insertAudit(ticketId, 'host', 'review_degraded', JSON.stringify({
+        requestId, runId: expectedRunId, ...degradation, ...policy.models,
+      }))
+      return { ...result, result: { ...result.result, ...reviewMetadata({ verdict, degraded: !!degradation, models }) } }
     })
   }
 

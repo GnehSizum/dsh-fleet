@@ -55,6 +55,9 @@ export const Config = Schema.object({
   baseRef: Schema.string().min(1).default('HEAD'),
   review: Schema.object({
     enabled: Schema.boolean().default(true),
+    requireCrossFamily: Schema.boolean().default(true),
+    degradationReason: Schema.string().max(500),
+    degradationScope: Schema.string().max(500),
     agentPreset: Schema.string().pattern(/^\S+$/).default('minimal'),
     timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(180_000),
     maxReworks: Schema.natural().max(2).default(2),

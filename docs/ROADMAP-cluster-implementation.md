@@ -106,7 +106,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - P0：Context Pack、只读取证、结构化审查、原票返工已实现。
 - Stage 1 / MVP-A：Gate 0 宿主可信测试、`integrityMismatch`、写后 `ownedPaths` 范围门、可执行 acceptance checks、Gate 1 独立 Verifier（`fleet_verify` / `fleet_review`、最多两轮返工、防重复 finding、幂等 `requestId`、过期证据 409）已实现。
 - 固定评测 8 题 × 4 组 × 3 次共 96 次完成（D 24/24、C 0/24），06/08/11/12 场景验证通过；clean-control 误报 0/9；盲判由用户授权的独立 Codex 完成；`p2-readiness.mjs` 当前输出 `ready: true`。
-- 仍未完成并纳入当前 M1/M2 的缺口：Codex/Agy 显式默认关闸、`idleTimeoutMs` / `maxDurationMs`、Gate 0 反作弊增量扫描、派工前 `ownedPaths` 租约与并发隔离、跨家族异构 Verifier 强制。
+- M2-A 已实现派工前 `ownedPaths` 租约与共享配置互斥。M2-B 已接入 Gate 0 增量反作弊扫描和 Gate 1 跨家族校验，见[工单验收](VERIFIER.md)。同 worktree 双并发和固定评测复测仍需独立验收。
 
 ## 4. 风险与治理约束
 
