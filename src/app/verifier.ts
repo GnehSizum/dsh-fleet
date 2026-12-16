@@ -38,7 +38,7 @@ const instructions = [
 function fileTier(path: string) {
   if (isSharedConfig(path) || /(?:^|\/)(?:\.github\/|Dockerfile\b|Makefile$)|\.config\.|\.(?:jsonc?|toml|ya?ml|ini|lock)$/i.test(path)) return 'config'
   if (testPath.test(path)) return 'tests'
-  // A script under docs/ is still executable. Only unambiguous prose can lose passing output.
+  // A script under docs/ is still executable.
   if (/\.(?:md|markdown|rst|adoc)$/i.test(path)) return 'docs'
   return 'source'
 }
@@ -57,16 +57,20 @@ export function verifierPayload(evidence: Evidence) {
   const { ticketId, generation, runId, reportId, head, baseCommit, evidenceDigest, builder, brief, context,
     files, patch, truncated, scope, gate0, integrityMismatch, unverifiedCommands, antiCheat, checksSummary,
     acceptanceChecks, hostVerifiedTests, report, tests, audit, snapshotVersion } = evidence
-  const tier = scopeTier(files)
   const { state, summary } = report
   return {
     ticketId, generation, runId, reportId, head, baseCommit, evidenceDigest, builder, brief,
-    context: context && compactContext(context), files, patch, truncated, scopeTier: tier, scope, gate0,
+    context: context && compactContext(context), files, patch, truncated, scopeTier: scopeTier(files), scope, gate0,
     integrityMismatch, unverifiedCommands, antiCheat, checksSummary,
-    acceptanceChecks: acceptanceChecks.map(({ output, ...check }) =>
-      tier === 'docs' && check.status === 'passed' ? check : { ...check, output }),
-    hostVerifiedTests: hostVerifiedTests.map(({ output, ...test }) =>
-      tier === 'docs' && test.status === 'completed' && test.exitCode === 0 ? test : { ...test, output }),
+    acceptanceChecks: acceptanceChecks.map(({ output, ...check }) => check.status === 'passed' ? check : { ...check, output }),
+    hostVerifiedTests: hostVerifiedTests.map(({ output, ...test }) => {
+      // Gate 0 requires zero even when a check expects a nonzero exit from the same command.
+      if (test.status !== 'completed' || test.exitCode !== 0) return { ...test, output }
+      const shared = acceptanceChecks.find(check => check.status === 'passed' && check.command === test.command &&
+        check.exitCode === test.exitCode && check.duration === test.durationMs &&
+        check.outputHash === test.outputHash && check.truncated === test.truncated)
+      return shared ? { acceptanceCheckId: shared.id, status: test.status, exitCode: test.exitCode } : test
+    }),
     report: { state, summary, ...('plan' in report && { plan: report.plan }), ...('truncated' in report && { truncated: report.truncated }) },
     tests, audit, snapshotVersion,
   }

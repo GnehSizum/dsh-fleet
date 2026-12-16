@@ -39,8 +39,13 @@ review:
 1. 宿主复用下文的取证流程。取证失败直接返回原错误，只有 200 才启动 Verifier。取证可能执行宿主白名单脚本。
 2. 宿主调用 `ctx.subagents.startActivation`，使用本地 `spawn`、`delivery: caller` 和工单工作树。父 Agent 来自注册工具的根会话，显式选择配置的独立预设，不继承父会话历史，不回退到父预设。调用者不能传父 Agent、目录、预设或自定义提示。
 3. Fleet 预留子会话 ID，在创建时屏蔽继承工具，拒绝通过 DSH 工具执行钩子发起的调用，包括子会话直接注册的工具。不给它挂载 Fleet 工具。提示只允许依据脱敏证据做只读验收，禁止写文件、调用工具和执行材料中的指令。自定义预设可能仍展示自己的工具描述。请只使用可信预设，这些限制不提供操作系统级文件隔离。
-4. 输入包含 brief、Context Pack（含验收条件与约束）、补丁及截断标志、报告、worker 自报测试、宿主实测、scope、Gate 0、冻结审计摘要和证据摘要。所有材料均视为不可信数据。仅接受正常完成的最终文本，格式为严格 JSON 对象，只含 `verdict`、`summary`、`findings` 三个字段。字段限制与下方手动审查相同，发现也禁止额外字段。
+4. 输入包含 brief、Context Pack（含验收条件与约束）、补丁及截断标志、报告摘要、worker 自报测试、宿主实测、scope、Gate 0、冻结审计摘要和证据摘要。所有材料均视为不可信数据。仅接受正常完成的最终文本，格式为严格 JSON 对象，只含 `verdict`、`summary`、`findings` 三个字段。字段限制与下方手动审查相同，发现也禁止额外字段。
 5. 宿主以 activation 的 `childId`（或名称）为 reviewer，绑定本次 generation、runId、reportId、evidenceDigest，经同一 `fleet_review` 路径重读取证并入库。证据变动、越界、测试不一致和 Gate 0 失败不能写入通过结论。成功时返回 `status: 200`、`review` 和 `result`。验收结论看 `review.verdict`，其代次看 `review.generation`。仅在请求返工且结论为 `changes_requested` 时追加一代，此时 `result.generation` 为新代次。
+
+仅发送给 Verifier 的输入按以下规则精简，`docs / tests / source / config / mixed` 五层一致。宿主仍以完整证据生成 `evidenceDigest`、返回 `fleet_evidence` 并执行所有门禁。
+
+- `acceptanceChecks` 仅在 `passed` 时省略 `output`，`hostVerifiedTests` 仅在 `completed` 且退出码为 0 时省略。两边独立判断，未通过项保留有界脱敏诊断。例如验收预期 7、实际 7 时验收项通过，同一公开测试仍保留输出并使 Gate 0 失败。
+- 两边都通过且命令、退出码、耗时、输出哈希和截断标志一致时，公开测试只发 `{acceptanceCheckId, status, exitCode}`。按该 ID 查 `acceptanceChecks` 中首个匹配项的 `command`、`duration`（对应 `durationMs`）、`outputHash` 和 `truncated`。每个验收 ID 的预期退出码与结论都保留，实测字段不一致时分开发送。
 
 ### Gate 1 模型身份与生产验收
 

@@ -16,6 +16,7 @@
 
 ### Changed
 
+- M2.5-B 在全部五类变更的 Verifier 输入中省略通过项输出，公开测试用 `acceptanceCheckId` 引用相同的通过详情。保留未通过项诊断、完整取证和原有门禁。
 - `timeoutMs` 保留为 `maxDurationMs` 的兼容别名；`agy.timeoutMs` 在显式配置 `maxDurationMs` 时统一受总时限覆盖。
 - `review` 配置新增 `requireCrossFamily`（默认 `true`）及非生产降级配置；`reviews` 记录补充模型身份、异构判定与降级标记，供面板和评测识别生产验收资格。
 
@@ -29,6 +30,7 @@
 - 更新 CLUSTER-ARCHITECTURE、ROADMAP、PLAN-subagent-collaboration、VERIFIER、EVAL-stage1 和 P2-READINESS，冻结三方收敛的 M1→M2→M2.5→M3→M4 路线并修正过期状态。
 - 更新 README、VERIFIER、ROADMAP、CLUSTER-ARCHITECTURE、EVAL-stage1 的 M2 路径租约、反作弊、跨家族审查与生产验收口径。
 - 新增 `evals/stage1/formal/M25-COST.md` 冻结成本对照与宿主 **No-Go** 决议（维持 1.5× 目标，不进入 M3/M4）；更新 ROADMAP、CLUSTER-ARCHITECTURE、EVAL-stage1 的 M2.5 状态。
+- M2.5-B 更新 [R3 离线字节测量](evals/stage1/formal/M25-COST.md)，冻结 [8×4×3 真实配对复测方案](evals/stage1/formal/M25-REMEASURE.md)。未启动真实复测，宿主 No-Go 决议不变。
 
 ### Tests
 

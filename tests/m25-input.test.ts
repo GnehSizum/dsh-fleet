@@ -57,29 +57,66 @@ it.each([
   ['source', ['docs/example.ts']], ['mixed', ['docs/usage.md', 'lib/check.js']],
 ] as const)('retains all decision evidence for %s', (scopeTier, paths) => {
   const data = fixture([...paths])
+  const { output, ...passed } = data.acceptanceChecks[0]
   const payload = verifierPayload({ ...data, unchangedFile: 'UNRELATED' } as typeof data)
   expect(payload).toMatchObject({
+    ticketId: data.ticketId, generation: data.generation, runId: data.runId, reportId: data.reportId,
+    head: data.head, baseCommit: data.baseCommit,
     scopeTier, files: data.files, patch: data.patch, truncated: false, brief: data.brief, scope: data.scope,
-    context: { acceptance: context.acceptance, commands: context.commands, ownedPaths: context.ownedPaths },
+    context: { goal: context.goal, constraints: context.constraints, decisions: context.decisions,
+      acceptance: context.acceptance, commands: context.commands, ownedPaths: context.ownedPaths },
     antiCheat: data.antiCheat, gate0: data.gate0, checksSummary: { passed: 1, failed: 2, rejected: 0 },
+    integrityMismatch: true, unverifiedCommands: data.unverifiedCommands,
     builder: data.builder, report: { state: 'ready', summary: data.report.summary }, tests: data.tests,
     evidenceDigest: data.evidenceDigest, snapshotVersion: 1, audit: data.audit,
   })
-  expect(payload.acceptanceChecks.slice(1)).toEqual(data.acceptanceChecks.slice(1))
+  expect(payload.acceptanceChecks).toEqual([passed, ...data.acceptanceChecks.slice(1)])
   expect(payload.acceptanceChecks[0]).toMatchObject({ status: 'passed', exitCode: 0, outputHash: expect.any(String) })
-  if (scopeTier === 'docs') {
-    expect(payload.acceptanceChecks[0]).not.toHaveProperty('output')
-    expect(payload.hostVerifiedTests[0]).not.toHaveProperty('output')
-  } else {
-    expect(payload.acceptanceChecks).toEqual(data.acceptanceChecks)
-    expect(payload.hostVerifiedTests).toEqual(data.hostVerifiedTests)
+  expect(payload.hostVerifiedTests).toEqual([
+    { acceptanceCheckId: passed.id, status: 'completed', exitCode: 0 }, ...data.hostVerifiedTests.slice(1),
+  ])
+  for (const results of [payload.acceptanceChecks, payload.hostVerifiedTests]) {
+    expect(results[1]).toMatchObject({ exitCode: 1, output: 'expected 0, received 1' })
+    expect(results[2]).toMatchObject({ status: 'timeout', output: 'timed out after setup' })
   }
+  expect(payload.acceptanceChecks[0]).not.toHaveProperty('output')
+  expect(payload.hostVerifiedTests[0]).not.toHaveProperty('output')
+  expect(data.acceptanceChecks[0].output).toBe(output)
+  expect(data.hostVerifiedTests[0].output).toBe(output)
+  expect(JSON.stringify(payload)).not.toContain('ok: example matches')
+  const publicOnly = verifierPayload({ ...data, checksHash: checksHash([]), ...summarizeChecks([], []) })
+  expect(publicOnly.hostVerifiedTests[0]).not.toHaveProperty('output')
+  expect(publicOnly.hostVerifiedTests[0]).toMatchObject({ command: passed.command, status: 'completed',
+    exitCode: 0, durationMs: passed.duration, outputHash: passed.outputHash, truncated: passed.truncated })
   const failed = { ...data.hostVerifiedTests[0], exitCode: 1 }
   const blocked = verifierPayload({ ...data, hostVerifiedTests: [failed], gate0: { ...data.gate0, status: 'failed' },
     antiCheat: { ...data.antiCheat, status: 'blocked' } })
   expect(blocked.hostVerifiedTests).toEqual([failed])
   expect(blocked).toMatchObject({ gate0: { status: 'failed' }, antiCheat: { status: 'blocked' } })
   expect(JSON.stringify(payload)).not.toMatch(/guidance|local\/stat|totalTokens|UNRELATED/)
+})
+
+it('keeps distinct host measurements even when a passed check has the same command', () => {
+  const data = fixture(['tests/check.ts'])
+  const { output, ...host } = data.hostVerifiedTests[0]
+  for (const change of [{ command: 'node other.cjs' }, { durationMs: 101 }, { outputHash: null }, { truncated: true }]) {
+    const test = { ...host, ...change }
+    const payload = verifierPayload({ ...data, hostVerifiedTests: [{ ...test, output }] })
+    expect(payload.hostVerifiedTests).toEqual([test])
+  }
+})
+
+it.each(['error', 'rejected', 'limit'] as const)('keeps %s diagnostics on both sides of a shared command', status => {
+  const data = fixture(['src/check.ts'])
+  const host = { ...data.hostVerifiedTests[0], status, exitCode: null, output: 'diagnostic', outputHash: null }
+  const checks = summarizeChecks([{ id: 'shared', command: host.command, expectedExitCode: 0 }], [host])
+  const verification = summarizeVerification(true, [host], data.tests)
+  const payload = verifierPayload({ ...data, ...checks, ...verification })
+  expect(payload.acceptanceChecks).toEqual(checks.acceptanceChecks)
+  expect(payload.hostVerifiedTests).toEqual([host])
+  expect(payload.checksSummary).toEqual(checks.checksSummary)
+  expect(payload.unverifiedCommands).toEqual([host.command])
+  expect(payload.gate0).toEqual(verification.gate0)
 })
 
 it('freezes UTF-8 measurements of the original and candidate inputs', () => {
@@ -91,7 +128,12 @@ it('freezes UTF-8 measurements of the original and candidate inputs', () => {
     return { before, after }
   }
   const bytes = { context: { before: Buffer.byteLength(oldContext), after: Buffer.byteLength(renderContext(context)) },
-    docs: measure(['docs/usage.md']), source: measure(['src/check.ts']) }
-  expect(bytes).toEqual({ context: { before: 447, after: 368 }, docs: { before: 6881, after: 3767 },
-    source: { before: 6878, after: 6478 } })
+    docs: measure(['docs/usage.md']), source: measure(['src/check.ts']), tests: measure(['tests/check.ts']),
+    config: measure(['package.json']), mixed: measure(['docs/usage.md', 'lib/check.js']) }
+  expect(bytes).toEqual({
+    context: { before: 447, after: 368 },
+    docs: { before: 6881, after: 3649 }, source: { before: 6878, after: 3648 },
+    tests: { before: 6884, after: 3653 }, config: { before: 6878, after: 3648 },
+    mixed: { before: 6896, after: 3665 },
+  })
 })

@@ -1884,6 +1884,34 @@ it('runs each argv once, binds the latest checks to review and keeps hidden test
   expect(await submit(second.evidenceDigest)).toMatchObject({ status: 409, error: expect.stringContaining('证据已变化') })
 }, 30_000)
 
+it('keeps Gate 0 and each acceptance verdict independent when a public command is shared', async () => {
+  const { verify, file, startActivation, store, ticketId } = await verifierFixture()
+  const command = 'node check.cjs'
+  const checks = [{ id: 'zero', command }, { id: 'seven', command, expectedExitCode: 7 }]
+  const input = () => {
+    const prompt = startActivation.mock.calls.at(-1)![0].prompt[0]
+    if (prompt.type !== 'text') throw new Error('missing prompt')
+    return JSON.parse(prompt.text.split('\n\n').at(-1)!)
+  }
+  await writeFile(file, "console.log('zero')")
+  expect(await verify({ checks })).toMatchObject({ status: 409, code: 'check_failed' })
+  expect(input()).toMatchObject({
+    gate0: { status: 'passed' }, checksSummary: { passed: 1, failed: 1 },
+    hostVerifiedTests: [{ status: 'completed', exitCode: 0, acceptanceCheckId: 'zero' }],
+    acceptanceChecks: [{ id: 'zero', status: 'passed' }, { id: 'seven', status: 'failed', output: 'zero\n' }],
+  })
+  await writeFile(file, "console.log('seven'); process.exitCode = 7")
+  expect(await verify({ checks: [checks[1]] })).toMatchObject({ status: 409, code: 'integrity_mismatch' })
+  const data = input()
+  expect(data).toMatchObject({
+    gate0: { status: 'failed' }, integrityMismatch: true, unverifiedCommands: [command],
+    hostVerifiedTests: [{ command, status: 'completed', exitCode: 7, output: 'seven\n' }],
+    acceptanceChecks: [{ id: 'seven', status: 'passed', exitCode: 7, expectedExitCode: 7 }],
+  })
+  expect(data.acceptanceChecks[0]).not.toHaveProperty('output')
+  expect(store.latestReview(ticketId)).toBeNull()
+}, 30_000)
+
 it('gives only host check results to the read-only verifier and guards rejected checks, replay and rework', async () => {
   const injection = 'node check.cjs | cat'
   const { verify, startActivation, reply, dispose, store, ticketId } = await verifierFixture({}, {
