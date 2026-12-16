@@ -29,6 +29,7 @@ interface Options {
   maxConcurrent: number
   repoConcurrency?: number
   pathLeaseTtlMs?: number
+  deferRecovery?: boolean
   pools?: Readonly<Record<AgentKind, number>>
   fallback?: DeploymentConfig['fallback']
   budget?: DeploymentConfig['budget']
@@ -83,6 +84,8 @@ interface Job {
   runId?: string
   controller: AbortController
   cancellation?: ProcessStop
+  confirmStop?: boolean
+  stopFailed?: boolean
   cancelId?: string
   slot?: AgentKind
   lease?: { tokens: string[]; timer: NodeJS.Timeout }
@@ -120,6 +123,8 @@ export class Scheduler {
   private active = 0
   private closed = false
   private paused = false
+  private recovering: boolean
+  private readonly frozen = new Set<string>()
 
   constructor(
     private readonly store: TicketStore,
@@ -127,7 +132,8 @@ export class Scheduler {
     private readonly options: Options,
   ) {
     this.pathLeaseTtlMs = normalizeLimit(options.pathLeaseTtlMs, 120_000)
-    this.store.purgeExpiredPathLeases()
+    this.recovering = !!options.deferRecovery
+    if (!this.recovering) this.store.purgeExpiredPathLeases()
     this.store.setSetting('fleet.host', executionHostId)
     this.setLimits(options)
   }
@@ -139,6 +145,7 @@ export class Scheduler {
     let count = 0
     for (const ticket of this.store.listTickets({ state: 'running' })) {
       if (signal.aborted) break
+      if (this.frozen.has(ticket.id)) continue
       try {
         if (!ticket.currentRunId) {
           if (this.store.recoverLegacyRun(ticket.id)) count++
@@ -157,6 +164,7 @@ export class Scheduler {
     }
     for (const ticket of blocked) {
       if (signal.aborted) break
+      if (this.frozen.has(ticket.id)) continue
       try {
         const run = this.store.getRun(ticket.currentRunId!)
         if (run && await this.recheckBlocked(ticket, run, signal)) count++
@@ -166,6 +174,7 @@ export class Scheduler {
     }
     if (!signal.aborted) {
       this.store.purgeExpiredPathLeases()
+      this.recovering = false
       this.pump()
     }
     // Mount loads the persisted queue once both recovery passes have finished.
@@ -187,6 +196,7 @@ export class Scheduler {
   async recheck(ticketId: string): Promise<RecheckResult> {
     const conflict = (error: string): RecheckResult => ({ status: 409, body: { error } })
     if (this.closed) return conflict('Scheduler is closed')
+    if (this.recovering || this.frozen.has(ticketId)) return conflict('Team recovery requires host inspection')
     const ticket = this.store.getTicket(ticketId)
     if (!ticket) return { status: 404, body: { error: 'Ticket not found' } }
     if (ticket.state !== 'blocked' || this.store.pendingAttention(ticketId)) {
@@ -230,6 +240,28 @@ export class Scheduler {
     if (signal.aborted) return
     const checked = this.store.recheckRun(ticket.id, run.runId, probe)
     if (checked) return { ...checked, probe: probe.probe }
+  }
+
+  freeze(ticketId: string) {
+    this.frozen.add(ticketId)
+  }
+
+  isFrozen(ticketId: string) {
+    return this.frozen.has(ticketId)
+  }
+
+  async probeTeam(ticket: Ticket, run: ExecutionRun, signal = this.shutdown.signal): Promise<ProbeDetails> {
+    const result = await this.probe(ticket, run, signal)
+    if (result.probe !== 'gone' || run.kind === 'ds') return result
+    // A CLI leader can exit before its detached process group. Never signal a
+    // possibly reused PID. Only ESRCH proves the entire group is gone.
+    if (!run.pid || run.pid <= 1) return { probe: 'unknown' }
+    try {
+      process.kill(-run.pid, 0)
+      return { probe: 'alive' }
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ESRCH' ? result : { probe: 'unknown' }
+    }
   }
 
   private async probe(ticket: Ticket, run: ExecutionRun, signal: AbortSignal): Promise<ProbeDetails> {
@@ -327,6 +359,7 @@ export class Scheduler {
 
   enqueue(ticket: Ticket): Promise<RunResult> {
     if (this.closed) return Promise.reject(new Error('Scheduler is closed'))
+    if (this.frozen.has(ticket.id)) return Promise.reject(new Error('Team ticket frozen'))
     const existing = this.jobs.get(ticket.id)
     if (existing) return existing.promise
     if (ticket.state !== 'queued') return Promise.reject(new Error(`Ticket ${ticket.id} is not queued`))
@@ -380,6 +413,7 @@ export class Scheduler {
   }
 
   canCancel(ticket: Ticket): boolean {
+    if (this.frozen.has(ticket.id)) return false
     const job = this.jobs.get(ticket.id)
     if (!job) return !this.closed && ticket.state === 'queued' && !ticket.currentRunId
     if (this.stopping(job)) return false
@@ -387,9 +421,9 @@ export class Scheduler {
       : ticket.state === 'queued' && ticket.generation === job.ticket.generation && ticket.currentRunId === job.ticket.currentRunId
   }
 
-  async cancel(ticketId: string, reason = 'Cancelled', request: CancelRequest = {}): Promise<boolean | { currentGeneration: number }> {
+  async cancel(ticketId: string, reason = 'Cancelled', request: CancelRequest = {}, confirmStop = false): Promise<boolean | { currentGeneration: number }> {
     const job = this.jobs.get(ticketId)
-    if (!job && this.closed) return false
+    if (this.closed ? !job : this.frozen.has(ticketId)) return false
     if (job && request.requestId && job.cancelId === request.requestId) {
       const result = await job.promise
       return result.ok || result.error.code !== 'stale_result'
@@ -405,6 +439,7 @@ export class Scheduler {
     }
     if (decision !== 'abort') return decision
     if (!job) return false
+    job.confirmStop = confirmStop
     job.cancelId = request.requestId
     job.cancellation = new ProcessStop('cancelled', reason)
     job.controller.abort(job.cancellation)
@@ -412,10 +447,23 @@ export class Scheduler {
     if (queued >= 0) {
       this.queue.splice(queued, 1)
       this.settle(job, failure('cancelled', reason))
-      this.pump()
+      // Let a cascade remove queued siblings before dispatching another job.
+      if (confirmStop) queueMicrotask(() => this.pump())
+      else this.pump()
     }
     const result = await job.promise
-    return result.ok || result.error.code !== 'stale_result'
+    return !job.stopFailed && (result.ok || result.error.code !== 'stale_result')
+  }
+
+  async cancelTeamMember(ticket: Ticket, reason: string) {
+    const job = this.jobs.get(ticket.id)
+    if (job?.cancellation) {
+      await job.promise
+      return
+    }
+    await this.cancel(ticket.id, reason, {
+      expectedGeneration: ticket.generation, expectedRunId: ticket.currentRunId ?? null,
+    }, true)
   }
 
   private queueJob(job: Job): void {
@@ -475,6 +523,7 @@ export class Scheduler {
     this.jobs.delete(job.ticket.id)
     if (!job.lease) return
     clearInterval(job.lease.timer)
+    if (job.stopFailed || this.frozen.has(job.ticket.id)) return
     try {
       this.store.releasePathLease(job.lease.tokens)
     } catch (error) {
@@ -484,8 +533,8 @@ export class Scheduler {
   }
 
   private nextDispatch(skipped: Set<Dispatch>): number {
-    const available = ({ job: { slot, ticket: { kind } }, catalog }: Dispatch) =>
-      catalog !== 'pending' && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind]
+    const available = ({ job: { slot, ticket: { id, kind } }, catalog }: Dispatch) =>
+      !this.frozen.has(id) && catalog !== 'pending' && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind]
     const limit = this.options.repoConcurrency
     if (!limit) return this.queue.findIndex(entry => !skipped.has(entry) && available(entry))
 
@@ -514,7 +563,7 @@ export class Scheduler {
   private pump(): void {
     clearTimeout(this.leaseWake)
     const skipped = new Set<Dispatch>()
-    while (!this.closed && !this.paused && this.active < this.limits.maxConcurrent) {
+    while (!this.closed && !this.paused && !this.recovering && this.active < this.limits.maxConcurrent) {
       const index = this.nextDispatch(skipped)
       if (index < 0) {
         // A lease from another host can expire or be released without a local slot event.
@@ -724,7 +773,9 @@ export class Scheduler {
     let lastProgressSummary: string | undefined
     let lastToolState = new Map<string, string | undefined>()
     const stop = () => {
-      if (handle && !stopping) stopping = handle.cancel(signal.reason.message).catch(() => {})
+      if (handle && !stopping) stopping = handle.cancel(signal.reason.message).catch(() => {
+        if (job.confirmStop) job.stopFailed = true
+      })
     }
     signal.addEventListener('abort', stop, { once: true })
     const execute = async (launch: () => Promise<RunHandle>): Promise<RunResult> => {
@@ -987,6 +1038,16 @@ export class Scheduler {
     if (!this.store.isRunCurrent(runId)) {
       this.discard(job, 'settle', runId)
       return
+    }
+    if (job.confirmStop) {
+      const run = this.store.getRun(runId)!
+      if (job.stopFailed || (run.pid !== null && (await this.probeTeam(ticket, run)).probe !== 'gone')) {
+        job.stopFailed = true
+        this.freeze(ticket.id)
+        this.store.recoverRun(runId, 'unknown')
+        this.discard(job, 'stop_unconfirmed', runId)
+        return
+      }
     }
     if (signal.aborted && (result.ok || result.error.code !== 'policy_violation')) {
       if (job.cancellation || result.ok || result.error.category !== 'timeout') {

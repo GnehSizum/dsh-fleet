@@ -20,7 +20,8 @@ import {
 import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
 import { sumTokens, tokens, type CostEvent } from '../store/cost.ts'
 import { TicketStore, type AnswerRequest, type ContinuationResult, type Ticket, type TicketQuery } from '../store/db.ts'
-import { TeamService } from '../team/service.ts'
+import { TeamCoordinator } from '../team/coordination.ts'
+import { teamSnapshot, waitForChange, type WaitRequest } from '../team/wait.ts'
 import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { readPatch } from '../worktree/evidence.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
@@ -85,7 +86,8 @@ interface ActiveVerifier {
 }
 
 export class FleetRuntime {
-  readonly teams?: TeamService
+  readonly teams?: TeamCoordinator
+  private recovery?: Promise<void>
   readonly quota = createQuotaService()
   readonly externalRuns = createExternalRuns(() => this.store.activeRunProcesses())
   private readonly store: TicketStore
@@ -134,7 +136,6 @@ export class FleetRuntime {
       throw new Error('codex.sandbox=read-only requires codex.autoReview=false')
     }
     this.worktrees = new WorktreeManager(stateDir, baseRef)
-    if (config.team?.enabled) this.teams = new TeamService(config)
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     const notify = deliver.enabled && deliver.mode !== 'panel'
     this.store = new TicketStore(join(stateDir, 'fleet.sqlite'), notify
@@ -170,7 +171,7 @@ export class FleetRuntime {
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.scheduler = new Scheduler(this.store, adapters, {
-      maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency,
+      maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency, deferRecovery: config.team?.enabled,
       fallback, budget: config.budget, quota: this.quota, modelCatalog: this.modelCatalog,
       judgeRevision: () => this.store.getVersionedSetting(judgeKey).revision,
       promptSettings: () => this.readPromptSettings(this.store.getVersionedSetting(promptKey)),
@@ -230,6 +231,7 @@ export class FleetRuntime {
         }
       },
     })
+    if (config.team?.enabled) this.teams = new TeamCoordinator(config, this.store, this.scheduler)
     const savedControl = this.store.getSetting(controlKey)
     if (savedControl !== undefined) {
       try {
@@ -240,12 +242,13 @@ export class FleetRuntime {
     }
   }
 
+  whenRecovered() { return this.recovery ?? Promise.resolve() }
+
   mount(): void {
     const attached = new Map<Agent, () => void>()
     const pending = new Set<Agent>()
     const { cleanup, deliveries } = this
     const deliveryTimer = deliveries && setInterval(() => { void deliveries.flushDeliveries() }, 5_000).unref()
-    let recovery: Promise<void> | undefined
     let unregisterHttp: (() => void) | undefined
     const attach = (agent: Agent) => {
       const header = agent.session?.header
@@ -298,7 +301,7 @@ export class FleetRuntime {
         for (const detach of attached.values()) detach()
       } finally {
         try {
-          await recovery
+          await this.recovery
           await this.scheduler.close()
         } finally {
           this.dsHost.dispose()
@@ -379,12 +382,23 @@ export class FleetRuntime {
     }
     const dispatch = () => {
       if (cleanup.signal.aborted) return
-      for (const ticket of this.store.listTickets({ state: 'queued' })) this.enqueue(ticket)
+      for (const ticket of this.store.listTickets({ state: 'queued' })) {
+        if (!this.scheduler.isFrozen(ticket.id)) this.enqueue(ticket)
+      }
       if (typeof this.ctx.inject === 'function') this.ctx.inject(['workspaceRegistry', 'sessionQuery'], cleanWorkers)
       else cleanWorkers()
     }
-    if (this.store.listTickets({ state: 'running' }).length || this.store.listBlockedForRecheck().length) {
-      recovery = this.scheduler.recover(cleanup.signal).then((count) => {
+    if (this.teams) {
+      // Fence team reservations before the ordinary recovery pass can requeue
+      // interrupted work or purge expired leases. A corrupt ledger keeps dispatch closed.
+      this.recovery = this.teams.reconcile(cleanup.signal)
+        .then(() => this.scheduler.recover(cleanup.signal))
+        .then(dispatch)
+        .catch(error => {
+          if (!cleanup.signal.aborted) this.ctx.logger.error('Fleet team recovery stopped: %s', redact(String(error)))
+        })
+    } else if (this.store.listTickets({ state: 'running' }).length || this.store.listBlockedForRecheck().length) {
+      this.recovery = this.scheduler.recover(cleanup.signal).then((count) => {
         if (count) this.ctx.logger.info('Reconciled %d interrupted fleet ticket(s)', count)
       }).catch((error) => this.ctx.logger.error('Could not recover Fleet tickets: %s', redact(String(error))))
         .finally(dispatch)
@@ -449,9 +463,10 @@ export class FleetRuntime {
     return { ticketId: id }
   }
 
-  private scopedTicket(id: string, session?: string) {
+  private scopedTicket(id: string, session?: string, hideForeign = false) {
     const ticket = this.store.getTicket(id)
     if (ticket && session !== undefined && ticket.initiatorSession !== session) {
+      if (hideForeign) return
       throw new Error('工单不属于当前会话，跨会话操作需显式指定 global: true')
     }
     return ticket
@@ -1141,9 +1156,43 @@ export class FleetRuntime {
     return this.store.markBatchRead(ticketIds)
   }
 
+  wait({ ticketId, teamId, taskKey, timeoutMs }: WaitRequest, session: string, signal: AbortSignal) {
+    const teams = this.teams
+    if (!teams || !session) return { status: 403 }
+    const lifetime = AbortSignal.any([signal, this.cleanup.signal])
+    if (ticketId) {
+      return waitForChange(this.store.changes, ticketId, timeoutMs, lifetime, () => {
+        const ticket = this.scopedTicket(ticketId, session, true)
+        if (!ticket) return { status: 404, code: 'ticket_not_found' }
+        if (['queued', 'running', 'waiting'].includes(ticket.state)) return
+        const attention = ticket.state === 'blocked' && this.store.pendingAttention(ticketId)
+        return {
+          status: 200, ticketId, state: ticket.state, generation: ticket.generation,
+          runId: ticket.currentRunId ?? this.store.runForTicket(ticket)?.runId ?? null,
+          ...(attention && { attentionId: attention.attentionId }),
+        }
+      })
+    }
+    return waitForChange(teams.changes, teamId!, timeoutMs, lifetime, async () => {
+      const team = await teams.getTeam(teamId!)
+      lifetime.throwIfAborted()
+      if (!team || !teams.inScope(team, session)) return { status: 404, code: 'team_not_found' }
+      return teamSnapshot(team, taskKey)
+    })
+  }
+
+  async cancelTeam(teamId: string, reason: string, session: string) {
+    if (!this.teams) return { status: 403 }
+    await this.recovery
+    return this.teams.cancelTeam(teamId, reason, session)
+  }
+
   async cancel(ticketId: string, reason: string, request?: CancelRequest, session?: string) {
     if (session !== undefined) this.scopedTicket(ticketId, session)
-    const result = await this.scheduler.cancel(ticketId, reason, request)
+    const result = await this.scheduler.cancel(ticketId, reason, request, !!this.teams)
+    if (this.teams && (result === true || this.scheduler.isFrozen(ticketId))) {
+      await this.teams.syncCancellation(ticketId, reason, session ?? 'host')
+    }
     return typeof result === 'boolean' ? { cancelled: result } : result
   }
 }

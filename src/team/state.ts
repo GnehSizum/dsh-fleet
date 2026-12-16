@@ -24,7 +24,8 @@ export function assertTransition(from: TeamState, to: TeamState) {
   if (!transitions[from]?.includes(to)) throw new Error(`Illegal transition: ${from} -> ${to}`)
 }
 
-export function deriveTeamState(tasks: readonly { state: TeamState }[]): TeamState {
+export function deriveTeamState(tasks: readonly { state: TeamState }[], cancelledByHost = false): TeamState {
+  if (cancelledByHost) return 'cancelled'
   const present = new Set(tasks.map(task => task.state))
   if (tasks.every(task => task.state === 'queued')) return 'queued'
   if (present.has('running')) return 'running'
@@ -45,7 +46,7 @@ export const taskSpecSchema = z.strictObject({
   taskKey: id, title: text, brief: text, ownedPaths: z.array(ownedPathSchema.pipe(text)), executor: z.enum(['codex', 'agy', 'ds']),
 })
 export const createTeamSchema = z.strictObject({
-  teamId: teamIdSchema, repo: text.refine(isAbsolute), tasks: z.array(taskSpecSchema).optional(),
+  teamId: teamIdSchema, initiatorSession: id.optional(), repo: text.refine(isAbsolute), tasks: z.array(taskSpecSchema).optional(),
 })
 export type TaskSpec = z.input<typeof taskSpecSchema>
 
@@ -64,20 +65,30 @@ const attemptSchema = result.extend({
   startedAt: count, endedAt: count.nullable(), retry: z.boolean(),
 })
 export type Attempt = z.output<typeof attemptSchema>
-const taskSchema = taskSpecSchema.extend({ state: z.enum(states), attempts: z.array(attemptSchema) })
+const taskSchema = taskSpecSchema.extend({
+  state: z.enum(states), attempts: z.array(attemptSchema), frozenReason: text.optional(),
+})
 export type Task = z.output<typeof taskSchema>
 
 export const schemaVersion = 1
 export const teamSchema = createTeamSchema.extend({
   schemaVersion: z.literal(schemaVersion), createdAt: count, updatedAt: count, state: z.enum(states),
   tasks: z.array(taskSchema),
+  cancelledByHost: z.literal(true).optional(),
+  audit: z.array(z.strictObject({
+    actor: text, action: z.enum(['team_cancel', 'ticket_cancel', 'team_reconcile', 'team_freeze']),
+    tickets: z.array(id), reason: text, at: count, taskKey: id.optional(),
+  })).optional(),
 }).superRefine((team, ctx) => {
   const invalid = (message: string) => ctx.addIssue({ code: 'custom', message })
-  if (team.createdAt > team.updatedAt || team.state !== deriveTeamState(team.tasks)) invalid('Invalid team state or time')
+  if (team.cancelledByHost && (!team.tasks.every(task => isTerminal(task.state)) ||
+      team.tasks.length && !team.tasks.some(task => task.state === 'cancelled'))) invalid('Invalid team cancellation')
+  if (team.createdAt > team.updatedAt || team.state !== deriveTeamState(team.tasks, team.cancelledByHost)) invalid('Invalid team state or time')
   const keys = new Set<string>()
   const requests = new Set<string>()
   let active = 0
   for (const task of team.tasks) {
+    if (task.frozenReason && !isTerminal(task.state) && task.state !== 'waiting') invalid('Frozen task must wait')
     if (keys.has(task.taskKey)) invalid('Duplicate taskKey')
     keys.add(task.taskKey)
     let earliest = team.createdAt
@@ -120,6 +131,8 @@ export function summarizeTeam(team: Team) {
     Object.fromEntries(states.map(state => [state, rows.filter(row => row.state === state).length]))
   return {
     teamId: team.teamId, state: team.state, tasks: counts(team.tasks), attempts: counts(attempts),
+    frozen: team.tasks.flatMap(({ taskKey, ownedPaths, frozenReason }) =>
+      frozenReason ? [{ taskKey, ownedPaths, reason: frozenReason }] : []),
     partialFailure: team.tasks.some(task => task.state === 'succeeded') && team.tasks.some(unsuccessful),
     total: costs(attempts), unsuccessful: costs(attempts.filter(unsuccessful)),
   }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { Changes } from '../changes.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { executionHostId, processIdentity } from '../executors/process.ts'
 import { assertTransition, deriveTeamState, teamIdSchema, teamSchema, type Team } from './state.ts'
@@ -105,11 +106,13 @@ async function replace(root: string, team: Team, check: () => Promise<void>) {
 }
 
 export abstract class TeamLedger {
+  readonly changes: Changes
   private readonly root: string
 
   constructor(config: Pick<DeploymentConfig, 'stateDir' | 'team'>) {
     if (config.team?.enabled !== true) throw new Error('Team service disabled')
     this.root = join(config.stateDir, 'teams')
+    this.changes = new Changes(this.root)
   }
 
   async getTeam(teamId: string): Promise<Team | undefined> {
@@ -156,11 +159,12 @@ export abstract class TeamLedger {
     return serialize(this.root, () => withLock(this.root, async check => {
       if (await this.getTeam(team.teamId)) throw new Error('Duplicate teamId')
       await replace(this.root, team, check)
+      this.changes.publish(team.teamId)
       return team
     }))
   }
 
-  protected update<T>(teamId: string, change: (team: Team) => T, claimRequestId?: string) {
+  protected update<T>(teamId: string, change: (team: Team) => T | Promise<T>, claimRequestId?: string) {
     return serialize(this.root, () => withLock(this.root, async check => {
       let team: Team | undefined
       if (claimRequestId) {
@@ -173,14 +177,15 @@ export abstract class TeamLedger {
       }
       if (!team) throw new Error('Team not found')
       const before = JSON.stringify(team)
-      const value = change(team)
+      const value = await change(team)
       if (team.teamId !== teamId) throw new Error('Cannot change teamId')
       if (before === JSON.stringify(team)) return value
-      const next = deriveTeamState(team.tasks)
+      const next = deriveTeamState(team.tasks, team.cancelledByHost)
       if (team.state !== next) assertTransition(team.state, next)
       team.state = next
       team.updatedAt = Math.max(Date.now(), team.updatedAt)
       await replace(this.root, team, check)
+      this.changes.publish(teamId)
       return value
     }))
   }

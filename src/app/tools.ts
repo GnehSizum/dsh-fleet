@@ -2,6 +2,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
+import { teamIdSchema } from '../team/state.ts'
+import { waitSchema } from '../team/wait.ts'
 import { contextSchema } from './context.ts'
 import { controlUpdateSchema } from './control.ts'
 import { answerBody, maxBodyBytes } from './http.ts'
@@ -91,9 +93,22 @@ export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
     disposers.push(register(agent, 'fleet_trace', 'Read structured ticket events, newest first. Defaults to 50, up to 500.',
       z.strictObject({ ticketId: z.string(), global, limit: z.number().int().optional() }),
       ({ ticketId, limit, global }) => fleet.trace(ticketId, limit, session(global))))
-    disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running fleet ticket.',
-      z.strictObject({ ticketId, global, reason: z.string().min(1) }),
-      ({ ticketId, reason, global }) => fleet.cancel(ticketId, reason, undefined, session(global))))
+    const cancelTicket = z.strictObject({ ticketId, global, reason: z.string().min(1) })
+    if (fleet.teams) {
+      const detached = new AbortController()
+      disposers.push(() => detached.abort())
+      disposers.push(register(agent, 'fleet_wait', 'Wait for this session’s ticket to settle or block, or for a team or task to settle or wait. Supply ticketId or teamId with optional taskKey. Timeout never cancels work.',
+        waitSchema, (args, signal) => fleet.wait(args, agent.id, AbortSignal.any([signal, detached.signal])),
+        'Expected ticketId or teamId with optional taskKey, and optional timeoutMs (1–300000).'))
+      const cancel = cancelTicket.partial({ ticketId: true }).extend({ teamId: teamIdSchema.optional() })
+        .refine(args => args.ticketId ? !args.teamId : !!args.teamId && args.global === undefined && !!args.reason.trim())
+      disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running ticket, or cancel this session’s team and stop its active tickets.',
+        cancel, ({ ticketId, teamId, reason, global }) => teamId ? fleet.cancelTeam(teamId, reason, agent.id)
+          : fleet.cancel(ticketId!, reason, undefined, session(global)), 'Expected ticketId or session-local teamId and reason.'))
+    } else {
+      disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running fleet ticket.',
+        cancelTicket, ({ ticketId, reason, global }) => fleet.cancel(ticketId, reason, undefined, session(global))))
+    }
   } catch (error) {
     detach()
     throw error

@@ -18,7 +18,7 @@ it('parses legacy profiles and limits team concurrency independently of the tick
   for (const maxConcurrency of [0, 1.5, 3]) expect(() => Config({ stateDir, team: { maxConcurrency } })).toThrow()
 })
 
-it.each([undefined, false, true])('keeps the ten tools and isolated single ticket path with team.enabled=%s', async enabled => {
+it.each([undefined, false, true])('keeps the original tools and isolated single ticket path with team.enabled=%s', async enabled => {
   const stateDir = await tempDir('team-compat')
   const tools = new Map<string, ToolDefinition>()
   const agent = {
@@ -43,6 +43,7 @@ it.each([undefined, false, true])('keeps the ten tools and isolated single ticke
     expect([...tools.keys()].sort()).toEqual([
       'fleet_answer', 'fleet_cancel', 'fleet_collect', 'fleet_control', 'fleet_delegate',
       'fleet_evidence', 'fleet_review', 'fleet_status', 'fleet_trace', 'fleet_verify',
+      ...(enabled ? ['fleet_wait'] : []),
     ])
     const execution = { signal: new AbortController().signal } as ToolRunContext
     const response = await tools.get('fleet_delegate')!.execute({ kind: 'codex', repo: stateDir, brief: 'Read' }, execution)

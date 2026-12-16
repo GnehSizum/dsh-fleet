@@ -190,12 +190,19 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 ### 团队账本（Phase 1A）
 
-仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用账本不会注册新工具、自动派工或调用模型。
+仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用后根会话增加 `fleet_wait`，`fleet_cancel` 可按团队取消。账本不会自动派工或调用模型。
 
 - `createTeam` 和 `addTask` 固定任务内容、执行器和 `ownedPaths`。同一团队的 `taskKey` 唯一。同一 `stateDir` 中，`startAttempt` 仅对同一任务、相同初始参数的 `requestId` 返回已有记录。
 - 有活动尝试时，用 `transitionAttempt` 在运行与等待间切换。`recordAttemptResult` 可补齐缺失字段。`finalizeAttempt` 封存结果并结束任务，失败或超时时可显式传入 `{ retry: true }` 让任务等待新 `requestId`。终态不可回退。
-- 团队在所有任务结束后按 `failed`、`timed_out`、`cancelled`、`succeeded` 的优先级取终态。`summary` 中的 `partialFailure` 表示成功与未成功的终态任务并存。尝试消耗按已知值求和，全部缺测时返回 `null`，另列缺测次数。`elapsedMs` 合计可能包含并行重叠时间。
+- 除宿主主动取消团队外，团队在所有任务结束后按 `failed`、`timed_out`、`cancelled`、`succeeded` 的优先级取终态。`summary` 中的 `partialFailure` 表示成功与未成功的终态任务并存。尝试消耗按已知值求和，全部缺测时返回 `null`，另列缺测次数。`elapsedMs` 合计可能包含并行重叠时间。
 - 每个团队只从 `teams/<teamId>/ledger.json` 恢复，忽略未发布的临时文件。同一进程按状态目录串行写入，跨进程遇到 `teams/.writer.lock` 拒写。遇到残留锁或损坏账本，保留现场并由宿主核实进程身份和账本后处理，服务不会自动抢锁或重建损坏文件。
+
+### 会话、等待与恢复
+
+- 建议 `createTeam` 传入根会话的 `initiatorSession`。团队等待和取消均核验全部关联工单的归属，不接受 `global`。旧 v1 账本没有会话字段时，至少需要一个可验证的关联工单且全部属于当前会话。无法确认归属与目标不存在均返回 404。
+- `fleet_wait` 在订阅后立即读取快照，之后仅响应同一宿主进程内的 SQLite 提交或账本发布事件。工单在 `ready/failed/cancelled/blocked` 或旧 `done` 时返回，含 `generation`、`runId` 和待答时的 `attentionId`。工单 `waiting` 仍继续等待。团队或指定任务在 `waiting` 或终态时返回状态、任务及尝试摘要和成本汇总。各请求独立，超时或中止均不取消目标。
+- 团队取消并行中止在途执行，等执行器确认退出后释放路径，保留已有终态和重试历史。重复取消已取消团队不再写入。单票取消同步其关联的活动尝试。团队操作记录在账本 `audit` 和相关工单审计中。
+- 启用后，宿主先对账再恢复普通队列。已完成工单按当前代次和运行绑定补齐报告、审查及已知成本，`ready` 映射到 `succeeded`，不代表生产验收。孤儿尝试和确认已退出但未结算的执行记为失败，不自动重跑。仍存活、身份未确认、进程组未退出或租约与绑定冲突时，冻结相关路径并暂停该尝试。宿主可在 `await runtime.whenRecovered()` 后用 `runtime.teams.summary(teamId)` 查看 `frozen` 列表和原因。冻结不随 TTL 或重启解除，须由宿主核实进程、账本及数据库绑定后人工处理。损坏账本会阻止恢复派工并记录错误。
 
 ## 预设兼容性
 
@@ -240,7 +247,7 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 
 ## 工具与报告参考
 
-十个工具仅向有会话 header、无 `parentSession` 且 `origin` 不是 `subagent` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
+默认十个工具仅向有会话 header、无 `parentSession` 且 `origin` 不是 `subagent` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
@@ -254,6 +261,8 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 | `fleet_verify` | `{ticketId, checks?, rework?, requestId?, timeoutMs?}` | 先取证（可能运行 Gate 0），再用 `review.agentPreset` 启动干净的只读 Verifier，记录审查；超时、无服务、无效 JSON 均返回错误，绝不写 passed。 |
 | `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
 | `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
+| `fleet_cancel`（启用团队时） | `{teamId, reason}` | `{status, teamId, state, cancelled}`。未能确认停止时返回 409。 |
+| `fleet_wait`（启用团队时） | `{ticketId, timeoutMs?}` 或 `{teamId, taskKey?, timeoutMs?}` | 快照返回 200。超时为 `{status: 408, code: "wait_timeout"}`。默认 30 秒，允许 1–300000 整数毫秒，参数非法返回 400。 |
 
 用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。
 

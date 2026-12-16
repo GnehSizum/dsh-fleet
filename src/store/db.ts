@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
+import { Changes } from '../changes.ts'
 import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
 import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
 import { contextSchema, renderContext, type ContextPack } from '../app/context.ts'
@@ -83,6 +85,10 @@ export interface RunPermissions {
   temporaryRoots: readonly string[] | null
   judgeRevision: number
 }
+
+// Frozen rows survive TTL cleanup and stale scheduler tokens. Only explicit
+// host repair after inspection can restore an ordinary expiry.
+const frozenExpiry = Number.MAX_SAFE_INTEGER
 
 export interface PathLease {
   token: string
@@ -264,10 +270,13 @@ function toTicket(row: unknown): Ticket {
 }
 
 export class TicketStore {
+  readonly changes: Changes
+  private changedTicket?: string
   private readonly db: DatabaseSync
   private readonly deliveryForResult?: ResultDelivery
 
   constructor(path: string, deliveryForResult?: ResultDelivery) {
+    this.changes = new Changes(path === ':memory:' || !path ? randomUUID() : path)
     this.db = new DatabaseSync(path)
     this.deliveryForResult = deliveryForResult
     try {
@@ -288,14 +297,19 @@ export class TicketStore {
 
   private write<T>(operation: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')
+    let result: T
+    this.changedTicket = undefined
     try {
-      const result = operation()
+      result = operation()
       this.db.exec('COMMIT')
-      return result
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
     }
+    // State transitions affect one ticket per transaction. Attention and report
+    // bindings must be visible together with the new state.
+    if (this.changedTicket) this.changes.publish(this.changedTicket)
+    return result
   }
 
   getSetting(key: string): string | undefined {
@@ -483,6 +497,7 @@ export class TicketStore {
           mode === 'plan' ? 'read-only' : input.writeScope ?? null, input.initiatorSession ?? null, input.policyRevision ?? null,
           input.model ?? null, input.effort ?? null, now, now,
           input.context === undefined ? null : JSON.stringify(contextSchema.parse(input.context)))
+      this.changedTicket = input.id
       this.insertAudit(input.id, 'main', 'delegate', mode === 'plan' ? JSON.stringify({ mode, note }) : note ?? '')
       return this.requireTicket(input.id)
     })
@@ -609,7 +624,10 @@ export class TicketStore {
   private saveTicket(id: string, patch: TicketUpdate): Ticket {
     const previous = this.requireTicket(id)
     const ticket = { ...previous, ...patch, updatedAt: Date.now() }
-    if (previous.state !== ticket.state) this.withdrawDeliveries(id)
+    if (previous.state !== ticket.state) {
+      this.changedTicket = id
+      this.withdrawDeliveries(id)
+    }
     this.db.prepare(`UPDATE tickets SET cwd = ?, branch = ?, state = ?, attempts = ?,
       external_id = ?, updated_at = ? WHERE id = ?`)
       .run(ticket.cwd, ticket.branch, ticket.state, ticket.attempts, ticket.externalId ?? null, ticket.updatedAt, id)
@@ -754,9 +772,25 @@ export class TicketStore {
       this.db.prepare(query + ' WHERE repo = ?').all(repo)) as unknown as PathLease[]
   }
 
+  // Pin even expired reservations and cover missing scopes. A frozen lease
+  // cannot age into a pending fallback's automatic takeover.
+  freezePathLeases(ticketId: string, scopes: { repo: string; paths: string[] }[]) {
+    this.write(() => {
+      if (!this.getTicket(ticketId)) return
+      this.db.prepare('UPDATE path_leases SET expires_at = ? WHERE ticket_id = ?').run(frozenExpiry, ticketId)
+      const now = Date.now()
+      const insert = this.db.prepare(`INSERT INTO path_leases
+        (token, repo, ticket_id, path, acquired_at, renewed_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repo, path) DO UPDATE SET expires_at = excluded.expires_at`)
+      for (const { repo, paths } of scopes) {
+        for (const path of paths) insert.run(randomUUID(), repo, ticketId, path, now, now, frozenExpiry)
+      }
+    })
+  }
+
   purgeExpiredPathLeases(now = Date.now()): number {
     // A stopped heartbeat is not proof of process exit, even for a blocked ticket.
-    return Number(this.db.prepare(`DELETE FROM path_leases WHERE expires_at <= ? AND NOT EXISTS (
+    return Number(this.db.prepare(`DELETE FROM path_leases WHERE expires_at <> ${frozenExpiry} AND expires_at <= ? AND NOT EXISTS (
       SELECT 1 FROM runs WHERE ticket_id = path_leases.ticket_id AND finished_at IS NULL
     )`).run(now).changes)
   }
@@ -796,12 +830,12 @@ export class TicketStore {
   renewPathLease(tokens: string | string[], ttlMs: number): boolean {
     const now = Date.now()
     const result = this.db.prepare(`UPDATE path_leases SET renewed_at = ?, expires_at = ?
-      WHERE token IN (SELECT value FROM json_each(?))`).run(now, now + ttlMs, JSON.stringify(tokens))
+      WHERE expires_at <> ${frozenExpiry} AND token IN (SELECT value FROM json_each(?))`).run(now, now + ttlMs, JSON.stringify(tokens))
     return result.changes === (typeof tokens === 'string' ? 1 : tokens.length)
   }
 
   releasePathLease(tokens: string | string[]): boolean {
-    return !!this.db.prepare('DELETE FROM path_leases WHERE token IN (SELECT value FROM json_each(?))')
+    return !!this.db.prepare(`DELETE FROM path_leases WHERE expires_at <> ${frozenExpiry} AND token IN (SELECT value FROM json_each(?))`)
       .run(JSON.stringify(tokens)).changes
   }
 
@@ -823,6 +857,7 @@ export class TicketStore {
 
   private bindRun(ticket: Ticket, hostId: string, startedAt: number | null, generation = ticket.generation + 1): string {
     this.withdrawDeliveries(ticket.id)
+    this.changedTicket = ticket.id
     const runId = this.insertRun(ticket, hostId, startedAt, generation)
     this.db.prepare('UPDATE tickets SET current_run_id = ?, generation = ? WHERE id = ?')
       .run(runId, generation, ticket.id)
@@ -852,7 +887,7 @@ export class TicketStore {
       const runId = this.pendingRun(ticket)?.runId ?? this.bindRun(ticket, hostId, now, this.queuedGeneration(ticket))
       if (leaseTokens) {
         const bound = this.db.prepare(`UPDATE path_leases SET run_id = ? WHERE ticket_id = ?
-          AND token IN (SELECT value FROM json_each(?))`).run(runId, ticket.id, JSON.stringify(leaseTokens))
+          AND expires_at <> ${frozenExpiry} AND token IN (SELECT value FROM json_each(?))`).run(runId, ticket.id, JSON.stringify(leaseTokens))
         if (!leaseTokens.length || bound.changes !== leaseTokens.length) throw new Error('派工前路径租约已失效')
       }
       this.db.prepare('UPDATE runs SET host_id = ?, started_at = ? WHERE run_id = ?').run(hostId, now, runId)
@@ -937,6 +972,7 @@ export class TicketStore {
   deleteTicket(id: string): boolean {
     return this.write(() => {
       this.withdrawDeliveries(id)
+      this.changedTicket = id
       return this.db.prepare('DELETE FROM tickets WHERE id = ?').run(id).changes > 0
     })
   }
@@ -1042,6 +1078,7 @@ export class TicketStore {
       this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = 0, updated_at = ?
         WHERE id = ?`).run(generation, now, ticketId)
       this.withdrawDeliveries(ticketId)
+      this.changedTicket = ticketId
       this.insertAudit(ticketId, 'host', 'answer', JSON.stringify({ attentionId, requestId }))
       return { status: 200, result: { ticketId, attentionId, requestId, generation }, queued: this.requireTicket(ticketId) }
     })
@@ -1106,6 +1143,7 @@ export class TicketStore {
     this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = ?, updated_at = ?
       WHERE id = ?`).run(generation, attempts, now, ticketId)
     this.withdrawDeliveries(ticketId)
+    this.changedTicket = ticketId
     this.insertAudit(ticketId, 'host', kind, JSON.stringify({ requestId, generation }))
     return { status: 200, result: { ticketId, requestId, generation }, queued: this.requireTicket(ticketId) }
   }
@@ -1375,6 +1413,37 @@ export class TicketStore {
     return run
   }
 
+  // The team owner has probed the old process (or found an unlaunched reservation).
+  // Fence the observation against another writer before ending a run or reclaiming tokens.
+  settleTeamTicket(expected: Ticket, observed: ExecutionRun | undefined, leases: PathLease[],
+    state?: 'failed' | 'cancelled', reason = '') {
+    return this.write(() => {
+      const ticket = this.getTicket(expected.id)
+      if (!ticket || ticket.state !== expected.state || ticket.currentRunId !== expected.currentRunId ||
+          ticket.generation !== expected.generation) return false
+      const run = ticket.currentRunId ? this.getRun(ticket.currentRunId) : this.runForTicket(ticket)
+      if (!isDeepStrictEqual(run, observed) || this.hasRunInWorktree(ticket, ticket.cwd, run?.runId)) return false
+      const held = this.listPathLeases().filter(row => row.ticketId === ticket.id)
+      if (held.length !== leases.length || held.some(row =>
+        row.expiresAt === frozenExpiry || !leases.some(old => isDeepStrictEqual(old, row)))) return false
+      if (state) {
+        const report: ResultReport = { state: state === 'failed' ? 'failed' : 'dropped', summary: redact(reason).slice(0, 400) }
+        if (run) {
+          if (run.ticketId !== ticket.id || run.generation !== ticket.generation) return false
+          if (run.finishedAt === null) this.endRun(run.runId, state, reason)
+          this.saveResult(ticket.id, state, report, reason, run)
+        } else {
+          if (ticket.currentRunId) return false
+          this.saveTicket(ticket.id, { state })
+          this.insertReport(ticket.id, report)
+          this.insertAudit(ticket.id, 'host', state, reason)
+        }
+      }
+      if (held.length) this.releasePathLease(held.map(row => row.token))
+      return true
+    })
+  }
+
   requestCancellation(ticketId: string, hostId: string, reason: string, request: CancelRequest,
     job?: { ticket: Ticket; runId?: string; stopping: boolean }): boolean | 'abort' | 'stale' | { currentGeneration: number } {
     return this.write(() => {
@@ -1448,6 +1517,8 @@ export class TicketStore {
     const rechecking = ticket.state === 'blocked'
     const details = typeof observation === 'string' ? { probe: observation } : observation
     const result = details.probe
+    if (result === 'gone' && this.db.prepare('SELECT 1 FROM path_leases WHERE ticket_id = ? AND expires_at = ?')
+      .get(ticketId, frozenExpiry)) throw new Error('Frozen paths require host inspection')
     if (result === 'gone') {
       if (run.dsTurn && details.endSeq !== undefined) {
         this.db.prepare('UPDATE runs SET ds_turn = ? WHERE run_id = ?')
@@ -1458,6 +1529,7 @@ export class TicketStore {
       this.db.prepare('DELETE FROM path_leases WHERE ticket_id = ? AND run_id = ?').run(ticketId, runId)
       if (rechecking) {
         this.withdrawDeliveries(ticketId)
+        this.changedTicket = ticketId
         // With no current binding, beginRun uses the reserved generation.
         this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, updated_at = ?
           WHERE id = ?`).run(ticket.generation + 1, Date.now(), ticketId)

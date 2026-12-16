@@ -14,6 +14,7 @@ function queued(spec: TaskSpec): Task {
 function findTask(team: Team, taskKey: string) {
   const task = team.tasks.find(task => task.taskKey === taskKey)
   if (!task) throw new Error('Task not found')
+  if (task.frozenReason) throw new Error('Task frozen pending host inspection')
   return task
 }
 
@@ -49,10 +50,11 @@ export class TeamService extends TeamLedger {
   }
 
   async createTeam(input: z.input<typeof createTeamSchema>) {
-    const { teamId, repo, tasks = [] } = createTeamSchema.parse(input)
+    const { teamId, repo, initiatorSession, tasks = [] } = createTeamSchema.parse(input)
     const now = Date.now()
     return this.create({
-      schemaVersion, teamId, repo, createdAt: now, updatedAt: now, state: 'queued', tasks: tasks.map(queued),
+      schemaVersion, teamId, repo, ...(initiatorSession && { initiatorSession }),
+      createdAt: now, updatedAt: now, state: 'queued', tasks: tasks.map(queued),
     })
   }
 
@@ -96,7 +98,7 @@ export class TeamService extends TeamLedger {
         if (task !== other || !isDeepStrictEqual(initial, previous.initial)) throw new Error('Conflicting requestId')
         return previous
       }
-      if (isTerminal(task.state)) throw new Error('Task is terminal')
+      if (isTerminal(team.state) || isTerminal(task.state)) throw new Error('Task is terminal')
       if (active(task)) throw new Error('Task already has an active attempt')
       if (team.tasks.filter(active).length >= this.maxConcurrency) throw new Error('Team maxConcurrency exceeded')
       if (task.state !== 'running') assertTransition(task.state, 'running')
