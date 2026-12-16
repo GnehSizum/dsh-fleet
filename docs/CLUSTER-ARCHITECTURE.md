@@ -247,7 +247,7 @@ Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acc
 1. **M1 P0.5 执行器收口**：三层默认关闸、`idleTimeoutMs` / `maxDurationMs` 有效进展超时治理、进程组回收、文档口径修正。
 2. **M2 Gate 0/1 与并发保护（已完成）**：仓库级 `ownedPaths` 原子预留与租约、共享配置互斥与并发边界、增量反作弊分级、跨 provider/model family 异构 Verifier、固定评测离线回放验证。
 3. **M2.5 成本归因与 Go/No-Go（已完成，原决议 No-Go 保留）**：分项归因与轻量降本已落地；保留原 1.5× 口径与历史数据，宿主后决定暂缓成本门禁、功能优先进入 M3/M4。
-4. **M3 Phase 1A 团队状态基础**：极简状态机、`teamId`/`taskKey`、单文件原子 ledger、`fleet_wait`、取消传播、宿主重启对账；默认关闭并兼容旧接口。
+4. **M3 Phase 1A 团队状态基础（进行中：M3-A 已完成）**：极简状态机、`teamId`/`taskKey`、单文件原子 ledger 已落地（默认关闭、旧接口兼容）；待补 `fleet_wait`、取消传播、宿主重启对账。
 5. **M4 Phase 1B 受限 Foreman 试点**：静态审批派发器，冻结任务/路径/执行器/预算与 `maxConcurrency ≤ 2`，首轮双并发仅限满足 M2 隔离条件的独立子目录任务。
 
 **已完成基线**：Stage 0 文档冻结；P0 Context Pack / evidence / review；P0.5 的 Gate 0 可信测试、可执行 checks、Gate 1 独立 Verifier 与返工护栏；固定 8×4×3 评测及 P2 readiness。
