@@ -74,6 +74,8 @@ A、B 都经 Fleet 派发，二者的差异反映 Context Pack 的影响。C 与
 
 > **M2.5 决议（2026-12-16）**：分项归因与离线输入精简已落地，详见 [M25-COST](../evals/stage1/formal/M25-COST.md)。宿主维持原 1.5× 成本目标并签字 **No-Go**，不进入 M3/M4；后续真实配对复测或口径调整需新的宿主批准。
 
+> **M2.5-B 后续降本（2026-12-16）**：全层省略通过检查输出并去重后，固定样例 Verifier 输入 M2→R3 缩减约 46.9%（文档 6881→3649、源码 6878→3648 字节），未改变门禁；固定 8×4×3 真实复测方案已冻结在 [M25-REMEASURE](../evals/stage1/formal/M25-REMEASURE.md)，模型/强度/额度/Agy 使用范围待宿主确认，确认前仍维持 No-Go。
+
 ## Pilot 记录（2026-12-13）
 
 这是原设计阶段的**缩减 pilot**：3 个任务 × 4 组（A brief / B context / C context+Gate 0 / D context+Gate 0+Verifier），每组 1 次，共 12 次。模型 DeepSeek Flash，隐藏断言在独立目录执行，不暴露给 worker。
