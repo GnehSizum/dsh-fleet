@@ -103,7 +103,7 @@ it('probes Antigravity version and ACP help, failing closed when stdio capabilit
   const script = (help: string) => `#!${process.execPath}
     const argv = process.argv.slice(2)
     if (argv[0] === '--version') { console.log('1.5.31'); process.exit(0) }
-    if (argv[0] === 'acp' && argv[1] === '--help') { console.log(${JSON.stringify(help)}); process.exit(0) }
+    if (argv[0] === 'acp' && argv[1] === '--help') { console.error(${JSON.stringify(help)}); process.exit(0) }
     process.exit(3)
   `
   await writeFile(join(dir, 'agy'), script('--stdio'), { mode: 0o700 })

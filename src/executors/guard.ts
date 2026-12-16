@@ -168,12 +168,14 @@ export async function probeAgyGuard(env: NodeJS.ProcessEnv = process.env, run: R
   }
   const options = { timeout: probeTimeoutMs, maxBuffer: probeMaxBuffer, env, encoding: 'utf8' as const }
   try {
-    const [{ stdout: versionOutput }, { stdout: helpOutput }] = await Promise.all([
+    const [{ stdout: versionOutput }, { stdout: helpOutput, stderr: helpError }] = await Promise.all([
       run(executable, ['--version'], options),
       run(executable, ['acp', '--help'], options),
     ])
     const version = versionOutput.trim().split(/\r?\n/, 1)[0].slice(0, 160)
-    if (!version || !helpOutput.includes('--stdio')) throw new Error('ACP capability missing')
+    // Go flag usage is printed to stderr; accept either stream from the CLI.
+    const help = `${helpOutput}\n${helpError ?? ''}`
+    if (!version || !help.includes('--stdio')) throw new Error('ACP capability missing')
     return { ok: true, version }
   } catch (error) {
     const detail = error instanceof Error ? redact(error.message).slice(0, 300) : 'probe failed'

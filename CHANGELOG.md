@@ -16,6 +16,7 @@
 ### Fixed
 
 - L3 reviewer 在状态目录变更后不再因遗留 `fleet-reviewer` 会话绑定旧 review 目录而不可用；检测到目录冲突时回退到按 `<stateDir>/review` 路径哈希隔离的会话 ID，并记录不可用原因。
+- Agy ACP 能力探测同时读取 stdout 与 stderr，兼容 `agy acp --help` 输出到 stderr 的行为，避免误判 `nested_guard_unavailable`。
 
 ### Docs
 
