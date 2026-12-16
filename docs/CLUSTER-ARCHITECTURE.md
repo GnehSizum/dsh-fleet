@@ -1,6 +1,6 @@
 # dsh-fleet 集群协作架构设计：1 + 1 + N + 3 Gates
 
-> 状态：架构基线，Stage 0 已冻结（2026-12-13）；进度口径更新于 2026-12-16，基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2；M1、M2 已实现并验证，下一步为 M2.5。
+> 状态：架构基线，Stage 0 已冻结（2026-12-13）；进度口径更新于 2026-12-16，基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2；M1、M2、M2.5 已实现并验证；M2.5 宿主决议为 No-Go，不进入 M3/M4。
 > 参与讨论：DeepSeek 主循环（本文综合）、Codex 工单 `2d582e66…`、Agy 工单 `09ba89a3…`。
 > 本文定义架构与原则；当前实施路线、完成度和退出条件统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
 >
@@ -246,7 +246,7 @@ Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acc
 
 1. **M1 P0.5 执行器收口**：三层默认关闸、`idleTimeoutMs` / `maxDurationMs` 有效进展超时治理、进程组回收、文档口径修正。
 2. **M2 Gate 0/1 与并发保护（已完成）**：仓库级 `ownedPaths` 原子预留与租约、共享配置互斥与并发边界、增量反作弊分级、跨 provider/model family 异构 Verifier、固定评测离线回放验证。
-3. **M2.5 成本归因与 Go/No-Go**：分项归因与轻量降本；保留原 1.5× 目标，质量无退化且宿主批准成本口径后才进入 M3。
+3. **M2.5 成本归因与 Go/No-Go（已完成，决议 No-Go）**：分项归因与轻量降本已落地；保留原 1.5× 目标，当前 D/C 为 1.92× 耗时、2.09× token，宿主判定 No-Go，不进入 M3/M4。
 4. **M3 Phase 1A 团队状态基础**：极简状态机、`teamId`/`taskKey`、单文件原子 ledger、`fleet_wait`、取消传播、宿主重启对账；默认关闭并兼容旧接口。
 5. **M4 Phase 1B 受限 Foreman 试点**：静态审批派发器，冻结任务/路径/执行器/预算与 `maxConcurrency ≤ 2`，首轮双并发仅限满足 M2 隔离条件的独立子目录任务。
 

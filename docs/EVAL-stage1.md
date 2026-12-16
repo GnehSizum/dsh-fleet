@@ -72,6 +72,8 @@ A、B 都经 Fleet 派发，二者的差异反映 Context Pack 的影响。C 与
 
 > **成本门禁（M2.5）**：推荐路线保留原 1.5× 成本目标。当前 D/C 为 1.92× 耗时、2.09× token，未达到原目标；因此在进入 M3/M4 前需完成 M2.5 分项归因、降本验证与宿主 Go/No-Go 裁决。质量评测 `ready: true` 不能替代成本门禁；调整成本口径须留痕并保留原口径对照。
 
+> **M2.5 决议（2026-12-16）**：分项归因与离线输入精简已落地，详见 [M25-COST](../evals/stage1/formal/M25-COST.md)。宿主维持原 1.5× 成本目标并签字 **No-Go**，不进入 M3/M4；后续真实配对复测或口径调整需新的宿主批准。
+
 ## Pilot 记录（2026-12-13）
 
 这是原设计阶段的**缩减 pilot**：3 个任务 × 4 组（A brief / B context / C context+Gate 0 / D context+Gate 0+Verifier），每组 1 次，共 12 次。模型 DeepSeek Flash，隐藏断言在独立目录执行，不暴露给 worker。

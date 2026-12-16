@@ -1,6 +1,6 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2 已实现并验证（2026-12-16），下一步为 M2.5。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5 已实现并验证（2026-12-16）；M2.5 宿主 Go/No-Go 决议为 **No-Go**，不进入 M3/M4。
 > 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
 > 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](EVAL-stage1.md)。
@@ -56,7 +56,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 退出条件：路径重叠、父子目录、符号链接、并发竞争与租约回收测试通过；双并发准入与串行回退测试通过；反作弊对抗集与合法重构对照通过；异构身份未知/同家族正确阻断；固定评测完成且不削弱既有质量门槛。
 
-### M2.5｜成本归因与 Go/No-Go
+### M2.5｜成本归因与 Go/No-Go（已完成 2026-12-16，决议 No-Go）
 
 **目标**：在进入多数任务编排前证明成本可接受。
 
@@ -68,6 +68,8 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - 保留原 1.5× 目标作为默认口径，耗时和 token 分别评估；当前 1.92× / 2.09× 下，若 C 不变需降低约 21.9% 耗时和 28.2% token。由宿主在质量不退化且满足其批准口径后形成可审计 Go/No-Go 决议；口径变更须留痕并保留原口径对照。
 
 退出条件：分项归因与降本前后同条件对比完成，质量无退化，宿主明确维持或重定义成本口径并签字；通过前不得进入 M3/M4。
+
+实现与决议：追加 SQLite v14 成本归因事件，按工单/代次/run/`requestId`/阶段记录 builder、retry/fallback、evidence、verifier、review/notification 的耗时、输入输出 token、失败消耗、缓存命中与字节数，并保持 `run_usage` 与回放去重；低风险降本实现 Context Pack 精简（固定样例 447→368 字节）、Verifier 精简/diff-only 输入（纯文档 6881→3767、源码 6878→6478 字节）及按 `docs/tests/source/config/mixed` 的安全分层输入，未绕过任何校验。固定基线脚本显示 D/C 耗时 1.92×、token 2.09×，未达 1.5×；本轮未重跑 96 次真实配对。宿主选择维持 1.5× 目标并判定 **No-Go**，详见 [M25-COST](../evals/stage1/formal/M25-COST.md)；不进入 M3/M4，后续真实复测或口径调整需新的宿主批准。
 
 ### M3｜Phase 1A 团队状态基础
 
