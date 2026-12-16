@@ -37,6 +37,7 @@
 - 新增 `evals/stage1/formal/M25-REMEASURE.md`、`m25-manifest.mjs` 与 `M25-BATCH-MANIFEST.json`：记录宿主批准的冻结模型/强度、Agy 禁用、放宽容度（单次 45 分钟/20 万 token，整批 1200 万 token/36 小时）和 96 个固定样本顺序。
 - M2.5 复测执行器首发联调修复后按宿主授权修订为第 2 版冻结：被测提交 `b563aee`、单次 45 分钟/60 万 token、整批 3000 万 token/36 小时；原锁定校准批次保留，新批次 `M25-B-v1-rev2` 保持 96 顺序不变。
 - M2.5 第 2 版固定配对复测完成 96/96：D 组 24/24 最终成功、24/24 首轮检出、0/24 误通过；D/C 耗时 2.71× 未达 1.5×，token 因 C 组 1 个样本遥测缺测无法正式判定（已知比值 2.48×）；记录结果并维持 No-Go，不进入 M3/M4。
+- M4-A/B 受限 Foreman 试点完成：静态审批 DAG、冻结任务/路径/执行器/预算与并发上限 2、双并发准入/串行回退与失败止损、统一隔离组合快照集成验证、`fleet_team_report` 与串行/双并发离线对照；默认关闭、Agy 禁用，真实成本复测按宿主决议暂缓；验证见 [M4-PILOT-REPORT](docs/M4-PILOT-REPORT.md)。
 - 宿主决议成本门禁暂缓、功能优先：保留原 No-Go 与 1.5× 口径，进入 M3/M4 架构实现（新功能默认关闭、M4 并发上限 2、Agy 禁用、成本归因保留）。
 - M3-A 团队状态基础：新增默认关闭的 `team` 配置（`maxConcurrency` 硬上限 2）、七状态状态机与合法转换、`(teamId, taskKey)` 与唯一 `requestId` 1:N 重试历史/成本汇总、单写者单文件原子 ledger（锁、临时文件/fsync/rename/目录 fsync、残余恢复、损坏拒绝）；保持旧单票接口与工具兼容。
 - M2.5-B 更新 [R3 离线字节测量](evals/stage1/formal/M25-COST.md)，冻结 [8×4×3 真实配对复测方案](evals/stage1/formal/M25-REMEASURE.md)。未启动真实复测，宿主 No-Go 决议不变。
