@@ -6,6 +6,7 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { redact } from '../app/redact.ts'
+import { coversPath, isSharedConfig, normalizeOwnedPath } from './path-leases.ts'
 
 const exec = promisify(execFile)
 const maxPatch = 64 * 1024
@@ -49,12 +50,15 @@ function newFilePatch(path: string, mode: number, data: Buffer) {
     (text.endsWith('\n') ? '' : '\\ No newline at end of file\n')
 }
 
-export function checkScope(files: string[], ownedPaths: string[] = []) {
-  const prefixes = ownedPaths.map(path => path.replace(/\/$/, ''))
-  const unowned = prefixes.length ? files.filter(file =>
-    !prefixes.some(prefix => file === prefix || file.startsWith(prefix + '/'))).map(redact) : []
+export function checkScope(files: string[], ownedPaths: string[] = [], added?: ReadonlySet<string>) {
+  const prefixes = ownedPaths.map(normalizeOwnedPath)
+  const unowned = files.filter(file => {
+    // A new manifest wasn't visible to the pre-dispatch directory scan.
+    if (isSharedConfig(file) && added?.has(file)) return !prefixes.includes(file)
+    return prefixes.length ? !prefixes.some(prefix => coversPath(prefix, file)) : isSharedConfig(file)
+  }).map(redact)
   return {
-    status: !prefixes.length ? 'skipped' : unowned.length ? 'failed' : 'passed',
+    status: unowned.length ? 'failed' : prefixes.length ? 'passed' : 'skipped',
     unowned, violations: unowned.map(path => ({ path, code: 'unowned_path' })),
   }
 }
@@ -69,6 +73,7 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   const ranges = [[baseCommit, head], ['--cached', head], []]
   const hash = createHash('sha256').update(head)
   const files = new Set<string>()
+  const added = new Set<string>()
   for (const range of ranges) {
     const raw = await run(...diff, '--raw', '--no-abbrev', '-z', ...range, '--')
     hash.update(JSON.stringify(raw))
@@ -77,11 +82,15 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
       if (!/^:(?:100[0-7]{3}|000000) (?:100[0-7]{3}|000000) [a-f0-9]+ [a-f0-9]+ [AMD]$/.test(parts[i])) {
         throw new Error('证据包含符号链接、子模块或未合并文件，拒绝读取')
       }
+      if (parts[i].endsWith(' A')) added.add(parts[i + 1])
       files.add(parts[i + 1])
     }
   }
   const others = new Set((await run('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean))
-  for (const path of others) files.add(path)
+  for (const path of others) {
+    added.add(path)
+    files.add(path)
+  }
   if (files.size > 500) throw new Error('证据超过 500 个变更文件，请缩小变更范围')
   const root = await realpath(dir)
   let size = 0
@@ -124,6 +133,6 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   if ((await run('rev-parse', '--verify', 'HEAD')).trim() !== head) throw new Error('取证期间 HEAD 变化')
   const safe = Buffer.from(redact(patch))
   const truncated = safe.length > maxPatch || /^Binary files .*differ$/m.test(patch)
-  return { head, files: [...files].map(redact), scope: checkScope([...files], ownedPaths), fingerprint: hash.digest('hex'), truncated,
+  return { head, files: [...files].map(redact), scope: checkScope([...files], ownedPaths, added), fingerprint: hash.digest('hex'), truncated,
     patch: safe.subarray(0, maxPatch).toString().replace(/\uFFFD$/, '') }
 }

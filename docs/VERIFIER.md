@@ -2,7 +2,7 @@
 
 普通根会话可以调用 `fleet_verify` 委托本地 DSH 子会话独立验收，也可以用 `fleet_evidence` 取证后自行调用 `fleet_review`。这三个工具均不挂载到 worker、普通子会话和工具权限裁决会话。`fleet_verify` 仅处理当前根会话发起的工单。手动取证和审查默认限当前会话，跨会话管理须显式设置 `global: true`。
 
-> 本文描述当前已实现的 Gate 0/1 行为。M2 计划中的派工前 `ownedPaths` 原子预留与租约、同 worktree 并发边界、增量反作弊扫描和跨 provider/model family 异构模型强制尚未实现，概览见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
+> 本文描述当前已实现的 Gate 0/1 行为。M2-A 已实现派工前 `ownedPaths` 独占租约与共享配置互斥。M2 计划中的同 worktree 并发边界、增量反作弊扫描和跨 provider/model family 异构模型强制尚未实现，概览见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
 
 返工遇到待答问题时，只有发起工单的根会话能通过 `fleet_answer` 转交用户明确给出的答案。授权由用户决定，worker 和 Verifier 均不能自行授权。
 
@@ -68,11 +68,21 @@ review:
 
 各字段均可省略。只填写单行摘要，通常每项最多 500 字符，每组最多 20 项，决策最多 12 条。`nonGoals` 用于说明本次不做的事，最多 20 项，每项最多 500 字符。整个 `[上下文]` 段渲染后最多 6000 字符。超限时精简内容再提交。禁止粘贴会话原文、工具输出或凭据。自动脱敏只能识别常见格式。
 
-### 写后范围检查
+### 路径租约和范围检查
 
-`ownedPaths` 最多 50 项，每项最多 300 字符。填写仓库相对路径，用 `/` 分段，不接受绝对路径、盘符、反斜杠、控制字符或 `..` 路径段。**只用于范围检查，不授予写权限。** `files` 仍只提供参考，`nonGoals` 由审查者判断。派工前的路径预留、并发交集检查与租约回收属于 M2 计划，当前尚未实现。
+`context.ownedPaths` 最多 50 项，每项最多 300 字符。填写仓库相对路径，用 `/` 分段，不接受绝对路径、盘符、反斜杠、控制字符或 `..` 路径段。路径声明不授予写权限。`files` 仅提供参考，`nonGoals` 由审查者判断。
 
-取证按 Git 实际变更检查新增、修改、删除和未忽略的未跟踪文件。重命名按删除和新增分别检查。路径区分大小写，匹配完整路径或目录内文件，`src` 和 `src/` 均覆盖 `src/a.ts`，不覆盖 `src-old/a.ts`。未填写或列表为空时 `scope.status` 为 `skipped`。否则返回 `passed` 或 `failed`，`scope.unowned` 列出越界路径，`scope.violations` 给出每项路径和错误码。派工前的并发路径交集检查留到 team 阶段。
+同一 Fleet 数据库内，调度器按仓库真实路径分组，在占槽和启动运行前一次性申请全部路径。去掉开头的 `./` 和尾斜杠，解析已有前缀中的符号链接。越出仓库或无法解析的链接会阻止派工。相同、父子或指向同一目标的路径串行执行。`src` 覆盖 `src/a.ts`，不覆盖 `src-old/a.ts`。未指定路径或列表为空时独占整仓。
+
+以下配置在任意目录下默认只读。明确声明文件或声明包含已有配置的目录时，工单独占整仓。新增配置须在 `ownedPaths` 中列出具体文件，以便派工前识别。
+
+- `package.json`、`pnpm-workspace.yaml`
+- `package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`
+- `tsconfig.json`、`tsconfig.*.json`
+
+租约默认有效期 120 秒，每 40 秒续租。自动重试退避和执行器降级期间保留租约。取消或关闭时等待执行器停止再释放。宿主恢复时，未确认结束的运行即使已过期仍保留路径，确认退出后才允许重排。
+
+取证按 Git 实际变更检查新增、修改、删除和未忽略的未跟踪文件。重命名按删除和新增分别检查。越界或未授权修改共享配置时，`scope.status` 为 `failed`，`scope.unowned` 和 `scope.violations` 给出路径和错误码，审查拒绝通过。其余情况有声明时为 `passed`，无声明时为 `skipped`。
 
 ### Gate 0 宿主验证
 

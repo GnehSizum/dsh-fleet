@@ -11,6 +11,7 @@ import { describeInvalidReport } from '../reports/parse.ts'
 import type { Report } from '../reports/schema.ts'
 import type { ExecutionRun, ResultReport, RunIdentity, Ticket, TicketStore } from '../store/db.ts'
 import type { CancelRequest } from '../ticket-input.ts'
+import { repositoryRoot } from '../worktree/path-leases.ts'
 import type { FleetLimits } from './control.ts'
 import { IdleMonitor } from './idle-monitor.ts'
 import type { createModelCatalog } from './model-catalog.ts'
@@ -27,6 +28,7 @@ type Catalog = ReturnType<typeof createModelCatalog>
 interface Options {
   maxConcurrent: number
   repoConcurrency?: number
+  pathLeaseTtlMs?: number
   pools?: Readonly<Record<AgentKind, number>>
   fallback?: DeploymentConfig['fallback']
   budget?: DeploymentConfig['budget']
@@ -75,6 +77,7 @@ function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
 
 interface Job {
   ticket: Ticket
+  repo: string
   continuation?: ReturnType<TicketStore['continuationForTicket']>
   attempt: number
   runId?: string
@@ -82,6 +85,7 @@ interface Job {
   cancellation?: ProcessStop
   cancelId?: string
   slot?: AgentKind
+  lease?: { tokens: string[]; timer: NodeJS.Timeout }
   backoffCode?: string
   timeout?: { kind: 'idle' | 'duration'; timeoutMs: number; at: number }
   budgets?: { maxDurationMs: number; idleTimeoutMs?: number }
@@ -110,6 +114,8 @@ export class Scheduler {
   // Insertion order tracks repository turns, values count held slots.
   private readonly activeByRepo = new Map<string, number>()
   private lastRepo?: string
+  private readonly pathLeaseTtlMs: number
+  private leaseWake?: NodeJS.Timeout
   private limits: FleetLimits = { maxConcurrent: 1, pools: { ...defaultPools } }
   private active = 0
   private closed = false
@@ -120,6 +126,8 @@ export class Scheduler {
     private readonly adapters: ReadonlyMap<AgentKind, AgentAdapter>,
     private readonly options: Options,
   ) {
+    this.pathLeaseTtlMs = normalizeLimit(options.pathLeaseTtlMs, 120_000)
+    this.store.purgeExpiredPathLeases()
     this.store.setSetting('fleet.host', executionHostId)
     this.setLimits(options)
   }
@@ -155,6 +163,10 @@ export class Scheduler {
       } catch (error) {
         this.recordRecoveryError(ticket, error)
       }
+    }
+    if (!signal.aborted) {
+      this.store.purgeExpiredPathLeases()
+      this.pump()
     }
     // Mount loads the persisted queue once both recovery passes have finished.
     return count
@@ -320,7 +332,7 @@ export class Scheduler {
     if (ticket.state !== 'queued') return Promise.reject(new Error(`Ticket ${ticket.id} is not queued`))
     const { promise, resolve, reject } = Promise.withResolvers<RunResult>()
     const continuation = this.store.continuationForTicket(ticket)
-    const job: Job = { ticket, continuation, attempt: ticket.attempts, controller: new AbortController(), promise, resolve, reject }
+    const job: Job = { ticket, repo: ticket.repo, continuation, attempt: ticket.attempts, controller: new AbortController(), promise, resolve, reject }
     const currentScope = this.writeScope(ticket.fallbackFrom ?? ticket.kind, ticket.mode)
     const blocked = !ticket.writeScope && this.writeScope('codex') === 'read-only'
       ? '旧工单未记录写权限，当前配置要求只读，无法安全恢复'
@@ -348,6 +360,14 @@ export class Scheduler {
     if (!this.paused && this.isCircuitOpen(ticket.kind)) {
       this.settle(job, circuitFailure(ticket.kind))
       return promise
+    }
+    if (this.options.repoConcurrency) {
+      try {
+        job.repo = repositoryRoot(ticket.repo)
+      } catch (error) {
+        this.settle(job, failure('path_lease_error', String(error)))
+        return promise
+      }
     }
     this.queueJob(job)
     this.jobs.set(ticket.id, job)
@@ -405,9 +425,10 @@ export class Scheduler {
 
   async close(): Promise<void> {
     this.closed = true
+    clearTimeout(this.leaseWake)
     for (const { job, resume } of this.queue.splice(0)) {
       if (resume) continue // Retries already hold a run and follow running-job cancellation.
-      this.jobs.delete(job.ticket.id)
+      this.finishJob(job)
       job.resolve(failure('scheduler_closed', 'Plugin shutting down; ticket remains queued'))
     }
     this.shutdown.abort()
@@ -432,16 +453,47 @@ export class Scheduler {
     return Promise.race([pending, waitForRetry(1_000, signal)]).finally(() => stop.abort())
   }
 
-  private nextDispatch(): number {
+  private acquireLease(job: Job): boolean {
+    if (job.lease) return true // Retries and executor handoffs retain the same reservation.
+    const tokens = this.store.acquirePathLeases(job.ticket.id, this.pathLeaseTtlMs)
+    if (!tokens) return false
+    const timer = setInterval(() => {
+      try {
+        if (this.store.renewPathLease(tokens, this.pathLeaseTtlMs)) return
+        throw new Error('路径租约已失效')
+      } catch (error) {
+        this.options.onTicketError?.(job.ticket.id, 'renew path lease', error)
+        job.controller.abort(new ProcessStop('policy_violation', '无法续订路径租约，已停止执行'))
+      }
+    }, Math.max(1, Math.floor(this.pathLeaseTtlMs / 3)))
+    timer.unref()
+    job.lease = { tokens, timer }
+    return true
+  }
+
+  private finishJob(job: Job): void {
+    this.jobs.delete(job.ticket.id)
+    if (!job.lease) return
+    clearInterval(job.lease.timer)
+    try {
+      this.store.releasePathLease(job.lease.tokens)
+    } catch (error) {
+      this.options.onTicketError?.(job.ticket.id, 'release path lease', error)
+    }
+    job.lease = undefined
+  }
+
+  private nextDispatch(skipped: Set<Dispatch>): number {
     const available = ({ job: { slot, ticket: { kind } }, catalog }: Dispatch) =>
       catalog !== 'pending' && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind]
     const limit = this.options.repoConcurrency
-    if (!limit) return this.queue.findIndex(available)
+    if (!limit) return this.queue.findIndex(entry => !skipped.has(entry) && available(entry))
 
-    // Only the head may start, even if a later job uses a different pool.
+    // Preserve pool FIFO within a repository, except for entries waiting on paths.
     const heads = new Map<string, number>()
-    this.queue.forEach(({ job: { ticket: { repo } } }, index) => {
-      if (!heads.has(repo)) heads.set(repo, index)
+    this.queue.forEach((entry, index) => {
+      const { repo } = entry.job
+      if (!skipped.has(entry) && !heads.has(repo)) heads.set(repo, index)
       if (!this.activeByRepo.has(repo)) this.activeByRepo.set(repo, 0)
     })
     // Rotate after admitting arrivals since the previous dispatch, including with one global slot.
@@ -460,12 +512,21 @@ export class Scheduler {
   }
 
   private pump(): void {
+    clearTimeout(this.leaseWake)
+    const skipped = new Set<Dispatch>()
     while (!this.closed && !this.paused && this.active < this.limits.maxConcurrent) {
-      const index = this.nextDispatch()
-      if (index < 0) return
+      const index = this.nextDispatch(skipped)
+      if (index < 0) {
+        // A lease from another host can expire or be released without a local slot event.
+        if (skipped.size) {
+          this.leaseWake = setTimeout(() => this.pump(), Math.min(this.pathLeaseTtlMs, 1_000))
+          this.leaseWake.unref()
+        }
+        return
+      }
       const entry = this.queue[index]
       const { job, resume } = entry
-      const { kind, repo } = job.ticket
+      const { repo, ticket: { kind } } = job
       const settings = this.options.defaults.get(kind)
       if (!resume && !entry.catalog && kind !== 'agy' && this.options.modelCatalog && settings) {
         // Leave the slot available to unrelated jobs while the first lookup is pending.
@@ -478,6 +539,17 @@ export class Scheduler {
           })
           continue
         }
+        entry.catalog = 'ready'
+      }
+      try {
+        if (!this.acquireLease(job)) {
+          skipped.add(entry)
+          continue
+        }
+      } catch (error) {
+        this.queue.splice(index, 1)
+        this.settle(job, failure('path_lease_error', String(error)))
+        continue
       }
       this.queue.splice(index, 1)
       job.slot = kind
@@ -492,7 +564,7 @@ export class Scheduler {
         continue
       }
       void this.run(job).then(() => this.releaseSlot(job), (error) => {
-        this.jobs.delete(job.ticket.id)
+        this.finishJob(job)
         this.recordJobError(job, 'dispatch_error')
         job.reject(error)
         this.releaseSlot(job)
@@ -502,12 +574,12 @@ export class Scheduler {
 
   private releaseSlot(job: Job): void {
     const kind = job.slot
-    if (kind === undefined) return
+    if (kind === undefined) return this.pump() // A parked retry ended without a slot.
     job.slot = undefined
     this.active--
     this.activeByKind[kind]--
     if (this.options.repoConcurrency) {
-      const { repo } = job.ticket
+      const { repo } = job
       this.activeByRepo.set(repo, this.activeByRepo.get(repo)! - 1)
     }
     this.pump()
@@ -622,7 +694,7 @@ export class Scheduler {
       this.settle(job, invalid ?? circuitFailure(kind))
       return
     }
-    const claimed = this.store.beginRun(ticket, executionHostId)
+    const claimed = this.store.beginRun(ticket, executionHostId, job.lease!.tokens)
     if (claimed === 'busy') {
       const report = { state: 'blocked', summary: '工作树已有未确认结束的执行，待核查' } as const
       this.settle(job, { ok: true, finalText: JSON.stringify(report), report })
@@ -971,7 +1043,7 @@ export class Scheduler {
           job.controller = new AbortController()
           this.queueJob(job)
         } catch (error) {
-          this.jobs.delete(ticket.id)
+          this.finishJob(job)
           this.recordJobError(job, 'handoff_error')
           job.reject(error)
         }
@@ -990,7 +1062,7 @@ export class Scheduler {
   }
 
   private discard(job: Job, phase: string, runId?: string): void {
-    this.jobs.delete(job.ticket.id)
+    this.finishJob(job)
     if (job.cancelId) this.store.finishCancellation(job.cancelId, false)
     this.recordStale(job, phase, runId)
     job.resolve(failure('stale_result', 'Execution generation changed'))
@@ -998,7 +1070,6 @@ export class Scheduler {
 
   private settle(job: Job, result: RunResult, artifacts?: Report['artifacts']): void {
     const { id } = job.ticket
-    this.jobs.delete(id)
     let queuedRun: RunIdentity | undefined
     const finish = (state: Parameters<TicketStore['finishRun']>[1], report: ResultReport, detail: string) => {
       if (job.runId) return this.store.finishRun(job.runId, state, report, detail, job.cancelId)
@@ -1048,6 +1119,8 @@ export class Scheduler {
     } catch (error) {
       this.recordJobError(job, 'settlement_error', queuedRun)
       job.reject(error)
+    } finally {
+      this.finishJob(job)
     }
   }
 

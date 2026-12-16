@@ -207,9 +207,22 @@ function addAcceptanceChecks(db: DatabaseSync): void {
   }
 }
 
+function addPathLeases(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS path_leases (
+    token TEXT PRIMARY KEY NOT NULL, repo TEXT NOT NULL,
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL, path TEXT NOT NULL,
+    acquired_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    UNIQUE (repo, path)
+  );
+  CREATE INDEX IF NOT EXISTS path_leases_ticket ON path_leases (ticket_id);
+  CREATE INDEX IF NOT EXISTS path_leases_expiry ON path_leases (expires_at)`)
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
   addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
+  addPathLeases,
 ]
 
 function version(db: DatabaseSync): number {

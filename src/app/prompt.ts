@@ -77,6 +77,7 @@ ${planReportContract}`
   return `${fallbackNote}${answerNote}${inputNote}${retryNote}[任务] ${brief}${context}
 
 [边界] ${boundary}
+共享配置默认只读。修改须由 ownedPaths 覆盖，新增须列明文件路径。
 [验证] ${verification}${teamNotes?.trim() ? `\n[团队约定] ${teamNotes}` : ''}
 
 ${reportContract}${recovered ? `\n\n${recoveryNote}` : ''}`

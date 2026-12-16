@@ -103,7 +103,8 @@ it('renders custom sections in order and keeps the brief, report contract and re
     verification: { text: 'Run the targeted checks.\nRecord failures.', baseVersion: defaultVersions.verification },
     teamNotes: 'Keep the diff focused.', revision: 3,
   } })
-  expect(prompt).toBe(`[任务] ${brief}\n\n[边界] Work in ${cwd}.\n[验证] Run the targeted checks.\nRecord failures.\n` +
+  expect(prompt).toBe(`[任务] ${brief}\n\n[边界] Work in ${cwd}.\n` +
+    `共享配置默认只读。修改须由 ownedPaths 覆盖，新增须列明文件路径。\n[验证] Run the targeted checks.\nRecord failures.\n` +
     `[团队约定] Keep the diff focused.\n\n${reportContract}\n\n${recoveryNote}`)
   expect(metadata).toMatchObject({ promptRevision: 3, overrides: ['boundary', 'verification', 'team'] })
 })

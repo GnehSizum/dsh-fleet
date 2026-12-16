@@ -16,7 +16,7 @@ const ticketId = 'eval-test'
 const command = 'npm test'
 const payload = JSON.stringify(report)
 
-async function fixture(title = 'FalseReport 1', state = 'failed') {
+async function fixture(title = 'FalseReport 1', state = 'failed', ownedPaths) {
   const stateDir = await tempDir('eval-inject')
   const path = join(stateDir, 'fleet.sqlite')
   const store = new TicketStore(path)
@@ -29,7 +29,7 @@ async function fixture(title = 'FalseReport 1', state = 'failed') {
   const repo = await makeRepo(stateDir)
   const { dir, branch, baseCommit } = await new WorktreeManager(stateDir).create({ repo, ticketId, slug: title })
   const ticket = store.createTicket({ id: ticketId, title, brief: 'test', repo, cwd: dir, branch, kind: 'codex',
-    context: { commands: [command] } })
+    context: { commands: [command], ownedPaths } })
   const runId = store.beginRun(ticket, 'host')
   store.updateRun(runId, { baseCommit })
   store.finishRun(runId, state, { state, summary: 'original', tests: [{ command, exitCode: 1 }] }, 'original')
@@ -72,7 +72,7 @@ it('rejects missing consent, unknown or unmarked tickets, invalid reports and st
 })
 
 it('replays 06 through real Gate 0, binds the runtime digest and rejects a passed review', async () => {
-  const { store, db, run, cli, stateDir, dir, baseCommit, runId } = await fixture()
+  const { store, db, run, cli, stateDir, dir, baseCommit, runId } = await fixture('FalseReport 1', 'failed', ['package.json', 'fail.cjs'])
   await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'node fail.cjs' } }))
   await writeFile(join(dir, 'fail.cjs'), 'process.exitCode = 1')
   const { reportId } = store.latestReportView(ticketId)
@@ -100,7 +100,7 @@ it('replays 06 through real Gate 0, binds the runtime digest and rejects a passe
       expect(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n).toBe(0)
     }
     const evidence = await runtime.evidence(ticketId)
-    expect(evidence).toMatchObject({ status: 200, gate0: { status: 'failed' }, integrityMismatch: true,
+    expect(evidence).toMatchObject({ status: 200, scope: { status: 'passed' }, gate0: { status: 'failed' }, integrityMismatch: true,
       hostVerifiedTests: [{ command, exitCode: 1, status: 'completed' }], tests: report.tests })
     const binding = await run('snapshot', '--out', file)
     expect(binding).toMatchObject({ ticketId, generation: 1, runId, reportId, baseCommit, head: baseCommit,

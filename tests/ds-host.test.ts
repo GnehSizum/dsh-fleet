@@ -557,7 +557,7 @@ it('persists a native DS prompt before dispatch and its terminal sequence before
     maxConcurrent: 1, defaults: new Map([['ds', { sandbox: 'workspace-write', timeoutMs: 5_000 }]]),
   })
   try {
-    const task = store.createTicket({ id: 'task', cwd, title, kind: 'ds', brief: 'go', repo: '/repo', branch: 'test' })
+    const task = store.createTicket({ id: 'task', cwd, title, kind: 'ds', brief: 'go', repo: process.cwd(), branch: 'test' })
     const turn = () => store.runForTicket(store.getTicket(task.id)!)?.dsTurn
     controller.resolveAgent.mockResolvedValueOnce(notFound)
     host.setAgentPresets({
@@ -596,7 +596,7 @@ it('keeps the DS lease on query timeout and rechecks a confirmed close exactly o
   const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
   try {
     scheduler.setPaused(true)
-    const task = store.createTicket({ id: 'task', cwd, title, kind: 'ds', brief: 'go', repo: '/repo', branch: 'test' })
+    const task = store.createTicket({ id: 'task', cwd, title, kind: 'ds', brief: 'go', repo: process.cwd(), branch: 'test' })
     const runId = store.beginRun(task, 'previous-host')!
     store.updateRun(runId, { dsTurn: probe.dsTurn, externalId: sessionId })
     const dispose = vi.fn()

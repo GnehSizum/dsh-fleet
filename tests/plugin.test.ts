@@ -626,7 +626,9 @@ it('reads saved overrides on the next launch without changing an active run', as
     await vi.waitFor(() => expect(execution.detail(next)?.ticket.state).toBe('ready'))
     const { cwd, prompt } = start.mock.calls[1][0]
     expect(start.mock.calls[1][0]).toMatchObject({ model: 'ticket-model', effort: 'low' })
-    expect(prompt).toBe(`[任务] Next\n\n[边界] Only edit ${cwd}.\n[验证] Use pnpm check.\n[团队约定] Record the test result.\n\n${reportContract}`)
+    expect(prompt).toBe(`[任务] Next\n\n[边界] Only edit ${cwd}.\n` +
+      `共享配置默认只读。修改须由 ownedPaths 覆盖，新增须列明文件路径。\n` +
+      `[验证] Use pnpm check.\n[团队约定] Record the test result.\n\n${reportContract}`)
     const metadata = { promptVersion: expect.not.stringMatching(templateVersion), promptRevision: 1, overrides: ['boundary', 'verification', 'team'] }
     expect(execution.detail(next)).toMatchObject(metadata)
     const resolved = { model: 'ticket-model', effort: 'low', modelSource: 'ticket', effortSource: 'panel' }
@@ -1604,6 +1606,17 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     expect(start.mock.calls[0][0].prompt).not.toContain('fixture-marker')
     expect(ticket.context?.decisions?.[0].reason).toBe('token=[REDACTED]')
     await expect(other.call('fleet_evidence', { ticketId })).rejects.toThrow('不属于当前会话')
+    const config = join(ticket.cwd, 'package.json')
+    await writeFile(config, '{}')
+    const unauthorized = await runtime.evidence(ticketId)
+    if (unauthorized.status !== 200) throw new Error(unauthorized.error)
+    expect(unauthorized.scope).toMatchObject({ status: 'failed', unowned: ['package.json'] })
+    expect(await runtime.review({
+      ticketId, requestId: 'shared-config', expectedGeneration: 1, expectedRunId: unauthorized.runId,
+      expectedReportId: unauthorized.reportId, expectedEvidenceDigest: unauthorized.evidenceDigest,
+      verdict: 'passed', findings: [], summary: 'OK',
+    }, root.agent.id)).toMatchObject({ status: 409, code: 'scope_violation' })
+    await rm(config)
     const file = join(ticket.cwd, 'new.txt')
     const content = 'password=fixture-marker\n' + '界'.repeat(24_000)
     await writeFile(file, content + 'x')

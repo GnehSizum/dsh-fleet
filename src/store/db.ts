@@ -14,6 +14,7 @@ import type { RetryModel } from '../app/model-settings.ts'
 import type { PromptMetadata } from '../app/prompt.ts'
 import { reportSchema, type Report, type Usage } from '../reports/schema.ts'
 import { maxBatchReadSize, type AppendInputRequest, type CancelRequest, type ExpectedRun, type RetryRequest } from '../ticket-input.ts'
+import { pathLeaseScopes, pathsConflict } from '../worktree/path-leases.ts'
 import { migrateDatabase } from './schema.ts'
 
 const ticketStates = ['queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done'] as const
@@ -80,6 +81,17 @@ export interface RunPermissions {
   codexMode?: 'auto-review' | 'explicit' | 'resume'
   temporaryRoots: readonly string[] | null
   judgeRevision: number
+}
+
+export interface PathLease {
+  token: string
+  repo: string
+  ticketId: string
+  runId: string | null
+  path: string
+  acquiredAt: number
+  renewedAt: number
+  expiresAt: number
 }
 
 export interface ExecutionRun extends ExecutionConfig {
@@ -709,6 +721,64 @@ export class TicketStore {
     })
   }
 
+  listPathLeases(repo?: string): PathLease[] {
+    const query = `SELECT token, repo, ticket_id AS ticketId, run_id AS runId, path,
+      acquired_at AS acquiredAt, renewed_at AS renewedAt, expires_at AS expiresAt FROM path_leases`
+    return (repo === undefined ? this.db.prepare(query).all() :
+      this.db.prepare(query + ' WHERE repo = ?').all(repo)) as unknown as PathLease[]
+  }
+
+  purgeExpiredPathLeases(now = Date.now()): number {
+    // A stopped heartbeat is not proof of process exit, even for a blocked ticket.
+    return Number(this.db.prepare(`DELETE FROM path_leases WHERE expires_at <= ? AND NOT EXISTS (
+      SELECT 1 FROM runs WHERE ticket_id = path_leases.ticket_id AND finished_at IS NULL
+    )`).run(now).changes)
+  }
+
+  acquirePathLeases(ticketId: string, ttlMs: number): string[] | undefined {
+    // Resolve the immutable ticket context before taking the SQLite write lock.
+    const ticket = this.requireTicket(ticketId)
+    const { repo, paths } = pathLeaseScopes(ticket.repo, ticket.context?.ownedPaths)
+    return this.write(() => {
+      const now = Date.now()
+      this.purgeExpiredPathLeases(now)
+      const held = this.listPathLeases(repo)
+      const conflicts = held.filter(lease => paths.some(path => pathsConflict(lease.path, path)))
+      if (conflicts.length) {
+        // A crash after handoff leaves a reserved generation with no executor. Only that
+        // generation may take over its expired reservation, fencing out the old scheduler.
+        const pending = this.pendingRun(ticket)
+        if (!pending || conflicts.length !== paths.length || this.hasRunInWorktree(ticket) ||
+            conflicts.some(lease => lease.runId !== pending.runId || lease.expiresAt > now || !paths.includes(lease.path))) return
+        const rotate = this.db.prepare(`UPDATE path_leases SET token = ?, renewed_at = ?, expires_at = ? WHERE token = ?`)
+        return conflicts.map(lease => {
+          const token = randomUUID()
+          rotate.run(token, now, now + ttlMs, lease.token)
+          return token
+        })
+      }
+      const insert = this.db.prepare(`INSERT INTO path_leases
+        (token, repo, ticket_id, run_id, path, acquired_at, renewed_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      return paths.map(path => {
+        const token = randomUUID()
+        insert.run(token, repo, ticketId, ticket.currentRunId ?? null, path, now, now, now + ttlMs)
+        return token
+      })
+    })
+  }
+
+  renewPathLease(tokens: string | string[], ttlMs: number): boolean {
+    const now = Date.now()
+    const result = this.db.prepare(`UPDATE path_leases SET renewed_at = ?, expires_at = ?
+      WHERE token IN (SELECT value FROM json_each(?))`).run(now, now + ttlMs, JSON.stringify(tokens))
+    return result.changes === (typeof tokens === 'string' ? 1 : tokens.length)
+  }
+
+  releasePathLease(tokens: string | string[]): boolean {
+    return !!this.db.prepare('DELETE FROM path_leases WHERE token IN (SELECT value FROM json_each(?))')
+      .run(JSON.stringify(tokens)).changes
+  }
+
   hasRunInWorktree(ticket: Ticket, cwd = ticket.cwd, exceptRunId = ''): boolean {
     // Keep the lease for alive and unverified runs, even when their ticket is blocked.
     return !!this.db.prepare(`SELECT 1 FROM runs JOIN tickets ON tickets.id = runs.ticket_id
@@ -730,6 +800,10 @@ export class TicketStore {
     const runId = this.insertRun(ticket, hostId, startedAt, generation)
     this.db.prepare('UPDATE tickets SET current_run_id = ?, generation = ? WHERE id = ?')
       .run(runId, generation, ticket.id)
+    if (ticket.currentRunId) {
+      this.db.prepare('UPDATE path_leases SET run_id = ? WHERE ticket_id = ? AND run_id = ?')
+        .run(runId, ticket.id, ticket.currentRunId)
+    }
     return runId
   }
 
@@ -743,13 +817,18 @@ export class TicketStore {
     return !ticket.currentRunId && ticket.generation > 0 ? ticket.generation : ticket.generation + 1
   }
 
-  beginRun(expected: Ticket, hostId: string): string | 'busy' | undefined {
+  beginRun(expected: Ticket, hostId: string, leaseTokens?: string[]): string | 'busy' | undefined {
     return this.write(() => {
       const ticket = this.queuedTicket(expected)
       if (!ticket || ticket.writeScope !== expected.writeScope) return
       if (this.hasRunInWorktree(ticket)) return 'busy'
       const now = Date.now()
       const runId = this.pendingRun(ticket)?.runId ?? this.bindRun(ticket, hostId, now, this.queuedGeneration(ticket))
+      if (leaseTokens) {
+        const bound = this.db.prepare(`UPDATE path_leases SET run_id = ? WHERE ticket_id = ?
+          AND token IN (SELECT value FROM json_each(?))`).run(runId, ticket.id, JSON.stringify(leaseTokens))
+        if (!leaseTokens.length || bound.changes !== leaseTokens.length) throw new Error('派工前路径租约已失效')
+      }
       this.db.prepare('UPDATE runs SET host_id = ?, started_at = ? WHERE run_id = ?').run(hostId, now, runId)
       this.saveTicket(ticket.id, { state: 'running', attempts: ticket.attempts + 1 })
       return runId
@@ -1323,6 +1402,7 @@ export class TicketStore {
       }
       const reason = '已确认上一轮执行结束，安全重排'
       this.endRun(runId, 'recovered', reason)
+      this.db.prepare('DELETE FROM path_leases WHERE ticket_id = ? AND run_id = ?').run(ticketId, runId)
       if (rechecking) {
         this.withdrawDeliveries(ticketId)
         // With no current binding, beginRun uses the reserved generation.

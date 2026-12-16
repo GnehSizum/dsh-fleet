@@ -1,4 +1,4 @@
-import { rm } from 'node:fs/promises'
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { recoveryNote, templateVersion } from '../src/app/prompt.ts'
@@ -60,6 +60,10 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
+function scopedTicket(id: string, paths = [id], kind: AgentKind = 'codex', repo = dir) {
+  return store.createTicket({ id, title: id, brief: id, kind, repo, cwd: join(dir, id), branch: id, context: { ownedPaths: paths } })
+}
+
 function ticket(id: string, kind: AgentKind = 'codex', repo = dir) {
   return store.createTicket({ id, title: id, brief: id, kind, repo, cwd: join(dir, id), branch: id })
 }
@@ -68,7 +72,7 @@ const fallback = { enabled: true, from: 'codex', to: 'agy' } as const
 
 function schedule(adapter: AgentAdapter, maxConcurrent: number, timeoutMs = 5_000, other?: AgentAdapter,
   fallbackConfig?: ConstructorParameters<typeof Scheduler>[2]['fallback'],
-  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'repoConcurrency' | 'modelCatalog' | 'modelSettings' | 'sessionModelSettings' | 'prepare' | 'quota' | 'budget'>>,
+  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'repoConcurrency' | 'pathLeaseTtlMs' | 'modelCatalog' | 'modelSettings' | 'sessionModelSettings' | 'prepare' | 'quota' | 'budget'>>,
 ): Scheduler {
   const adapters = other ? [adapter, other] : [adapter]
   return new Scheduler(store, new Map(adapters.map((entry) => [entry.kind, entry])), {
@@ -216,7 +220,8 @@ it.each([
   expect(Config({ stateDir: dir }).schedule.repoConcurrency).toBe(0)
   const adapter = new FakeAdapter()
   scheduler = schedule(adapter, 1, 5_000, undefined, undefined, Config({ stateDir: dir, schedule: { repoConcurrency } }).schedule)
-  const jobs = ['a1', 'a2', 'a3', 'b1', 'b2', 'c1'].map(id => scheduler!.enqueue(ticket(id, 'codex', '/' + id[0])))
+  for (const name of ['a', 'b', 'c']) await mkdir(join(dir, name))
+  const jobs = ['a1', 'a2', 'a3', 'b1', 'b2', 'c1'].map(id => scheduler!.enqueue(ticket(id, 'codex', join(dir, id[0]))))
   for (const id of order) {
     await vi.waitFor(() => expect([...adapter.pending.keys()]).toEqual([id]))
     adapter.ready(id)
@@ -231,12 +236,13 @@ it('enforces the repository cap across pools and keeps a blocked head ahead of i
   const agy = new FakeAdapter('agy')
   scheduler = schedule(codex, 4, 5_000, agy, undefined, { repoConcurrency: 1 })
   scheduler.setPaused(true)
+  for (const name of ['a', 'b', 'c']) await mkdir(join(dir, name))
   const jobs = [
-    scheduler.enqueue(ticket('a1', 'agy', '/a')),
-    scheduler.enqueue(ticket('a2', 'codex', '/a')),
-    scheduler.enqueue(ticket('b1', 'agy', '/b')),
-    scheduler.enqueue(ticket('b2', 'codex', '/b')),
-    scheduler.enqueue(ticket('c1', 'codex', '/c')),
+    scheduler.enqueue(ticket('a1', 'agy', join(dir, 'a'))),
+    scheduler.enqueue(ticket('a2', 'codex', join(dir, 'a'))),
+    scheduler.enqueue(ticket('b1', 'agy', join(dir, 'b'))),
+    scheduler.enqueue(ticket('b2', 'codex', join(dir, 'b'))),
+    scheduler.enqueue(ticket('c1', 'codex', join(dir, 'c'))),
   ]
   expect(scheduler.load()).toMatchObject({ active: 0, queued: 5 })
   scheduler.setPaused(false)
@@ -259,7 +265,7 @@ it('fills the configured number of slots for a single repository in FIFO order',
   const adapter = new FakeAdapter()
   scheduler = schedule(adapter, 4, 5_000, undefined, undefined, { repoConcurrency: 2 })
   scheduler.setLimits({ pools: { codex: 4 } })
-  const jobs = ['a', 'b', 'c', 'd'].map(id => scheduler!.enqueue(ticket(id)))
+  const jobs = ['a', 'b', 'c', 'd'].map(id => scheduler!.enqueue(scopedTicket(id)))
   await vi.waitFor(() => expect(adapter.order).toEqual(['a', 'b']))
   adapter.ready('b')
   await vi.waitFor(() => expect(adapter.order).toEqual(['a', 'b', 'c']))
@@ -274,7 +280,9 @@ it('fills the configured number of slots for a single repository in FIFO order',
 it('fills available slots in FIFO order, persists thread IDs and commits reports', async () => {
   const adapter = new FakeAdapter()
   scheduler = schedule(adapter, 2)
-  const jobs = ['a', 'b', 'c', 'd'].map((id) => scheduler!.enqueue(ticket(id)))
+  const ids = ['a', 'b', 'c', 'd']
+  for (const id of ids) await mkdir(join(dir, 'repo-' + id))
+  const jobs = ids.map(id => scheduler!.enqueue(ticket(id, 'codex', join(dir, 'repo-' + id))))
   await vi.waitFor(() => expect(adapter.order).toEqual(['a', 'b']))
   expect(store.getTicket('a')).toMatchObject({ state: 'running', attempts: 1, externalId: 'thread-a' })
   expect(store.getTicket('c')?.state).toBe('queued')
@@ -414,8 +422,8 @@ it('applies lower limits without interruption and fills slots as limits increase
   const codex = new FakeAdapter()
   const agy = new FakeAdapter('agy')
   scheduler = schedule(codex, 2, 5_000, agy)
-  const jobs = ['first', 'second', 'third'].map((id) => scheduler!.enqueue(ticket(id)))
-  jobs.push(scheduler.enqueue(ticket('agy', 'agy')))
+  const jobs = ['first', 'second', 'third'].map((id) => scheduler!.enqueue(scopedTicket(id)))
+  jobs.push(scheduler.enqueue(scopedTicket('agy', ['agy'], 'agy')))
   await vi.waitFor(() => expect(codex.order).toEqual(['first', 'second']))
 
   scheduler.setLimits({ maxConcurrent: 1, pools: { codex: 1 } })
@@ -453,9 +461,9 @@ it.each([1, 2])('schedules mixed pools with a global limit of %d', async (maxCon
   const agy = new FakeAdapter('agy')
   const codex = new FakeAdapter('codex')
   scheduler = schedule(agy, maxConcurrent, 5_000, codex)
-  const first = scheduler.enqueue(ticket('first', 'agy'))
-  const second = scheduler.enqueue(ticket('second', 'agy'))
-  const third = scheduler.enqueue(ticket('third'))
+  const first = scheduler.enqueue(scopedTicket('first', ['first'], 'agy'))
+  const second = scheduler.enqueue(scopedTicket('second', ['second'], 'agy'))
+  const third = scheduler.enqueue(scopedTicket('third'))
   await vi.waitFor(() => expect(agy.order).toEqual(['first']))
   if (maxConcurrent === 2) {
     await vi.waitFor(() => expect(codex.order).toEqual(['third']))
@@ -738,9 +746,9 @@ it.each([
   scheduler = schedule(adapter, maxConcurrent, 120_000, undefined, undefined, { repoConcurrency })
   scheduler.setLimits({ pools: { codex } })
   try {
-    const first = ticket('a')
+    const first = scopedTicket('a')
     const a = scheduler.enqueue(first)
-    const b = scheduler.enqueue(ticket('b'))
+    const b = scheduler.enqueue(scopedTicket('b'))
     await vi.advanceTimersByTimeAsync(0)
     expect(adapter.order).toEqual(['a'])
     const { currentRunId, generation } = store.getTicket('a')!
@@ -753,7 +761,7 @@ it.each([
     expect(store.getTicket('a')).toMatchObject({ state: 'running', currentRunId, generation, attempts: 1 })
     expect(store.getRun(currentRunId!)?.finishedAt).toBeNull()
 
-    const c = scheduler.enqueue(ticket('c'))
+    const c = scheduler.enqueue(scopedTicket('c'))
     await vi.advanceTimersByTimeAsync(1)
     expect(scheduler.load()).toMatchObject({ active: 1, byKind: { codex: 1 }, queued: 2 })
     expect(scheduler.pressure().backoff).toEqual([])
@@ -1041,8 +1049,8 @@ it('queues fallback while paused, clears the old session, then waits for an Anti
   const agy = new FakeAdapter('agy')
   const resume = vi.fn(agy.start.bind(agy))
   scheduler = schedule(codex, 2, 5_000, Object.assign(agy, { resume }), fallback)
-  const agyJob = scheduler.enqueue(ticket('occupies-agy', 'agy'))
-  const target = ticket('paused')
+  const agyJob = scheduler.enqueue(scopedTicket('occupies-agy', ['occupies-agy'], 'agy'))
+  const target = scopedTicket('paused')
   const job = scheduler.enqueue(target)
   await vi.waitFor(() => expect(store.getTicket(target.id)?.externalId).toBe(`thread-${target.id}`))
   scheduler.setPaused(true)
@@ -1529,4 +1537,225 @@ it('records guard_unavailable failures from executors', async () => {
   expect(store.listAudit('guard-unavailable', 100)).toContainEqual(expect.objectContaining({
     actor: 'scheduler', action: 'guard_unavailable',
   }))
+})
+
+it.each([0, 2])('skips a conflicting head before claiming a slot or run with repoConcurrency=%i', async repoConcurrency => {
+  const adapter = new FakeAdapter()
+  scheduler = schedule(adapter, 2, 5_000, undefined, undefined, { repoConcurrency })
+  const first = scheduler.enqueue(scopedTicket('first', ['src/a']))
+  const child = scheduler.enqueue(scopedTicket('child', ['src/a/new.ts']))
+  const sibling = scheduler.enqueue(scopedTicket('sibling', ['src/ab']))
+  await vi.waitFor(() => expect(adapter.order).toEqual(['first', 'sibling']))
+  expect(scheduler.load()).toMatchObject({ active: 2, queued: 1 })
+  expect(store.getTicket('child')).toMatchObject({ state: 'queued', currentRunId: undefined, attempts: 0, generation: 0 })
+  expect(store.listPathLeases()).toHaveLength(2)
+  adapter.ready('first')
+  await vi.waitFor(() => expect(adapter.order).toEqual(['first', 'sibling', 'child']))
+  adapter.ready('child')
+  adapter.ready('sibling')
+  expect((await Promise.all([first, child, sibling])).every(result => result.ok)).toBe(true)
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it.each([
+  { a: ['src/a'], b: ['./src/a/'] },
+  { a: ['src/a/file'], b: ['src'] },
+  { a: ['src/link-a'], b: ['src/a/new'] },
+  { a: [], b: ['src'] },
+  { a: ['src'], b: ['tsconfig.build.json'] },
+  { a: ['packages'], b: ['src'] },
+])('serializes conflicting reservations $a and $b across pools and repository aliases', async ({ a, b }) => {
+  const codex = new FakeAdapter()
+  const agy = new FakeAdapter('agy')
+  await mkdir(join(dir, 'src/a'), { recursive: true })
+  await symlink('a', join(dir, 'src/link-a'))
+  await symlink('.', join(dir, 'repo-alias'))
+  await mkdir(join(dir, 'packages/lib'), { recursive: true })
+  await writeFile(join(dir, 'packages/lib/package.json'), '{}')
+  scheduler = schedule(codex, 2, 5_000, agy)
+  const first = scheduler.enqueue(scopedTicket('first', a))
+  const next = scheduler.enqueue(scopedTicket('next', b, 'agy', join(dir, 'repo-alias')))
+  await vi.waitFor(() => expect(codex.order).toEqual(['first']))
+  expect(agy.order).toEqual([])
+  expect(scheduler.load()).toMatchObject({ active: 1, queued: 1, byKind: { agy: 0 } })
+  expect(store.listPathLeases()).toMatchObject([{ ticketId: 'first', runId: store.getTicket('first')!.currentRunId }])
+  codex.ready('first')
+  await vi.waitFor(() => expect(agy.order).toEqual(['next']))
+  agy.ready('next')
+  expect((await Promise.all([first, next])).every(result => result.ok)).toBe(true)
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it('rejects an escaping link before prepare, and releases paths on a prepare error', async () => {
+  await symlink('..', join(dir, 'escape'))
+  const adapter = new FakeAdapter()
+  const prepare = vi.fn(async (task: ReturnType<typeof ticket>) => {
+    if (task.id === 'broken') throw new Error('prepare failed')
+    return task
+  })
+  scheduler = schedule(adapter, 2, 5_000, undefined, undefined, { prepare })
+  await expect(scheduler.enqueue(scopedTicket('unsafe', ['escape/new']))).resolves.toMatchObject({
+    ok: false, error: { code: 'path_lease_error' },
+  })
+  expect(prepare).not.toHaveBeenCalled()
+  expect(store.getTicket('unsafe')).toMatchObject({ state: 'failed', attempts: 0 })
+  const broken = scheduler.enqueue(ticket('broken'))
+  const next = scheduler.enqueue(ticket('normal'))
+  await expect(broken).resolves.toMatchObject({ ok: false, error: { code: 'execution_error' } })
+  await vi.waitFor(() => expect(adapter.order).toEqual(['normal']))
+  adapter.ready('normal')
+  await next
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it.each(['cancel', 'close'] as const)('waits for executor shutdown after done before releasing paths on %s', async operation => {
+  const adapter = new FakeAdapter()
+  const stopped = Promise.withResolvers<void>()
+  const done = Promise.withResolvers<RunResult>()
+  const cancel = vi.fn(async () => {
+    done.resolve(failure('cancelled', 'stop'))
+    await stopped.promise
+  })
+  vi.spyOn(adapter, 'start').mockResolvedValueOnce({ externalId: 'old', done: done.promise, cancel })
+  scheduler = schedule(adapter, 2)
+  const old = scheduler.enqueue(ticket('old'))
+  const next = scheduler.enqueue(ticket('next'))
+  await vi.waitFor(() => expect(adapter.start).toHaveBeenCalledOnce())
+  const closing = operation === 'close' ? scheduler.close() : scheduler.cancel('old')
+  try {
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
+    await new Promise(resolve => setImmediate(resolve))
+    expect(store.listPathLeases()).toMatchObject([{ ticketId: 'old', path: '' }])
+    expect(adapter.start).toHaveBeenCalledOnce()
+  } finally {
+    stopped.resolve()
+  }
+  await closing
+  await expect(old).resolves.toMatchObject({ ok: false, error: { code: 'cancelled' } })
+  if (operation === 'cancel') {
+    await vi.waitFor(() => expect(adapter.order).toEqual(['next']))
+    adapter.ready('next')
+    await expect(next).resolves.toMatchObject({ ok: true })
+  } else {
+    await expect(next).resolves.toMatchObject({ error: { code: 'scheduler_closed' } })
+    expect(store.getTicket('next')?.state).toBe('queued')
+  }
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it('renews at TTL/3 and retains the same lease across backoff, retry and fallback', async () => {
+  vi.useFakeTimers()
+  const codex = new FakeAdapter()
+  const agy = new FakeAdapter('agy')
+  scheduler = schedule(codex, 2, 60_000, agy, fallback, { pathLeaseTtlMs: 3_000, repoConcurrency: 2 })
+  try {
+    const job = scheduler.enqueue(ticket('owner'))
+    const waiting = scheduler.enqueue(ticket('other', 'agy'))
+    await vi.advanceTimersByTimeAsync(0)
+    const [lease] = store.listPathLeases()
+    expect(lease.expiresAt - lease.acquiredAt).toBe(3_000)
+    codex.pending.get('owner')!(networkFailure)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(store.listPathLeases()).toEqual([lease])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(store.listPathLeases()).toMatchObject([{ token: lease.token, renewedAt: lease.acquiredAt + 1_000 }])
+    expect(scheduler.load()).toMatchObject({ active: 0, queued: 1 })
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(codex.order).toEqual(['owner', 'owner'])
+    expect(agy.order).toEqual([])
+    expect(store.listPathLeases()).toMatchObject([{ token: lease.token, runId: store.getTicket('owner')!.currentRunId }])
+    scheduler.setPaused(true)
+    codex.pending.get('owner')!(executorFailure('codex_error', 'HTTP 401'))
+    await vi.advanceTimersByTimeAsync(4_000)
+    const pending = store.getTicket('owner')!
+    expect(pending).toMatchObject({ state: 'queued', kind: 'agy' })
+    expect(store.listPathLeases()).toMatchObject([{ token: lease.token, runId: pending.currentRunId }])
+    scheduler.setPaused(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(agy.order).toEqual(['owner'])
+    expect(store.listPathLeases()).toMatchObject([{ token: lease.token }])
+    agy.ready('owner')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(agy.order).toEqual(['owner', 'other'])
+    agy.ready('other')
+    await Promise.all([job, waiting])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.listPathLeases()).toEqual([])
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('rechecks a conflicting pre-dispatch lease after expiry without a local slot event', async () => {
+  vi.useFakeTimers()
+  const adapter = new FakeAdapter()
+  scheduler = schedule(adapter, 2, 5_000, undefined, undefined, { pathLeaseTtlMs: 90 })
+  try {
+    const prior = ticket('prior')
+    store.acquirePathLeases(prior.id, 90)
+    const job = scheduler.enqueue(ticket('waiting'))
+    expect(scheduler.load()).toMatchObject({ active: 0, queued: 1 })
+    await vi.advanceTimersByTimeAsync(90)
+    expect(adapter.order).toEqual(['waiting'])
+    adapter.ready('waiting')
+    await job
+    expect(store.listPathLeases()).toEqual([])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('recovers only stopped executors and keeps expired paths frozen on an unknown probe', async () => {
+  const prior = ticket('prior')
+  const lease = store.acquirePathLeases(prior.id, 10)!
+  const run = store.beginRun(prior, 'prior-host', lease)!
+  const probe = vi.fn<() => Promise<RunProbe>>().mockResolvedValueOnce('unknown').mockResolvedValue('gone')
+  const adapter = Object.assign(new FakeAdapter(), { probe })
+  scheduler = schedule(adapter, 2)
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const signal = new AbortController().signal
+  expect(await scheduler.recover(signal)).toBe(1)
+  expect(store.listPathLeases()).toMatchObject([{ runId: run }])
+  expect(store.getTicket(prior.id)?.state).toBe('blocked')
+  const queued = scheduler.enqueue(ticket('contender'))
+  expect(scheduler.load()).toMatchObject({ active: 0, queued: 1 })
+  expect(await scheduler.recover(signal)).toBe(1)
+  await vi.waitFor(() => expect(adapter.order).toEqual(['contender']))
+  expect(store.listPathLeases()).toMatchObject([{ ticketId: 'contender' }])
+  adapter.ready('contender')
+  await queued
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it('applies a repository cap across aliases even for independent paths', async () => {
+  const adapter = new FakeAdapter()
+  scheduler = schedule(adapter, 2, 5_000, undefined, undefined, { repoConcurrency: 1 })
+  const alias = join(dir, 'alias')
+  await symlink('.', alias)
+  const first = scheduler.enqueue(scopedTicket('first'))
+  const second = scheduler.enqueue(scopedTicket('second', ['second'], 'codex', alias))
+  await vi.waitFor(() => expect(adapter.order).toEqual(['first']))
+  expect(scheduler.load()).toMatchObject({ active: 1, queued: 1 })
+  adapter.ready('first')
+  await vi.waitFor(() => expect(adapter.order).toEqual(['first', 'second']))
+  adapter.ready('second')
+  await Promise.all([first, second])
+})
+
+it.each(['close', 'cancel'] as const)('releases a queued fallback lease on %s', async operation => {
+  const codex = new FakeAdapter()
+  const agy = new FakeAdapter('agy')
+  scheduler = schedule(codex, 2, 5_000, agy, fallback)
+  const result = scheduler.enqueue(ticket('owner'))
+  await vi.waitFor(() => expect(codex.order).toEqual(['owner']))
+  scheduler.setPaused(true)
+  codex.pending.get('owner')!(executorFailure('codex_error', 'HTTP 401'))
+  await vi.waitFor(() => expect(scheduler!.load()).toMatchObject({ active: 0, queued: 1 }))
+  expect(store.listPathLeases()).toMatchObject([{ ticketId: 'owner' }])
+  if (operation === 'close') await scheduler.close()
+  else expect(await scheduler.cancel('owner')).toBe(true)
+  expect((await result).ok).toBe(false)
+  expect(agy.order).toEqual([])
+  expect(store.listPathLeases()).toEqual([])
 })
