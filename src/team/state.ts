@@ -1,8 +1,9 @@
-import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { redact } from '../app/redact.ts'
 import { verdictSchema } from '../app/review.ts'
-import { ownedPathSchema } from '../worktree/path-leases.ts'
+import {
+  createTeamSchema, frozenFields, id, planDigest, planFields, serialReason, taskSpecSchema, text, type Plan, type PlannedTask,
+} from './plan.ts'
+export { createTeamSchema, taskSpecSchema, teamIdSchema } from './plan.ts'
 
 const terminal = ['succeeded', 'failed', 'cancelled', 'timed_out'] as const
 export const states = ['queued', 'running', 'waiting', ...terminal] as const
@@ -38,16 +39,7 @@ export function deriveTeamState(tasks: readonly { state: TeamState }[], cancelle
   return 'succeeded'
 }
 
-const text = z.string().refine(value => !!value.trim() && redact(value) === value)
-const id = text.max(128).refine(value => value.trim() === value)
 const count = z.int().nonnegative()
-export const teamIdSchema = id.regex(/^[a-zA-Z0-9_-]+$/)
-export const taskSpecSchema = z.strictObject({
-  taskKey: id, title: text, brief: text, ownedPaths: z.array(ownedPathSchema.pipe(text)), executor: z.enum(['codex', 'agy', 'ds']),
-})
-export const createTeamSchema = z.strictObject({
-  teamId: teamIdSchema, initiatorSession: id.optional(), repo: text.refine(isAbsolute), tasks: z.array(taskSpecSchema).optional(),
-})
 export type TaskSpec = z.input<typeof taskSpecSchema>
 
 const binding = z.strictObject({ ticketId: id.nullable(), runId: id.nullable(), generation: count.nullable() })
@@ -66,18 +58,21 @@ const attemptSchema = result.extend({
 })
 export type Attempt = z.output<typeof attemptSchema>
 const taskSchema = taskSpecSchema.extend({
+  ...frozenFields.partial().shape,
   state: z.enum(states), attempts: z.array(attemptSchema), frozenReason: text.optional(),
 })
 export type Task = z.output<typeof taskSchema>
 
 export const schemaVersion = 1
 export const teamSchema = createTeamSchema.extend({
-  schemaVersion: z.literal(schemaVersion), createdAt: count, updatedAt: count, state: z.enum(states),
+  ...planFields.partial().shape, planDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(), stopReason: text.optional(),
+  schemaVersion: z.union([z.literal(schemaVersion), z.literal(2)]), createdAt: count, updatedAt: count, state: z.enum(states),
   tasks: z.array(taskSchema),
   cancelledByHost: z.literal(true).optional(),
   audit: z.array(z.strictObject({
-    actor: text, action: z.enum(['team_cancel', 'ticket_cancel', 'team_reconcile', 'team_freeze']),
-    tickets: z.array(id), reason: text, at: count, taskKey: id.optional(),
+    actor: text, action: z.enum(['team_cancel', 'ticket_cancel', 'team_reconcile', 'team_freeze',
+      'team_approved', 'team_dispatch', 'team_serial', 'team_stop', 'team_budget']),
+    planDigest: text.optional(), tickets: z.array(id), reason: text, at: count, taskKey: id.optional(),
   })).optional(),
 }).superRefine((team, ctx) => {
   const invalid = (message: string) => ctx.addIssue({ code: 'custom', message })
@@ -112,9 +107,52 @@ export const teamSchema = createTeamSchema.extend({
       }
     }
   }
-  if (active > 2) invalid('Too many active attempts')
+  if (active > (team.maxConcurrency ?? 2)) invalid('Too many active attempts')
+  if (team.schemaVersion === 1) {
+    if (team.planDigest || team.stopReason || team.approval || team.maxConcurrency || team.totalBudgetTokens ||
+        team.tasks.some(t => Object.keys(frozenFields.shape).some(key => key in t))) invalid('Unexpected plan fields')
+    return
+  }
+  try {
+    if (planDigest(team) !== team.planDigest) return invalid('Invalid planDigest')
+  } catch {
+    return invalid('Invalid frozen plan')
+  }
+  const approved = team.audit?.[0]
+  if (approved?.action !== 'team_approved' || approved.actor !== team.approval!.approvedBy ||
+      approved.reason !== team.approval!.reason || approved.planDigest !== team.planDigest) invalid('Missing approval')
+  const tickets = new Set<string>()
+  const running: PlannedTask[] = []
+  for (const task of team.tasks) {
+    const [attempt] = task.attempts
+    if (!attempt) {
+      if (!['queued', 'cancelled', 'failed'].includes(task.state)) invalid('Missing attempt')
+      continue
+    }
+    if (task.attempts.length !== 1 || attempt.retry || !attempt.ticketId || !attempt.initial.ticketId ||
+        tickets.has(attempt.ticketId) || (attempt.generation !== null && attempt.generation !== 1) ||
+        task.dependsOn!.some(key => team.tasks.find(t => t.taskKey === key)?.state !== 'succeeded')) {
+      invalid('Invalid static attempt')
+    }
+    tickets.add(attempt.ticketId!)
+    if (!isTerminal(attempt.state)) running.push(task as PlannedTask)
+  }
+  if (running.length === 2 && serialReason(running[0], running[1])) invalid('Unsafe concurrency')
+  const dispatched = team.audit?.filter(entry => entry.action === 'team_dispatch') ?? []
+  if (tickets.size !== dispatched.length || dispatched.some(entry => {
+    const attempt = team.tasks.find(t => t.taskKey === entry.taskKey)?.attempts[0]
+    return !attempt || entry.planDigest !== team.planDigest || entry.reason !== attempt.requestId ||
+      entry.tickets.length !== 1 || attempt.ticketId !== entry.tickets[0] || !tickets.delete(entry.tickets[0])
+  })) invalid('Invalid dispatch history')
 })
 export type Team = z.output<typeof teamSchema>
+
+export type StaticTask = Task & PlannedTask
+export type StaticTeam = Omit<Team, 'tasks'> & Omit<Plan, 'tasks'> & { planDigest: string; tasks: StaticTask[] }
+
+export function isStatic(team: Team): team is StaticTeam {
+  return team.schemaVersion === 2
+}
 
 function costs(attempts: Attempt[]) {
   const metric = (key: 'tokens' | 'elapsedMs') => {
@@ -131,6 +169,11 @@ export function summarizeTeam(team: Team) {
     Object.fromEntries(states.map(state => [state, rows.filter(row => row.state === state).length]))
   return {
     teamId: team.teamId, state: team.state, tasks: counts(team.tasks), attempts: counts(attempts),
+    ...(isStatic(team) && {
+      planDigest: team.planDigest, stopReason: team.stopReason, totalBudgetTokens: team.totalBudgetTokens,
+      serialFallbacks: team.audit!.filter(entry => entry.action === 'team_serial').length,
+      budgets: team.tasks.map(task => ({ taskKey: task.taskKey, budgetTokens: task.budgetTokens, ...costs(task.attempts) })),
+    }),
     frozen: team.tasks.flatMap(({ taskKey, ownedPaths, frozenReason }) =>
       frozenReason ? [{ taskKey, ownedPaths, reason: frozenReason }] : []),
     partialFailure: team.tasks.some(task => task.state === 'succeeded') && team.tasks.some(unsuccessful),

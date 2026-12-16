@@ -1,0 +1,268 @@
+import { randomUUID } from 'node:crypto'
+import type { Scheduler } from '../app/scheduler.ts'
+import type { DeploymentConfig } from '../deployment.ts'
+import { frozenExpiry, type TeamBinding, type Ticket, type TicketStore } from '../store/db.ts'
+import { pathsConflict } from '../worktree/path-leases.ts'
+import { bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
+import { freezePlan, pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
+import { isStatic, isTerminal, type StaticTeam, type Team } from './state.ts'
+
+interface Host {
+  resolve(task: RequestedTask, session: string): Pick<PlannedTask, 'model' | 'effort'>
+  create(ticketId: string, task: PlannedTask, repo: string, session: string, binding: TeamBinding): Ticket
+  error(error: unknown): void
+}
+
+interface Watch {
+  team: StaticTeam
+  subscriptions: Map<string, () => void>
+  detach(): void
+  dirty: boolean
+  running?: Promise<void>
+}
+
+type Fault = { reason: string; taskKey?: string }
+
+export class Foreman extends TeamCoordinator {
+  private readonly watches = new Map<string, Watch>()
+  private closed = false
+  private recovered = false
+
+  constructor(config: DeploymentConfig, store: TicketStore, scheduler: Scheduler, private readonly host: Host) {
+    super(config, store, scheduler)
+  }
+
+  get available() {
+    return this.recovered && !this.closed
+  }
+
+  async start(input: PlanInput, session: string) {
+    if (!this.available) throw new Error('Foreman unavailable')
+    const plan = freezePlan(input, session, this.maxConcurrency, task => this.host.resolve(task, session))
+    const { teamId, planDigest, approval } = plan
+    const now = Date.now()
+    const team = await this.create({
+      ...plan, schemaVersion: 2, createdAt: now, updatedAt: now, state: 'queued',
+      tasks: plan.tasks.map(task => ({ ...task, state: 'queued', attempts: [] })),
+      audit: [{ action: 'team_approved', actor: approval.approvedBy, reason: approval.reason, at: now, planDigest, tickets: [] }],
+    })
+    this.watch(team)
+    return { teamId, planDigest }
+  }
+
+  async resume() {
+    for (const team of await this.listTeams()) this.watch(team)
+    this.recovered = true
+  }
+
+  async close() {
+    this.closed = true
+    const watches = [...this.watches.values()]
+    for (const watch of watches) watch.detach()
+    await Promise.allSettled(watches.map(watch => watch.running))
+  }
+
+  private watch(team: Team) {
+    if (this.closed || !isStatic(team) || isTerminal(team.state) || this.watches.has(team.teamId)) return
+    const unsubscribe = this.changes.subscribe(team.teamId, () => this.wake(watch))
+    const watch: Watch = {
+      team, dirty: false, subscriptions: new Map(),
+      detach: () => {
+        unsubscribe()
+        for (const off of watch.subscriptions.values()) off()
+        this.watches.delete(team.teamId)
+      },
+    }
+    this.watches.set(team.teamId, watch)
+    this.subscribe(watch)
+    this.wake(watch)
+  }
+
+  private subscribe(watch: Watch) {
+    // Completed siblings may still accrue verification or notification costs.
+    for (const task of watch.team.tasks) {
+      const id = task.attempts[0]?.ticketId
+      if (id && !watch.subscriptions.has(id)) {
+        watch.subscriptions.set(id, this.store.changes.subscribe(id, () => this.wake(watch)))
+      }
+    }
+  }
+
+  private wake(watch: Watch) {
+    if (this.closed || this.watches.get(watch.team.teamId) !== watch) return
+    watch.dirty = true
+    if (watch.running) return
+    watch.running = this.drain(watch).catch(error => {
+      watch.detach()
+      // An unreadable ledger must never authorize another launch.
+      for (const task of watch.team.tasks) {
+        const id = task.attempts[0]?.ticketId
+        if (id && !isTerminal(task.state)) this.scheduler.abortTeamJob(id, 'Team ledger unavailable')
+      }
+      this.host.error(error)
+    }).finally(() => {
+      watch.running = undefined
+      if (watch.dirty && this.watches.has(watch.team.teamId)) this.wake(watch)
+    })
+  }
+
+  private async drain(watch: Watch) {
+    while (watch.dirty && !this.closed) {
+      watch.dirty = false
+      const requestId = randomUUID()
+      const { team, ticket } = await this.update(watch.team.teamId, async team => {
+        if (!isStatic(team) || team.planDigest !== watch.team.planDigest ||
+            watch.team.tasks.some((task, index) => task.attempts.length &&
+              task.attempts[0].requestId !== team.tasks[index].attempts[0]?.requestId)) {
+          throw new Error('Static plan or reservation changed')
+        }
+        if (isTerminal(team.state) || this.closed) return { team }
+        const fault = this.observe(team)
+        if (fault) {
+          await this.halt(team, fault)
+          return { team }
+        }
+        const task = this.reserve(team, requestId)
+        if (!task) return { team }
+        // Publish the marked ticket before the ledger references it, so even
+        // immediate wait/cancel can verify ownership. Only enqueue after fsync.
+        // Recovery rejects a ticket left between these two commits.
+        const attempt = task.attempts[0]
+        try {
+          const ticket = this.host.create(attempt.ticketId!, task, team.repo, team.initiatorSession, bindingFor(team, task, attempt))
+          return { team, ticket }
+        } catch (error) {
+          this.host.error(error)
+          await this.halt(team, this.observe(team) ?? { reason: 'dispatch_failed', taskKey: task.taskKey })
+          return { team }
+        }
+      }, requestId)
+      watch.team = team
+      if (isTerminal(team.state) || team.stopReason || this.closed) return watch.detach()
+      if (!ticket) continue
+      this.subscribe(watch)
+      const approved = () => {
+        if (this.closed || this.watches.get(team.teamId) !== watch) return false
+        try {
+          return !this.observe(watch.team, false)
+        } catch {
+          return false
+        }
+      }
+      void this.scheduler.enqueue(ticket, approved).catch(error => {
+        if (this.closed) return
+        this.scheduler.freeze(ticket.id)
+        this.wake(watch)
+        this.host.error(error)
+      })
+    }
+  }
+
+  private reserve(team: StaticTeam, requestId: string) {
+    const active = team.tasks.filter(t => t.state === 'running')
+    if (active.length >= Math.min(2, team.maxConcurrency, this.maxConcurrency)) return
+    const succeeded = new Set(team.tasks.filter(t => t.state === 'succeeded').map(t => t.taskKey))
+    const task = team.tasks.find(t => t.state === 'queued' && !t.attempts.length && t.dependsOn.every(key => succeeded.has(key)))
+    if (!task) return
+    if (active.length) {
+      const reason = serialReason(active[0], task)
+      if (reason) {
+        const id = active[0].attempts[0].ticketId!
+        if (!team.audit!.some(a => a.action === 'team_serial' && a.taskKey === task.taskKey && a.tickets.includes(id))) {
+          this.audit(team, 'team_serial', reason, [id], task.taskKey, 'foreman')
+        }
+        return
+      }
+    }
+    const ticketId = randomUUID()
+    this.beginAttempt(team, task, requestId, { ticketId, runId: null, generation: null })
+    team.audit!.push({ actor: 'foreman', action: 'team_dispatch', at: Date.now(), tickets: [ticketId],
+      reason: requestId, taskKey: task.taskKey, planDigest: team.planDigest })
+    return task
+  }
+
+  // The scheduler uses the same checks synchronously before acquiring a lease
+  // and immediately before launch. Only the ledger transaction can mutate state.
+  private observe(team: StaticTeam, write = true): Fault | undefined {
+    let fault: Fault | undefined
+    let total = 0
+    if (team.stopReason) return { reason: team.stopReason }
+    const frozen = this.store.listPathLeases(team.repo).filter(row => row.expiresAt === frozenExpiry)
+    for (const task of team.tasks) {
+      const { taskKey, frozenReason } = task
+      const attempt = task.attempts[0]
+      if (frozenReason || (isTerminal(task.state) && task.state !== 'succeeded')) {
+        fault ??= { taskKey, reason: frozenReason ?? attempt?.error ?? task.state }
+      }
+      const conflict = !isTerminal(task.state) && frozen.some(row => row.ticketId !== attempt?.ticketId &&
+        task.leasePaths.some(path => pathsConflict(row.path, path)))
+      if (conflict) fault ??= { taskKey, reason: 'path_frozen' }
+      if (!attempt) {
+        if (conflict || !pathsUnchanged(team.repo, task)) {
+          const reason = conflict ? 'path_frozen' : 'lease_mismatch'
+          fault ??= { taskKey, reason }
+          if (write && task.state === 'queued') {
+            task.state = 'failed'
+            task.frozenReason = reason
+            this.audit(team, 'team_freeze', reason, [], taskKey)
+          }
+        }
+        continue
+      }
+      const id = attempt.ticketId!
+      const binding = this.inspect(team, task, attempt)
+      if (typeof binding === 'string' || this.scheduler.isFrozen(id)) {
+        const reason = frozenReason ?? (typeof binding === 'string' ? binding : 'stop_unconfirmed')
+        fault ??= { taskKey, reason }
+        if (write && !frozenReason) {
+          if (binding === 'orphan' && !isTerminal(attempt.state)) {
+            this.scheduler.abortTeamJob(id, reason)
+            task.state = attempt.state = 'failed'
+            attempt.error = 'orphan_attempt'
+            attempt.endedAt = Math.max(Date.now(), team.updatedAt)
+          } else this.freeze(team, task, attempt, reason)
+        }
+        continue
+      }
+      const { ticket, run } = binding
+      const state = ticketState(ticket, run)
+      const stopping = this.scheduler.teamStopReason(id)
+      if (stopping || (state && state !== 'succeeded')) {
+        const policy = run?.reason?.startsWith('policy_violation:')
+        fault ??= { taskKey, reason: stopping ?? (policy ? 'policy_violation' : state === 'waiting' ? ticket.state : state!) }
+      }
+      if (write && !isTerminal(attempt.state)) {
+        if (run) {
+          attempt.runId ??= run.runId
+          attempt.generation ??= run.generation
+        }
+        if (state) {
+          this.sync(team, task, attempt, ticket, run)
+          this.audit(team, 'team_reconcile', ticket.state, [id], taskKey, 'foreman')
+        }
+      }
+      const tokens = this.usage(id) ?? attempt.tokens
+      if (write) attempt.tokens = tokens
+      if (tokens !== null) {
+        total += tokens
+        if (tokens > task.budgetTokens) fault = { taskKey, reason: 'task_budget_exceeded' }
+      }
+    }
+    return total >= team.totalBudgetTokens ? { reason: 'team_budget_exhausted' } : fault
+  }
+
+  protected override async afterReconcile(team: Team) {
+    if (!isStatic(team)) return
+    const fault = this.observe(team)
+    if (fault) await this.halt(team, fault)
+  }
+
+  private async halt(team: StaticTeam, { reason, taskKey }: Fault) {
+    if (!team.stopReason) {
+      team.stopReason = reason
+      const tickets = team.tasks.flatMap(task => task.attempts.map(attempt => attempt.ticketId!))
+      this.audit(team, reason.includes('budget') ? 'team_budget' : 'team_stop', reason, tickets, taskKey, 'foreman')
+    }
+    await this.cascade(team, reason)
+  }
+}

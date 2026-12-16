@@ -65,11 +65,17 @@ export function repositoryRoot(repo: string): string {
 }
 
 export function pathLeaseScopes(repo: string, ownedPaths: string[] = []) {
+  const { repo: root, paths } = pathLeaseDetails(repo, ownedPaths)
+  return { repo: root, paths }
+}
+
+export function pathLeaseDetails(repo: string, ownedPaths: string[]) {
   const root = repositoryRoot(repo)
   const declared = ownedPaths.map(normalizeOwnedPath)
   // Validate every alias before collapsing a shared configuration to a repository lease.
-  const paths = [...new Set(declared.map(path => resolvePrefix(root, path)))]
+  const resolvedPaths = declared.map(path => resolvePrefix(root, path))
+  const paths = [...new Set(resolvedPaths)]
   const exclusive = !paths.length || declared.some(isSharedConfig) ||
     paths.some(path => !path || isSharedConfig(path) || containsSharedConfig(join(root, path)))
-  return { repo: root, paths: exclusive ? [''] : paths }
+  return { repo: root, resolvedPaths, paths: exclusive ? [''] : paths }
 }

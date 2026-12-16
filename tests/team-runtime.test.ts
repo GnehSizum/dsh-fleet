@@ -83,8 +83,8 @@ afterEach(async () => {
 
 it('projects strict tool schemas and rejects out-of-session, ambiguous and unowned targets', async () => {
   await mount()
-  expect(tools.size).toBe(11)
-  for (const name of ['fleet_wait', 'fleet_cancel']) expect(() => projectToolSchema(tools.get(name)!, true)).not.toThrow()
+  expect(tools.size).toBe(12)
+  for (const name of ['fleet_team_start', 'fleet_wait', 'fleet_cancel']) expect(() => projectToolSchema(tools.get(name)!, true)).not.toThrow()
   for (const input of [{}, { teamId, ticketId: 'x' }, { taskKey: 'a' }, { ticketId: 'x', taskKey: 'a' },
     { ticketId: ' ' }, { teamId: '../x' }, { teamId, taskKey: ' ' }, { teamId, global: true },
     ...[0, -1, 300_001, 1.1, '12', null].map(timeoutMs => ({ teamId, timeoutMs }))]) {

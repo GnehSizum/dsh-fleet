@@ -41,6 +41,7 @@ interface Options {
   judgeRevision?(): number
   promptSettings?(): PromptSettings
   prepare?(ticket: Ticket, signal: AbortSignal): Promise<Pick<Ticket, 'cwd' | 'branch' | 'baseCommit'>>
+  checkTeamScope?(ticket: Ticket, signal: AbortSignal): Promise<boolean>
   artifacts?(ticket: Ticket, signal: AbortSignal, runId: string): Promise<Report['artifacts']>
   progressFingerprint?(ticket: Ticket, signal: AbortSignal): Promise<string | null>
   trace?(ticketId: string, entry: TraceEntry): void
@@ -84,6 +85,8 @@ interface Job {
   runId?: string
   controller: AbortController
   cancellation?: ProcessStop
+  approved?: () => boolean
+  teamFailure?: string
   confirmStop?: boolean
   stopFailed?: boolean
   cancelId?: string
@@ -145,7 +148,7 @@ export class Scheduler {
     let count = 0
     for (const ticket of this.store.listTickets({ state: 'running' })) {
       if (signal.aborted) break
-      if (this.frozen.has(ticket.id)) continue
+      if (this.frozen.has(ticket.id) || this.store.teamBinding(ticket.id) !== undefined) continue
       try {
         if (!ticket.currentRunId) {
           if (this.store.recoverLegacyRun(ticket.id)) count++
@@ -164,7 +167,7 @@ export class Scheduler {
     }
     for (const ticket of blocked) {
       if (signal.aborted) break
-      if (this.frozen.has(ticket.id)) continue
+      if (this.frozen.has(ticket.id) || this.store.teamBinding(ticket.id) !== undefined) continue
       try {
         const run = this.store.getRun(ticket.currentRunId!)
         if (run && await this.recheckBlocked(ticket, run, signal)) count++
@@ -196,7 +199,7 @@ export class Scheduler {
   async recheck(ticketId: string): Promise<RecheckResult> {
     const conflict = (error: string): RecheckResult => ({ status: 409, body: { error } })
     if (this.closed) return conflict('Scheduler is closed')
-    if (this.recovering || this.frozen.has(ticketId)) return conflict('Team recovery requires host inspection')
+    if (this.recovering || this.frozen.has(ticketId) || this.store.teamBinding(ticketId) !== undefined) return conflict('Team recovery requires host inspection')
     const ticket = this.store.getTicket(ticketId)
     if (!ticket) return { status: 404, body: { error: 'Ticket not found' } }
     if (ticket.state !== 'blocked' || this.store.pendingAttention(ticketId)) {
@@ -243,7 +246,21 @@ export class Scheduler {
   }
 
   freeze(ticketId: string) {
+    if (this.frozen.has(ticketId)) return
     this.frozen.add(ticketId)
+    this.store.changes.publish(ticketId)
+    this.abortTeamJob(ticketId, 'Team ticket frozen')
+  }
+
+  abortTeamJob(ticketId: string, reason: string) {
+    const job = this.jobs.get(ticketId)
+    if (job?.approved) job.controller.abort(new ProcessStop('policy_violation', reason))
+  }
+
+  teamStopReason(ticketId: string) {
+    const job = this.jobs.get(ticketId)
+    if (job?.approved && job.controller.signal.aborted) return (job.controller.signal.reason as ProcessStop).code
+    return job?.teamFailure
   }
 
   isFrozen(ticketId: string) {
@@ -357,15 +374,22 @@ export class Scheduler {
     return kind === 'codex' && codex?.autoReview === false && codex.sandbox === 'read-only' ? 'read-only' : 'workspace-write'
   }
 
-  enqueue(ticket: Ticket): Promise<RunResult> {
+  enqueue(ticket: Ticket, approved?: () => boolean): Promise<RunResult> {
     if (this.closed) return Promise.reject(new Error('Scheduler is closed'))
     if (this.frozen.has(ticket.id)) return Promise.reject(new Error('Team ticket frozen'))
+    if ((this.store.teamBinding(ticket.id) !== undefined) !== !!approved ||
+        (approved && (ticket.generation || ticket.attempts || ticket.externalId || ticket.fallbackFrom || ticket.kind === 'agy'))) {
+      return Promise.reject(new Error('Invalid static dispatch'))
+    }
     const existing = this.jobs.get(ticket.id)
     if (existing) return existing.promise
     if (ticket.state !== 'queued') return Promise.reject(new Error(`Ticket ${ticket.id} is not queued`))
     const { promise, resolve, reject } = Promise.withResolvers<RunResult>()
     const continuation = this.store.continuationForTicket(ticket)
-    const job: Job = { ticket, repo: ticket.repo, continuation, attempt: ticket.attempts, controller: new AbortController(), promise, resolve, reject }
+    const job: Job = {
+      ticket, approved, confirmStop: !!approved, repo: ticket.repo, continuation, attempt: ticket.attempts,
+      controller: new AbortController(), promise, resolve, reject,
+    }
     const currentScope = this.writeScope(ticket.fallbackFrom ?? ticket.kind, ticket.mode)
     const blocked = !ticket.writeScope && this.writeScope('codex') === 'read-only'
       ? '旧工单未记录写权限，当前配置要求只读，无法安全恢复'
@@ -409,7 +433,7 @@ export class Scheduler {
   }
 
   private stopping(job: Job): boolean {
-    return !!job.cancellation || (job.controller.signal.aborted && !this.fallbackFor(job.ticket))
+    return !!job.cancellation || (job.controller.signal.aborted && !this.fallbackFor(job))
   }
 
   canCancel(ticket: Ticket): boolean {
@@ -439,7 +463,7 @@ export class Scheduler {
     }
     if (decision !== 'abort') return decision
     if (!job) return false
-    job.confirmStop = confirmStop
+    job.confirmStop ||= confirmStop
     job.cancelId = request.requestId
     job.cancellation = new ProcessStop('cancelled', reason)
     job.controller.abort(job.cancellation)
@@ -457,7 +481,7 @@ export class Scheduler {
 
   async cancelTeamMember(ticket: Ticket, reason: string) {
     const job = this.jobs.get(ticket.id)
-    if (job?.cancellation) {
+    if (job?.cancellation || job?.teamFailure || (job?.approved && job.controller.signal.aborted)) {
       await job.promise
       return
     }
@@ -576,10 +600,16 @@ export class Scheduler {
       const entry = this.queue[index]
       const { job, resume } = entry
       const { repo, ticket: { kind } } = job
+      // A release can pump the next slot before the asynchronous ledger writer wakes.
+      if (job.approved && !job.approved()) {
+        this.queue.splice(index, 1)
+        this.settle(job, failure('cancelled', 'Static dispatch stopped'))
+        continue
+      }
       const settings = this.options.defaults.get(kind)
       if (!resume && !entry.catalog && kind !== 'agy' && this.options.modelCatalog && settings) {
         // Leave the slot available to unrelated jobs while the first lookup is pending.
-        const waiting = this.resolveConfig(job.ticket, settings).model && this.refreshCatalog(job)
+        const waiting = this.resolveConfig(job, settings).model && this.refreshCatalog(job)
         if (waiting) {
           entry.catalog = 'pending'
           void waiting.then(() => {
@@ -691,13 +721,15 @@ export class Scheduler {
     this.recordError(job.ticket, code, run ?? (job.runId ? { runId: job.runId, generation: null } : undefined), job.attempt)
   }
 
-  private fallbackFor(ticket: Ticket) {
+  private fallbackFor({ ticket, approved }: Job) {
+    if (approved) return
     const fallback = this.options.fallback
     if (ticket.mode !== 'plan' && fallback?.enabled && ticket.kind === fallback.from && !ticket.fallbackFrom) return fallback
   }
 
-  private resolveConfig(ticket: Ticket, settings: AdapterDefaults): ExecutionConfig {
+  private resolveConfig({ ticket, approved }: Job, settings: AdapterDefaults): ExecutionConfig {
     const { kind, initiatorSession } = ticket
+    if (approved) return resolveExecutionConfig(kind, {}, undefined, undefined, ticket)
     const session = initiatorSession ? this.options.sessionModelSettings?.(initiatorSession) : undefined
     return resolveExecutionConfig(kind, settings, this.options.modelSettings?.()[kind],
       session?.[kind], ticketOverrides(ticket))
@@ -732,7 +764,7 @@ export class Scheduler {
       this.settle(job, failure('unsupported_kind', `No adapter configured for ${kind}`))
       return
     }
-    let initial = this.resolveConfig(ticket, settings)
+    let initial = this.resolveConfig(job, settings)
     if (signal.aborted) {
       const reason: ProcessStop = signal.reason
       this.settle(job, failureFromStop(reason))
@@ -778,6 +810,7 @@ export class Scheduler {
       })
     }
     signal.addEventListener('abort', stop, { once: true })
+    if (job.approved) signal.addEventListener('abort', () => this.store.changes.publish(ticket.id), { once: true })
     const execute = async (launch: () => Promise<RunHandle>): Promise<RunResult> => {
       let monitor: IdleMonitor | undefined
       if (idleTimeoutMs) {
@@ -810,6 +843,10 @@ export class Scheduler {
         if (signal.aborted) stop()
         const outcome = await handle.done
         if (outcome.usage && this.store.isRunCurrent(runId)) this.store.recordUsage(runId, outcome.usage)
+        const reported = outcome.usage?.model ?? (outcome.ok ? outcome.report?.usage?.model : undefined)
+        if (job.approved && ticket.model && reported && ticket.model !== reported) {
+          return failure('policy_violation', 'Executor reported an unapproved model')
+        }
         return outcome
       } finally {
         monitor?.stop()
@@ -834,7 +871,7 @@ export class Scheduler {
       }
       const prepared = job.ticket = { ...ticket, ...checkpoint }
       // Settings saved while the worktree was being prepared must apply to this launch.
-      initial = this.resolveConfig(ticket, settings)
+      initial = this.resolveConfig(job, settings)
       const promptOptions = {
         context: ticket.context,
         mode: ticket.mode,
@@ -864,6 +901,12 @@ export class Scheduler {
                 activeMonitor?.progress()
               }
             }
+            return
+          }
+          if (job.approved && (event.type === 'model_fallback' ||
+              (event.type === 'usage' && event.model && ticket.model && event.model !== ticket.model))) {
+            if (event.type === 'usage') this.store.recordUsage(boundRunId, event)
+            controller.abort(new ProcessStop('policy_violation', 'Executor reported an unapproved model'))
             return
           }
           const reportedModel = kind === 'codex' && event.type === 'usage' && event.model !== config.model ? event.model : undefined
@@ -936,6 +979,7 @@ export class Scheduler {
         }
         const limit = this.tokenLimit(ticket.id)
         if (limit) return limit
+        if (job.approved && !job.approved()) return failure('cancelled', 'Static dispatch stopped')
         const { prompt, metadata } = buildRunPrompt(ticket.brief, worktree.cwd, recovered, {
           ...promptOptions, promptSettings: this.options.promptSettings?.(),
         })
@@ -962,7 +1006,7 @@ export class Scheduler {
           if (limit) return limit
           await this.refreshCatalog(job)
           signal.throwIfAborted()
-          config = this.resolveConfig(ticket, settings)
+          config = this.resolveConfig(job, settings)
           const invalid = this.invalidConfig(kind, config)
           if (invalid) return invalid
           const next = this.store.nextAttempt(runId, executionHostId, resumeUnavailable, false)
@@ -981,7 +1025,7 @@ export class Scheduler {
         if (retryCode !== undefined) await this.refreshCatalog(job)
         signal.throwIfAborted()
         const first = attempts === ticket.attempts + 1
-        const config = first ? initial : this.resolveConfig(ticket, settings)
+        const config = first ? initial : this.resolveConfig(job, settings)
         const invalid = this.invalidConfig(kind, config)
         if (invalid || this.isCircuitOpen(kind)) {
           result = invalid ?? circuitFailure(kind)
@@ -1011,7 +1055,7 @@ export class Scheduler {
           break
         }
         const delay = retryDelays[attempts - attemptsBefore - 1]
-        if (result.ok || result.error.category !== 'transient' || delay === undefined || signal.aborted || resumeFailed) break
+        if (job.approved || result.ok || result.error.category !== 'transient' || delay === undefined || signal.aborted || resumeFailed) break
         const limit = this.tokenLimit(ticket.id)
         if (limit) {
           result = limit
@@ -1023,6 +1067,16 @@ export class Scheduler {
         this.record(job, { event: 'retry', delayMs: delay, code: code.slice(0, 200), category })
         job.backoffCode = redact(code).slice(0, 200)
         await this.waitForRetrySlot(job, delay)
+      }
+      if (job.approved && result.ok && result.report?.state === 'ready' && !signal.aborted &&
+          !await this.options.checkTeamScope?.(prepared, signal)) {
+        result = failure('policy_violation', 'Changes outside approved scope')
+      }
+      // Fence siblings before collecting artifacts or probing for exit. Preserve
+      // this worker's actual result when the cancellation cascade reaches it.
+      if (job.approved && (!result.ok || result.report?.state !== 'ready')) {
+        job.teamFailure = result.ok ? result.report?.state ?? 'invalid_report' : result.error.code
+        this.store.changes.publish(ticket.id)
       }
       if (result.ok && result.report?.state !== 'progress' && ticket.mode === 'implement' && artifacts &&
           !signal.aborted && this.store.isRunCurrent(runId)) {
@@ -1041,7 +1095,8 @@ export class Scheduler {
     }
     if (job.confirmStop) {
       const run = this.store.getRun(runId)!
-      if (job.stopFailed || (run.pid !== null && (await this.probeTeam(ticket, run)).probe !== 'gone')) {
+      const probe = run.pid !== null || (job.approved && signal.aborted && run.kind === 'ds' && run.externalId)
+      if (job.stopFailed || (probe && (await this.probeTeam(ticket, run)).probe !== 'gone')) {
         job.stopFailed = true
         this.freeze(ticket.id)
         this.store.recoverRun(runId, 'unknown')
@@ -1057,7 +1112,7 @@ export class Scheduler {
     }
     if (!result.ok && !this.closed) {
       const { code, category } = result.error
-      const fallback = this.fallbackFor(ticket)
+      const fallback = this.fallbackFor(job)
       if (fallback && !fallbackExclusions.has(code) &&
           (category === 'transient' || category === 'provider' || (category === 'timeout' && result.error.processStopped))) {
         try {

@@ -188,9 +188,18 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
 
-### 团队账本（Phase 1A）
+### 团队账本与静态派发
 
-仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用后根会话增加 `fleet_wait`，`fleet_cancel` 可按团队取消。账本不会自动派工或调用模型。
+仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用后根会话增加 `fleet_team_start` 和 `fleet_wait`，`fleet_cancel` 可按团队取消。旧 v1 账本仍由宿主管理，不会自动派工。
+
+**静态团队（v2）** 仅接受宿主预先批准的完整计划。根会话传入唯一的 `teamId`、仓库绝对路径 `repo`、非空 `approval.approvedBy` 和 `approval.reason`、`maxConcurrency`、`totalBudgetTokens` 和非空 `tasks` 数组。审批字段是宿主提供的留痕信息，调用方负责核实授权。当前根会话自动成为发起方。
+
+- 每项必填 `taskKey`、`title`、`brief`、`ownedPaths`、`executor`（仅 `codex` 或 `ds`）、`dependsOn` 和 `budgetTokens`。可选 `context`、`mode`、`model`、`effort`。无依赖用 `[]`，仅 Codex 支持 `plan`。模型与档位按创建时的有效设置冻结。Codex 未指定且无继承模型时，冻结为由 CLI 选择，需锁定具体模型时请显式填写。
+- Foreman 不调用模型做决策。它按清单顺序派发所有前置任务均成功的任务。并发上限为 1 或 2，且不得超过 `team.maxConcurrency`。只有双方显式声明非空、互不重叠的独立路径，且均无需整仓租约时才可双并发。冲突时串行，原因记入 `team_serial`，次数见 `summary.serialFallbacks`。全局、仓库、执行器池上限及 M2 租约继续生效。
+- 两级预算均为正整数。单任务已知用量超过预算或团队已知用量达到总预算时，停止派发并级联取消未完成任务。缺测保留为 `null`，部分计数按已知下限核算。用量上报可能滞后。团队结束时停止监听，汇总反映当时已知成本。
+- 计划、审批、依赖、路径和预算由 `planDigest` 绑定。静态任务禁止追加、重试、返工、续跑或切换执行器。任务失败、阻塞、需人工、超时、取消、越界或身份异常均停止后续派发，保留工单、工作树、尝试和审计。检查 `summary.stopReason` 和 `summary.frozen`。重启不重派已预留的尝试，仅在对账安全时继续未派发任务。团队成功只代表各票已就绪，集成验证另行执行。
+
+**旧 v1 账本接口** 保留以下行为。
 
 - `createTeam` 和 `addTask` 固定任务内容、执行器和 `ownedPaths`。同一团队的 `taskKey` 唯一。同一 `stateDir` 中，`startAttempt` 仅对同一任务、相同初始参数的 `requestId` 返回已有记录。
 - 有活动尝试时，用 `transitionAttempt` 在运行与等待间切换。`recordAttemptResult` 可补齐缺失字段。`finalizeAttempt` 封存结果并结束任务，失败或超时时可显式传入 `{ retry: true }` 让任务等待新 `requestId`。终态不可回退。
@@ -262,6 +271,7 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 | `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
 | `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
 | `fleet_cancel`（启用团队时） | `{teamId, reason}` | `{status, teamId, state, cancelled}`。未能确认停止时返回 409。 |
+| `fleet_team_start`（启用团队时） | `{teamId, repo, approval, maxConcurrency, totalBudgetTokens, tasks}` | 成功返回 `{status: 200, teamId, planDigest}`。计划校验失败返回 400，团队已存在或恢复未完成返回 409。 |
 | `fleet_wait`（启用团队时） | `{ticketId, timeoutMs?}` 或 `{teamId, taskKey?, timeoutMs?}` | 快照返回 200。超时为 `{status: 408, code: "wait_timeout"}`。默认 30 秒，允许 1–300000 整数毫秒，参数非法返回 400。 |
 
 用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。

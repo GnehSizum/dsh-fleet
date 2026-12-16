@@ -19,8 +19,9 @@ import {
 } from '../model-settings.ts'
 import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
 import { sumTokens, tokens, type CostEvent } from '../store/cost.ts'
-import { TicketStore, type AnswerRequest, type ContinuationResult, type Ticket, type TicketQuery } from '../store/db.ts'
-import { TeamCoordinator } from '../team/coordination.ts'
+import { TicketStore, type AnswerRequest, type ContinuationResult, type TeamBinding, type Ticket, type TicketQuery } from '../store/db.ts'
+import { Foreman } from '../team/foreman.ts'
+import type { PlanInput } from '../team/plan.ts'
 import { teamSnapshot, waitForChange, type WaitRequest } from '../team/wait.ts'
 import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { readPatch } from '../worktree/evidence.ts'
@@ -86,7 +87,7 @@ interface ActiveVerifier {
 }
 
 export class FleetRuntime {
-  readonly teams?: TeamCoordinator
+  readonly teams?: Foreman
   private recovery?: Promise<void>
   readonly quota = createQuotaService()
   readonly externalRuns = createExternalRuns(() => this.store.activeRunProcesses())
@@ -201,6 +202,10 @@ export class FleetRuntime {
         const { dir, branch, baseCommit: base } = await this.worktrees.create(spec, signal)
         return { cwd: dir, branch, baseCommit: base }
       },
+      checkTeamScope: async (ticket, signal) => {
+        const evidence = await this.worktrees.evidence(ticket, signal)
+        return !evidence.scope.violations.length && (ticket.mode !== 'plan' || !evidence.files.length)
+      },
       artifacts: async ({ id, cwd, baseCommit }, signal, runId) => {
         try {
           const diff = await this.worktrees.diff({ dir: cwd, baseCommit }, signal)
@@ -231,7 +236,23 @@ export class FleetRuntime {
         }
       },
     })
-    if (config.team?.enabled) this.teams = new TeamCoordinator(config, this.store, this.scheduler)
+    if (config.team?.enabled) this.teams = new Foreman(config, this.store, this.scheduler, {
+      resolve: (task, session) => {
+        const kind = task.executor
+        const panel = this.readModelSettings(this.store.getVersionedSetting(modelsKey))
+        const local = this.readSessionModelOverrides(this.store.getSessionModels(session).value)
+        const { model, effort } = resolveExecutionConfig(kind, this.modelDefaults[kind], panel[kind], local[kind], task)
+        if (!effort || modelEffortConflict(this.modelCatalog.current()[kind], model, effort)) {
+          throw new Error('Unsupported team model effort')
+        }
+        return { model, effort }
+      },
+      create: (id, task, repo, session, binding) => this.createTicket(id, {
+        repo, kind: task.executor, title: task.title, brief: task.brief, context: task.context,
+        mode: task.mode, model: task.model ?? undefined, effort: task.effort,
+      }, session, binding),
+      error: error => this.ctx.logger.error('Fleet Foreman stopped: %s', redact(String(error))),
+    })
     const savedControl = this.store.getSetting(controlKey)
     if (savedControl !== undefined) {
       try {
@@ -302,6 +323,7 @@ export class FleetRuntime {
       } finally {
         try {
           await this.recovery
+          await this.teams?.close()
           await this.scheduler.close()
         } finally {
           this.dsHost.dispose()
@@ -345,6 +367,12 @@ export class FleetRuntime {
         }
         const turn = usageTurns.get(session)
         const verifier = this.activeVerifiers.get(session.id)
+        if (turn?.source === 'executor' && event.type === 'request/header') {
+          const run = this.store.getRun(turn.runId)
+          if (run?.model && run.model !== event.data.header.config.model) {
+            this.scheduler.abortTeamJob(run.ticketId, 'DS selected an unapproved model')
+          }
+        }
         if (verifier && event.type === 'request/header') {
           const { provider, model } = event.data.header.config
           verifier.identity = modelIdentity(provider, model)
@@ -383,7 +411,7 @@ export class FleetRuntime {
     const dispatch = () => {
       if (cleanup.signal.aborted) return
       for (const ticket of this.store.listTickets({ state: 'queued' })) {
-        if (!this.scheduler.isFrozen(ticket.id)) this.enqueue(ticket)
+        if (!this.scheduler.isFrozen(ticket.id) && this.store.teamBinding(ticket.id) === undefined) this.enqueue(ticket)
       }
       if (typeof this.ctx.inject === 'function') this.ctx.inject(['workspaceRegistry', 'sessionQuery'], cleanWorkers)
       else cleanWorkers()
@@ -393,7 +421,11 @@ export class FleetRuntime {
       // interrupted work or purge expired leases. A corrupt ledger keeps dispatch closed.
       this.recovery = this.teams.reconcile(cleanup.signal)
         .then(() => this.scheduler.recover(cleanup.signal))
-        .then(dispatch)
+        .then(async () => {
+          if (cleanup.signal.aborted) return
+          await this.teams!.resume()
+          dispatch()
+        })
         .catch(error => {
           if (!cleanup.signal.aborted) this.ctx.logger.error('Fleet team recovery stopped: %s', redact(String(error)))
         })
@@ -444,9 +476,27 @@ export class FleetRuntime {
     }
   }
 
-  delegate({ brief, kind, mode = 'implement', repo, title, note, context, model, effort }: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } {
+  async startTeam(input: PlanInput, signal: AbortSignal, session: string) {
+    await this.recovery
     signal.throwIfAborted()
-    const id = randomUUID()
+    if (!this.teams?.available || this.cleanup.signal.aborted) return { status: 409, code: 'team_unavailable' }
+    try {
+      return { status: 200, ...await this.teams.start(input, session) }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Duplicate teamId') return { status: 409, code: 'duplicate_team' }
+      return { status: 400, code: 'team_start_rejected' }
+    }
+  }
+
+  delegate(input: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } {
+    signal.throwIfAborted()
+    const ticket = this.createTicket(randomUUID(), input, initiatorSession)
+    this.enqueue(ticket)
+    return { ticketId: ticket.id }
+  }
+
+  private createTicket(id: string, { brief, kind, mode = 'implement', repo, title, note, context, model, effort }: Delegation,
+    initiatorSession: string, binding?: TeamBinding) {
     title ??= brief.trim().split(/\r?\n/, 1)[0].slice(0, 80)
     const { dir, branch } = this.worktrees.location({ ticketId: id, slug: ticketSlug(title) })
     const ticket = this.store.createTicket({
@@ -454,13 +504,12 @@ export class FleetRuntime {
       model: model?.trim(), effort: kind === 'agy' ? undefined : effort,
       writeScope: this.scheduler.writeScope(kind, mode), initiatorSession,
       policyRevision: this.store.getVersionedSetting(judgeKey).revision,
-    }, note)
+    }, note, binding)
     this.recordTrace(id, { event: 'delegate', kind, mode, attempt: ticket.attempts })
     if (kind === 'agy' && effort) {
       this.recordTrace(id, { event: 'warning', message: 'effort ignored for agy', kind, attempt: ticket.attempts })
     }
-    this.enqueue(ticket)
-    return { ticketId: id }
+    return ticket
   }
 
   private scopedTicket(id: string, session?: string, hideForeign = false) {

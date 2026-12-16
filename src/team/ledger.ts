@@ -176,9 +176,11 @@ export abstract class TeamLedger {
         team = await this.getTeam(teamId)
       }
       if (!team) throw new Error('Team not found')
+      const { planDigest, schemaVersion } = team
       const before = JSON.stringify(team)
       const value = await change(team)
       if (team.teamId !== teamId) throw new Error('Cannot change teamId')
+      if (team.planDigest !== planDigest || team.schemaVersion !== schemaVersion) throw new Error('Immutable team plan')
       if (before === JSON.stringify(team)) return value
       const next = deriveTeamState(team.tasks, team.cancelledByHost)
       if (team.state !== next) assertTransition(team.state, next)

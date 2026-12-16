@@ -42,7 +42,7 @@ function record(attempt: Attempt, result: AttemptResult) {
 const finalResultSchema = resultSchema.extend({ retry: z.boolean().default(false) })
 
 export class TeamService extends TeamLedger {
-  private readonly maxConcurrency: number
+  protected readonly maxConcurrency: number
 
   constructor(config: Pick<DeploymentConfig, 'stateDir' | 'team'>) {
     super(config)
@@ -64,9 +64,16 @@ export class TeamService extends TeamLedger {
     return summarizeTeam(team)
   }
 
+  private updateLegacy<T>(teamId: string, change: (team: Team) => T, requestId?: string) {
+    return this.update(teamId, team => {
+      if (team.planDigest) throw new Error('Immutable static team')
+      return change(team)
+    }, requestId)
+  }
+
   async addTask(teamId: string, input: TaskSpec) {
     const spec = taskSpecSchema.parse(input)
-    return this.update(teamId, team => {
+    return this.updateLegacy(teamId, team => {
       if (isTerminal(team.state)) throw new Error('Team is terminal')
       if (team.tasks.some(task => task.taskKey === spec.taskKey)) throw new Error('Duplicate taskKey')
       const task = queued(spec)
@@ -76,7 +83,7 @@ export class TeamService extends TeamLedger {
   }
 
   transitionTask(teamId: string, taskKey: string, next: TeamState) {
-    return this.update(teamId, team => {
+    return this.updateLegacy(teamId, team => {
       const task = findTask(team, taskKey)
       assertTransition(task.state, next)
       if (active(task)) throw new Error('Transition the active attempt first')
@@ -90,7 +97,7 @@ export class TeamService extends TeamLedger {
     const { requestId, ticketId = null, runId = null, generation = null } = startSchema.parse(input)
     // Subsequent result updates may fill bindings unknown to the original caller.
     const initial = { ticketId, runId, generation }
-    return this.update(teamId, team => {
+    return this.updateLegacy(teamId, team => {
       const task = findTask(team, taskKey)
       for (const other of team.tasks) {
         const previous = other.attempts.find(a => a.requestId === requestId)
@@ -98,24 +105,28 @@ export class TeamService extends TeamLedger {
         if (task !== other || !isDeepStrictEqual(initial, previous.initial)) throw new Error('Conflicting requestId')
         return previous
       }
-      if (isTerminal(team.state) || isTerminal(task.state)) throw new Error('Task is terminal')
-      if (active(task)) throw new Error('Task already has an active attempt')
-      if (team.tasks.filter(active).length >= this.maxConcurrency) throw new Error('Team maxConcurrency exceeded')
-      if (task.state !== 'running') assertTransition(task.state, 'running')
-      task.state = 'running'
-      const attempt: Attempt = {
-        requestId, initial, ...initial, state: 'running', startedAt: Math.max(Date.now(), team.updatedAt), endedAt: null,
-        reportId: null, evidenceDigest: null, reviewVerdict: null, productionAccepted: null, error: null, stopReason: null,
-        tokens: null, elapsedMs: null, retry: false,
-      }
-      task.attempts.push(attempt)
-      return attempt
+      return this.beginAttempt(team, task, requestId, initial)
     }, requestId)
+  }
+
+  protected beginAttempt(team: Team, task: Task, requestId: string, initial: Attempt['initial']) {
+    if (isTerminal(team.state) || isTerminal(task.state)) throw new Error('Task is terminal')
+    if (active(task)) throw new Error('Task already has an active attempt')
+    if (team.tasks.filter(active).length >= this.maxConcurrency) throw new Error('Team maxConcurrency exceeded')
+    if (task.state !== 'running') assertTransition(task.state, 'running')
+    task.state = 'running'
+    const attempt: Attempt = {
+      requestId, initial, ...initial, state: 'running', startedAt: Math.max(Date.now(), team.updatedAt), endedAt: null,
+      reportId: null, evidenceDigest: null, reviewVerdict: null, productionAccepted: null, error: null, stopReason: null,
+      tokens: null, elapsedMs: null, retry: false,
+    }
+    task.attempts.push(attempt)
+    return attempt
   }
 
   transitionAttempt(teamId: string, taskKey: string, requestId: string, next: TeamState) {
     if (isTerminal(next)) return this.finalizeAttempt(teamId, taskKey, requestId, next)
-    return this.update(teamId, team => {
+    return this.updateLegacy(teamId, team => {
       const task = findTask(team, taskKey)
       const attempt = findAttempt(task, requestId)
       assertTransition(attempt.state, next)
@@ -127,7 +138,7 @@ export class TeamService extends TeamLedger {
 
   async recordAttemptResult(teamId: string, taskKey: string, requestId: string, input: AttemptResult) {
     const result = resultSchema.parse(input)
-    return this.update(teamId, team => record(findAttempt(findTask(team, taskKey), requestId), result))
+    return this.updateLegacy(teamId, team => record(findAttempt(findTask(team, taskKey), requestId), result))
   }
 
   async finalizeAttempt(teamId: string, taskKey: string, requestId: string, next: TerminalState,
@@ -135,7 +146,7 @@ export class TeamService extends TeamLedger {
     const { retry, ...result } = finalResultSchema.parse(input)
     if (!isTerminal(next)) throw new Error('Expected terminal attempt state')
     if (retry && next !== 'failed' && next !== 'timed_out') throw new Error('Only failure or timeout may request retry')
-    return this.update(teamId, team => {
+    return this.updateLegacy(teamId, team => {
       const task = findTask(team, taskKey)
       const attempt = findAttempt(task, requestId)
       if (attempt.state === next && attempt.retry === retry) return record(attempt, result)

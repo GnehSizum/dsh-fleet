@@ -37,7 +37,7 @@ export const redRuleSummary = redRules.map(([name]) => name.replaceAll('_', ' ')
 
 // Vendor orchestration tools are disabled by default inside a Fleet ticket.
 // The pattern matches tool names / Codex item types, never arbitrary file paths.
-const nestedOrchestrationPattern = /(?:^|[_.\-\s])(?:swarm|teamwork|workflow|workflows|subagent|subagents|spawn_agent|spawn_subagent|agent_team|team_agent|collab|collab_tool_call|multi_agent)(?:$|[_.\-\s])/i
+const nestedOrchestrationPattern = /(?:^|[_.\-\s])(?:swarm|teamwork|workflow|workflows|subagent|subagents|spawn_agent|spawn_subagent|fleet_team_start|agent_team|team_agent|collab|collab_tool_call|multi_agent)(?:$|[_.\-\s])/i
 
 export function nestedOrchestration(name: string | undefined): string | undefined {
   if (!name) return undefined

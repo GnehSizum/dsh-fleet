@@ -2,6 +2,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
+import { planSchema } from '../team/plan.ts'
 import { teamIdSchema } from '../team/state.ts'
 import { waitSchema } from '../team/wait.ts'
 import { contextSchema } from './context.ts'
@@ -95,6 +96,8 @@ export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
       ({ ticketId, limit, global }) => fleet.trace(ticketId, limit, session(global))))
     const cancelTicket = z.strictObject({ ticketId, global, reason: z.string().min(1) })
     if (fleet.teams) {
+      disposers.push(register(agent, 'fleet_team_start', 'Start only a fixed DAG explicitly approved by the host. Never infer approval, expand scope, or split tasks. No automatic retries or executor changes.',
+        planSchema, (args, signal) => fleet.startTeam(args, signal, agent.id), 'Invalid approved team plan.'))
       const detached = new AbortController()
       disposers.push(() => detached.abort())
       disposers.push(register(agent, 'fleet_wait', 'Wait for this session’s ticket to settle or block, or for a team or task to settle or wait. Supply ticketId or teamId with optional taskKey. Timeout never cancels work.',

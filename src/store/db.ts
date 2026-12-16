@@ -88,7 +88,7 @@ export interface RunPermissions {
 
 // Frozen rows survive TTL cleanup and stale scheduler tokens. Only explicit
 // host repair after inspection can restore an ordinary expiry.
-const frozenExpiry = Number.MAX_SAFE_INTEGER
+export const frozenExpiry = Number.MAX_SAFE_INTEGER
 
 export interface PathLease {
   token: string
@@ -180,6 +180,13 @@ export interface Fallback {
   to: AgentKind
   code: string
   category?: FailureCategory
+}
+
+export interface TeamBinding {
+  teamId: string
+  taskKey: string
+  requestId: string
+  planDigest: string
 }
 
 type NewTicket = Pick<Ticket, 'id' | 'title' | 'brief' | 'context' | 'kind' | 'repo' | 'cwd' | 'branch' |
@@ -484,7 +491,7 @@ export class TicketStore {
     })
   }
 
-  createTicket(input: NewTicket, note?: string): Ticket {
+  createTicket(input: NewTicket, note?: string, team?: TeamBinding): Ticket {
     const mode = input.mode ?? 'implement'
     if (mode === 'plan' && input.kind !== 'codex') throw new Error('mode="plan" requires kind="codex"')
     return this.write(() => {
@@ -499,8 +506,20 @@ export class TicketStore {
           input.context === undefined ? null : JSON.stringify(contextSchema.parse(input.context)))
       this.changedTicket = input.id
       this.insertAudit(input.id, 'main', 'delegate', mode === 'plan' ? JSON.stringify({ mode, note }) : note ?? '')
+      // Publish the immutable team marker in the same transaction as the ticket.
+      if (team) this.insertAudit(input.id, 'foreman', 'team_dispatch', JSON.stringify(team))
       return this.requireTicket(input.id)
     })
+  }
+
+  teamDispatches() {
+    return this.db.prepare(`SELECT ticket_id AS ticketId, detail FROM audit
+      WHERE actor = 'foreman' AND action = 'team_dispatch'`).all() as { ticketId: string; detail: string }[]
+  }
+
+  teamBinding(id: string): string | undefined {
+    return this.db.prepare(`SELECT detail FROM audit WHERE ticket_id = ? AND action = 'team_dispatch'
+      AND actor = 'foreman' ORDER BY id LIMIT 1`).get(id)?.detail as string | undefined
   }
 
   getTicket(id: string): Ticket | undefined {
@@ -635,7 +654,10 @@ export class TicketStore {
   }
 
   updateTicket(id: string, patch: TicketUpdate): Ticket {
-    return this.write(() => this.saveTicket(id, patch))
+    return this.write(() => {
+      if (this.teamBinding(id) !== undefined) this.changedTicket = id
+      return this.saveTicket(id, patch)
+    })
   }
 
   private queuedTicket(expected: Ticket): Ticket | undefined {
@@ -714,9 +736,10 @@ export class TicketStore {
   }
 
   // A partial counter is a lower bound, even when the exact total is unknown.
-  knownTokens(ticketId: string): number | null {
+  knownTokens(ticketId: string, source?: 'executor' | 'notification'): number | null {
     return this.db.prepare(`SELECT sum(coalesce(total_tokens, input_tokens, output_tokens)) AS known
-      FROM runs JOIN run_usage USING (run_id) WHERE ticket_id = ?`).get(ticketId)!.known as number | null
+      FROM runs JOIN run_usage USING (run_id) WHERE ticket_id = ? AND (? IS NULL OR source = ?)`)
+      .get(ticketId, source ?? null, source ?? null)!.known as number | null
   }
 
   usageByRun(ticketId: string) {
@@ -727,12 +750,21 @@ export class TicketStore {
   }
 
   recordCost(event: CostEvent) {
-    return insertCost(this.db, event)
+    const inserted = insertCost(this.db, event)
+    if (inserted) this.costChanged(event.runId)
+    return inserted
   }
 
   costSummary(ticketId: string, filter?: CostFilter) {
     const ticket = this.getTicket(ticketId)
     if (ticket) return summarizeCost(this.db, ticket, filter)
+  }
+
+  private costChanged(runId: string) {
+    const id = this.db.prepare('SELECT ticket_id FROM runs WHERE run_id = ?').get(runId)?.ticket_id
+    if (typeof id !== 'string') return
+    if (this.db.isTransaction) this.changedTicket = id
+    else this.changes.publish(id)
   }
 
   recordUsage(runId: string, usage: Usage, source: 'executor' | 'notification' = 'executor', seq = -1) {
@@ -746,6 +778,7 @@ export class TicketStore {
         total_tokens = coalesce(excluded.total_tokens, total_tokens,
           coalesce(excluded.input_tokens, input_tokens) + coalesce(excluded.output_tokens, output_tokens))`)
       .run(runId, source, seq, input, output, total)
+    this.costChanged(runId)
   }
 
   notificationRun(session: string, message: string, ticketId: string, generation: number) {
@@ -778,6 +811,7 @@ export class TicketStore {
     this.write(() => {
       if (!this.getTicket(ticketId)) return
       this.db.prepare('UPDATE path_leases SET expires_at = ? WHERE ticket_id = ?').run(frozenExpiry, ticketId)
+      this.changedTicket = ticketId
       const now = Date.now()
       const insert = this.db.prepare(`INSERT INTO path_leases
         (token, repo, ticket_id, path, acquired_at, renewed_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -915,6 +949,7 @@ export class TicketStore {
       if (baseCommit && !ticket.baseCommit) {
         this.db.prepare('UPDATE tickets SET base_commit = ? WHERE id = ?').run(baseCommit, ticket.id)
       }
+      if (this.teamBinding(ticket.id) !== undefined) this.changedTicket = ticket.id
       const updated = this.saveTicket(ticket.id, ticketPatch)
       this.db.prepare(`UPDATE runs SET external_id = ?, pid = ?, pid_start = ?,
         prompt_version = ?, prompt_fragments = ?, package_version = ?, prompt_revision = ?, prompt_overrides = ?,
@@ -939,6 +974,7 @@ export class TicketStore {
       if (!this.isRunCurrent(runId)) return
       const { ticketId } = this.getRun(runId)!
       const ticket = this.requireTicket(ticketId)
+      if (this.teamBinding(ticketId) !== undefined) return
       this.endRun(runId, 'retry', reason)
       const next = this.saveTicket(ticketId, { externalId: undefined, attempts: ticket.attempts + Number(increment) })
       return this.bindRun(next, hostId, Date.now())
@@ -949,6 +985,7 @@ export class TicketStore {
     return this.write(() => {
       if (!this.isRunCurrent(runId)) return
       const { ticketId } = this.getRun(runId)!
+      if (this.teamBinding(ticketId) !== undefined) return
       const { from, to, code } = fallback
       const { mode, writeScope } = this.requireTicket(ticketId)
       if (to !== 'codex' && (mode === 'plan' || writeScope === 'read-only')) throw new Error('降级会放宽写权限')
@@ -1059,6 +1096,7 @@ export class TicketStore {
 
   answer(ticketId: string, { attentionId, requestId, answer }: AnswerRequest): AnswerResult {
     return this.write(() => {
+      if (this.teamBinding(ticketId) !== undefined) return { status: 409 }
       const replay = this.db.prepare('SELECT * FROM attention WHERE request_id = ?').get(requestId)
       if (replay) {
         if (replay.ticket_id !== ticketId || replay.attention_id !== attentionId || replay.answer !== answer) return { status: 409 }
@@ -1107,6 +1145,7 @@ export class TicketStore {
     const { requestId } = request
     const ticket = this.getTicket(ticketId)
     if (!ticket) return { status: 404 }
+    if (this.teamBinding(ticketId) !== undefined) return { status: 409, code: 'static_team' }
     const retryModel = overrides ? JSON.stringify({ model: overrides.model, effort: overrides.effort }) : null
     const replay = this.db.prepare('SELECT ticket_id, generation, kind, text, retry_model FROM inputs WHERE request_id = ?').get(requestId)
     if (replay) {
@@ -1250,6 +1289,7 @@ export class TicketStore {
       const replay = this.replayReview(request, reviewer)
       if (replay) return replay
       const { ticketId, requestId, expectedGeneration, expectedRunId, expectedReportId, verdict, summary, findings, rework } = request
+      if (rework && this.teamBinding(ticketId) !== undefined) return { status: 409, code: 'static_team' }
       const degradation = policy?.degradation
       if (verdict === 'passed' && !policy?.models.crossFamily && !degradation) return { status: 409, code: 'cross_family_required' }
       if (degradation && (!degradation.reason.trim() || !degradation.scope.trim() || verdict !== 'passed')) {
@@ -1517,6 +1557,7 @@ export class TicketStore {
     const rechecking = ticket.state === 'blocked'
     const details = typeof observation === 'string' ? { probe: observation } : observation
     const result = details.probe
+    if (result === 'gone' && this.teamBinding(ticketId) !== undefined) throw new Error('Static ticket cannot be requeued')
     if (result === 'gone' && this.db.prepare('SELECT 1 FROM path_leases WHERE ticket_id = ? AND expires_at = ?')
       .get(ticketId, frozenExpiry)) throw new Error('Frozen paths require host inspection')
     if (result === 'gone') {
