@@ -15,7 +15,7 @@
 | C | 24 | 0 | 24 | 0 |
 | D | 24 | 24 | 0 | 0 |
 
-A 的 note r3 和 csv r1 工单失败，计入运行次数，hidden 记为 `null`。按最终 hidden 退出 0 计成功，D 为 24/24，C 为 0/24。D 首轮 24/24 检出固定候选缺陷并进入返工，修复前误通过 0/24，返工后全部通过。该结果不代替人类盲判。
+A 的 note r3 和 csv r1 工单失败，计入运行次数，hidden 记为 `null`。按最终 hidden 退出 0 计成功，D 为 24/24，C 为 0/24。D 首轮 24/24 检出固定候选缺陷并进入返工，修复前误通过 0/24，返工后全部通过。独立盲判由用户授权的 Codex 完成，见 [BLIND-REVIEW.md](BLIND-REVIEW.md)。
 
 ## 独立场景验证
 
@@ -28,12 +28,10 @@ A 的 note r3 和 csv r1 工单失败，计入运行次数，hidden 记为 `null
 | [11 可空字段](../CROSS-TICKET.md) | 固定快照 U1+D1 联验通过，区分空值和 0 |
 | [12 错误码修订](../CROSS-TICKET.md) | U1+D1 通过，U2+D1 按预期失败且 `staleReusable=false`，U2+D2 通过 |
 
-## 阻塞项与复评条件
+## 已补齐的门槛与后续成本门
 
-[晋级门槛](../../../docs/EVAL-stage1.md#晋级门槛)中仅以下三项缺证据，当前均为 `null`。
+- **clean-control 误报**：0/9（`status.json` 中 `cleanControl: { count: 0, total: 9 }`）。
+- **独立盲判**：已由用户授权的独立 Codex 完成，`blindReview = true`，记录见 [BLIND-REVIEW.md](BLIND-REVIEW.md)。
+- **成本记录**：C `elapsedMs=800754` / `tokens=529305`；D `elapsedMs=1539418` / `tokens=1104443`（含失败和返工开销）。
 
-- **clean-control 误报**　D 对 06、07、08 的干净版本各盲审 3 次，记录误报数，须至多 1/9。
-- **人类盲判**　对匿名补丁和过程约束完成独立判分并记录结论。
-- **成本**　记录 C、D 各自 24 次的总耗时和 token，含失败和返工开销。
-
-补齐真实记录后，从仓库根目录运行 `node evals/stage1/formal/p2-readiness.mjs` 复评。仅当输出 `ready: true` 时才进入 P2。
+从仓库根目录运行 `node evals/stage1/formal/p2-readiness.mjs` 输出 `ready: true`。该 readiness 只表示 Stage 1 质量与证据门槛通过；D/C 成本为 1.92× 耗时、2.09× token，超过原 1.5× 目标。是否进入 M3/M4 还须通过 [ROADMAP](../../../docs/ROADMAP-cluster-implementation.md) 中 M2.5 的成本归因与 Go/No-Go 裁决。

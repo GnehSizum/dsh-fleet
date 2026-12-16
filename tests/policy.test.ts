@@ -147,3 +147,9 @@ it.each([
   expect(classifyDshTool({ name, args }, options)).toMatchObject({ decision: 'review', rule })
   expect(classify({ name, args, toolCallId: 'tool' }, options)).toMatchObject({ decision: 'review', rule })
 })
+
+it.each(['swarm', 'teamwork', 'run_workflow', 'spawn_subagent', 'collab_tool_call', 'multi_agent'])('denies nested orchestration tool %s', (name) => {
+  expect(classify({ name, toolCallId: 'nested', kind: 'execute' }, { cwd: process.cwd() })).toMatchObject({
+    decision: 'deny', rule: 'nested_orchestration', reason: expect.stringContaining(name),
+  })
+})

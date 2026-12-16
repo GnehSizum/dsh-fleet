@@ -1,7 +1,7 @@
 # Fleet × DSH Subagent 智能协作改进计划
 
-> 状态：P0 已实现（0.26.0，2026-12-13）；P1–P4 仍为设计稿。基于 dsh-fleet 0.25.0 与 DSH 0.3.0-rc.1。
-> P0 交付：Context Pack、只读取证、结构化审查、原票返工；自动 Verifier 与 Foreman 属 P1。
+> 状态：P0 已实现（0.26.0）；独立 Gate 0 与 Verifier 已在 0.27.0–0.29.15 落地。当前执行路线统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)：先完成 M1/M2 的执行器与 Gate 可靠性及 M2.5 成本门，再进入 M3/M4 的团队基础与受限 Foreman。
+> 本文保留双层协作模型与设计依据；Foreman、team ledger、fleet_wait 等后续范围以 ROADMAP 为准。
 
 ## 1. 结论
 
@@ -309,31 +309,13 @@ Foreman 不是替代 Fleet，而是用内置 subagent 承载“工头”角色�
 
 ## 14. 路线图
 
-### 近期（P0）
+当前执行路线、阶段目标、交付和退出条件统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
 
-1. 结构化 brief/Context Pack；
-2. 只读 evidence + 独立 Verifier；
-3. 根会话主持一次审查 + 一次返工；
-4. 不改外部 provider、不引入 DAG。
-
-验收：能稳定发现真实缺陷，拒绝过期结果，相同预算下质量提升。
-
-### 中期（P1/P2）
-
-1. Foreman preset、受限工具、根授权绑定；
-2. `fleet_wait`、事件驱动唤醒、失败接管；
-3. teamId、双层观测；
-4. 按需 Liaison；
-5. 对照试验决定自动返工和专属 liaison。
-
-验收：Foreman 离线不影响工单，无重复派工/通知，多票任务减少人工协调。
-
-### 长期（P3/P4）
-
-1. external provider 兼容入口（可选）；
-2. 上游持久外部任务成员；
-3. 多厂商统一身份与能力协商；
-4. 保持旧 external 行为和现有 Fleet 生命周期兼容。
+- P0 已实现：Context Pack、只读取证、结构化审查、原票返工；独立 Gate 0 与 Verifier 已落地。
+- M1/M2 先收口执行器默认关闸、超时治理、`ownedPaths` 租约与并发边界、反作弊分级和跨家族异构 Verifier；
+- M2.5 是进入团队阶段前的成本归因与 Go/No-Go 门；
+- M3/M4 对应本计划中的团队状态基础、`fleet_wait`、team ledger 与受限 Foreman；Foreman 只作为宿主审批约束下的静态派发器试点。
+- P3/P4、Liaison 与厂商受控嵌套不属本轮范围，待后续单独评估。
 
 ## 15. 风险
 

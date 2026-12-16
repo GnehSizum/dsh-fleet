@@ -35,6 +35,17 @@ const redRules: [string, RegExp][] = [
 
 export const redRuleSummary = redRules.map(([name]) => name.replaceAll('_', ' ')).join(', ')
 
+// Vendor orchestration tools are disabled by default inside a Fleet ticket.
+// The pattern matches tool names / Codex item types, never arbitrary file paths.
+const nestedOrchestrationPattern = /(?:^|[_.\-\s])(?:swarm|teamwork|workflow|workflows|subagent|subagents|spawn_agent|spawn_subagent|agent_team|team_agent|collab|collab_tool_call|multi_agent)(?:$|[_.\-\s])/i
+
+export function nestedOrchestration(name: string | undefined): string | undefined {
+  if (!name) return undefined
+  const normalized = name.trim()
+  if (!normalized) return undefined
+  return nestedOrchestrationPattern.test(normalized) ? normalized : undefined
+}
+
 // Darwin keeps per-user temporary files under TMPDIR; Linux tools still expect /tmp.
 export const temporaryRoots: readonly string[] = Object.freeze([...new Set(['/tmp', tmpdir()])])
 
@@ -165,6 +176,8 @@ function classifyWritePaths(paths: string[], cwd: string, resolvePath = (path: s
 
 export function classify(toolCall: ToolCall, { cwd }: { cwd: string }): PolicyDecision {
   const { name = '', kind, args = {}, locations = [] } = toolCall
+  const nested = nestedOrchestration(name)
+  if (nested) return { decision: 'deny', rule: 'nested_orchestration', reason: `Nested orchestration tool is disabled: ${nested}` }
   if (writeTools.has(name)) return classifyWritePaths(locations.map(({ path }) => path), cwd)
   if (readTools.has(name)) return allow()
   if (kind === 'edit' || kind === 'delete' || kind === 'move') {

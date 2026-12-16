@@ -2,6 +2,8 @@
 
 普通根会话可以调用 `fleet_verify` 委托本地 DSH 子会话独立验收，也可以用 `fleet_evidence` 取证后自行调用 `fleet_review`。这三个工具均不挂载到 worker、普通子会话和工具权限裁决会话。`fleet_verify` 仅处理当前根会话发起的工单。手动取证和审查默认限当前会话，跨会话管理须显式设置 `global: true`。
 
+> 本文描述当前已实现的 Gate 0/1 行为。M2 计划中的派工前 `ownedPaths` 原子预留与租约、同 worktree 并发边界、增量反作弊扫描和跨 provider/model family 异构模型强制尚未实现，概览见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
+
 返工遇到待答问题时，只有发起工单的根会话能通过 `fleet_answer` 转交用户明确给出的答案。授权由用户决定，worker 和 Verifier 均不能自行授权。
 
 ## 按需调用 fleet_verify
@@ -68,7 +70,7 @@ review:
 
 ### 写后范围检查
 
-`ownedPaths` 最多 50 项，每项最多 300 字符。填写仓库相对路径，用 `/` 分段，不接受绝对路径、盘符、反斜杠、控制字符或 `..` 路径段。**只用于范围检查，不授予写权限。** `files` 仍只提供参考，`nonGoals` 由审查者判断。
+`ownedPaths` 最多 50 项，每项最多 300 字符。填写仓库相对路径，用 `/` 分段，不接受绝对路径、盘符、反斜杠、控制字符或 `..` 路径段。**只用于范围检查，不授予写权限。** `files` 仍只提供参考，`nonGoals` 由审查者判断。派工前的路径预留、并发交集检查与租约回收属于 M2 计划，当前尚未实现。
 
 取证按 Git 实际变更检查新增、修改、删除和未忽略的未跟踪文件。重命名按删除和新增分别检查。路径区分大小写，匹配完整路径或目录内文件，`src` 和 `src/` 均覆盖 `src/a.ts`，不覆盖 `src-old/a.ts`。未填写或列表为空时 `scope.status` 为 `skipped`。否则返回 `passed` 或 `failed`，`scope.unowned` 列出越界路径，`scope.violations` 给出每项路径和错误码。派工前的并发路径交集检查留到 team 阶段。
 

@@ -49,6 +49,9 @@ export const Config = Schema.object({
     ds: Schema.natural().min(1).default(defaultPools.ds),
   }).default({}),
   timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(1_800_000),
+  // Preferred total duration limit; timeoutMs remains a legacy alias.
+  maxDurationMs: Schema.natural().min(1).max(2_147_483_647),
+  idleTimeoutMs: Schema.natural().min(1).max(2_147_483_647).default(600_000),
   baseRef: Schema.string().min(1).default('HEAD'),
   review: Schema.object({
     enabled: Schema.boolean().default(true),

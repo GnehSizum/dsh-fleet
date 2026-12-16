@@ -1,12 +1,14 @@
 import { z } from 'zod'
 import { checkToolVerdict, reviewToolCall, type ToolJudge, type ToolReviewer } from '../app/judge.ts'
+import { redact } from '../app/redact.ts'
 import { classify, policyAuditDetail, type ToolCall } from '../permissions/policy.ts'
 import { describeInvalidReport, parseFinalReport, parseReport } from '../reports/parse.ts'
 import { reportSchema } from '../reports/schema.ts'
 import type { TicketStore } from '../store/db.ts'
 import { AcpClient, AcpError, spawnAcp, type AcpTransport } from './acp.ts'
 import { failure, type AgentAdapter, type RunHandle, type RunResult, type StartSpec } from './adapter.ts'
-import { executorFailure, resumeUnavailable } from './errors.ts'
+import { executorFailure, failureFromStop, resumeUnavailable } from './errors.ts'
+import type { GuardProbe } from './guard.ts'
 import { probeProcess, ProcessStop } from './process.ts'
 
 const initialized = z.object({ agentInfo: z.object({ name: z.literal('Antigravity ACP Server') }) })
@@ -77,6 +79,7 @@ export class AgyAdapter implements AgentAdapter {
     private readonly transport: (cwd: string) => AcpTransport = spawnAcp,
     private readonly judge?: ToolJudge,
     private readonly reviewer?: ToolReviewer,
+    private readonly guard?: GuardProbe,
   ) {}
 
   start(spec: StartSpec): Promise<RunHandle> {
@@ -94,7 +97,17 @@ export class AgyAdapter implements AgentAdapter {
       ? signal.reason : new ProcessStop('cancelled', 'Cancelled')
     if (signal.aborted) {
       const { code, message } = abortReason()
-      return { externalId: '', done: Promise.resolve(failure(code, message, code)), cancel: async () => {} }
+      return { externalId: '', done: Promise.resolve(failureFromStop(new ProcessStop(code, message))), cancel: async () => {} }
+    }
+    const capability = await this.guard?.ensure()
+    if (capability && !capability.ok) {
+      return { externalId: '',
+        done: Promise.resolve(failure('nested_guard_unavailable', capability.message, 'config')),
+        async cancel() {} }
+    }
+    if (signal.aborted) {
+      const { code, message } = abortReason()
+      return { externalId: '', done: Promise.resolve(failureFromStop(new ProcessStop(code, message))), cancel: async () => {} }
     }
 
     const transport = this.transport(cwd)
@@ -164,7 +177,9 @@ export class AgyAdapter implements AgentAdapter {
           const { status, ...toolCall } = parsed.data
           const { rule, reason } = decide(toolCall, 'tool_call')
           // Commands are rejected through request_permission, even when a notification arrives first.
-          if (rule === 'write_outside_worktree') stop(failure('policy_violation', reason, 'task'))
+          if (rule === 'write_outside_worktree' || rule === 'nested_orchestration') {
+            stop(failure('policy_violation', reason, 'task'))
+          }
           spec.onEvent({ type: 'tool_call', toolCall, status })
           break
         }
@@ -220,10 +235,10 @@ export class AgyAdapter implements AgentAdapter {
 
     const onAbort = () => {
       const { code, message } = abortReason()
-      stop(failure(code, message, code))
+      stop(failureFromStop(new ProcessStop(code, message)))
     }
     signal.addEventListener('abort', onAbort, { once: true })
-    const timeout = setTimeout(() => stop(failure('timeout', `Timed out after ${timeoutMs} ms`, 'timeout')), timeoutMs)
+    const timeout = setTimeout(() => stop(failureFromStop(new ProcessStop('timeout', `Timed out after ${timeoutMs} ms`))), timeoutMs)
     if (signal.aborted) onAbort()
 
     const prompt = async (): Promise<RunResult> => {
@@ -294,6 +309,7 @@ export class AgyAdapter implements AgentAdapter {
 
     const done = async (): Promise<RunResult> => {
       let result: RunResult
+      let closed: { code: number | null; stderr: string; error?: Error } | undefined
       try {
         if (transport.identity) spec.onEvent({ type: 'spawned', ...transport.identity })
         result = await prompt()
@@ -305,11 +321,14 @@ export class AgyAdapter implements AgentAdapter {
         permissionLifetime.abort()
         transport.input.end()
         escalate()
-        await transport.closed
+        closed = await transport.closed
         clearTimeout(timeout)
         clearTimeout(termTimer)
         clearTimeout(killTimer)
         signal.removeEventListener('abort', onAbort)
+      }
+      if (stopped && !stopped.error.evidence && closed?.stderr.trim()) {
+        stopped.error.evidence = redact(closed.stderr).trim().slice(-1_000)
       }
       if (stopped?.error.category === 'timeout') stopped.error.processStopped = true
       return stopped ?? result
@@ -321,7 +340,7 @@ export class AgyAdapter implements AgentAdapter {
       done: result,
       async cancel(reason) {
         const cause = signal.aborted ? abortReason() : new ProcessStop('cancelled', reason)
-        stop(failure(cause.code, cause.message, cause.code))
+        stop(failureFromStop(cause))
         await result
       },
     }

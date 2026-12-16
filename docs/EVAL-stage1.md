@@ -2,7 +2,7 @@
 
 本规范用于检验两件事。宿主复验能否发现不可信的成功报告，独立 Verifier 能否进一步发现测试未覆盖的缺陷，并在有限返工内提高交付质量。
 
-**Stage 1.11（0.29.11）已完成 8 个固定候选的 96 次配对运行和 4 项独立场景验证。** 仍缺 clean-control 误报、盲判和成本记录，[暂不进入 P2](../evals/stage1/formal/P2-READINESS.md)。
+**Stage 1.11（0.29.15）已完成 8 个固定候选的 96 次配对运行、4 项独立场景验证、clean-control 误报 0/9、盲判和成本记录；** [P2 readiness](../evals/stage1/formal/P2-READINESS.md) 当前为 `ready: true`。该 readiness 只覆盖质量与证据完整性；成本门槛见下文 M2.5 说明。
 
 ## 对比组与预算
 
@@ -66,7 +66,9 @@ A、B 都经 Fleet 派发，二者的差异反映 Context Pack 的影响。C 与
 1. **覆盖**　`completedTasks = 8`，`totalRuns = 96`，每组 `runs = 24`，各题每组 3 个 hidden 结果与成功数一致。06、08、11、12 各自的 `scenarioOnly[id].verified` 均为 `true`。
 2. **质量**　D 的 `finalSuccess` 为 24/24 且不低于 C，`detection` 为 24/24，`falsePass` 为 0/24。
 3. **误报**　`cleanControl` 必须有 9 次干净对照，误报至多 1 次。
-4. **盲判与成本**　人类盲判结论已记录（`blindReview = true`），`cost` 中 C、D 的 `elapsedMs` 和 `tokens` 齐全。只检查成本记录是否完整，不要求单位成功成本比。
+4. **盲判与成本记录**　独立盲判结论已记录（`blindReview = true`；0.29.15 为用户授权的独立 Codex 盲判），`cost` 中 C、D 的 `elapsedMs` 和 `tokens` 齐全。晋级脚本只检查成本记录是否完整，不要求单位成功成本比。
+
+> **成本门禁（M2.5）**：推荐路线保留原 1.5× 成本目标。当前 D/C 为 1.92× 耗时、2.09× token，未达到原目标；因此在进入 M3/M4 前需完成 M2.5 分项归因、降本验证与宿主 Go/No-Go 裁决。质量评测 `ready: true` 不能替代成本门禁；调整成本口径须留痕并保留原口径对照。
 
 ## Pilot 记录（2026-12-13）
 

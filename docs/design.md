@@ -295,8 +295,8 @@ queued ──launch──► running ──report(ready)──► ready ──�
 | `slots.total` | 4 | 全局并发 |
 | `slots.codex` / `slots.agy` / `slots.ds` | 2 / 2 / 2 | 分池，避免互相饿死 |
 | `slots.humanReserve` | 1 | 人追加的需求可插队（继承 prototype 的额外槽思路） |
-| `timeoutMs` | codex 30m / agy 15m / ds 30m | 到点先取消再终结 |
-| `idleTimeoutMs` | 5m 告警 / 10m 取消 | 无任何事件视为卡死 |
+| `maxDurationMs` / `timeoutMs` | codex 30m / agy 15m / ds 30m | 总时限；`maxDurationMs` 优先，`timeoutMs` 为兼容别名。到点先取消再终结 |
+| `idleTimeoutMs` | 5m 告警 / 10m 取消 | 仅结构化工具事件、实际文件差异变化、合法状态推进和新的进度摘要重置；普通 stdout/重复消息/相同摘要不重置 |
 | 瞬态故障重试 | 最多 3 次尝试 | 首次执行后最多重试两次，分别等待 15s、60s，继续使用原 worktree |
 | 供应商熔断 | 10 分钟 | 认证、地区或供应商限流故障触发对应执行器熔断 |
 
@@ -343,6 +343,7 @@ L2 不可用、超时或响应无效时，`onUnavailable` 支持 `deny`（默认
 - `fleet.judge` 保存覆盖项及整数修订号。旧设置从 0 开始。保存和恢复默认值在同一 SQLite 事务内提交覆盖项、递增修订号和设置审计。L2 按修订号、工单、工具、命令、路径和工作目录缓存有效裁决，默认 10 分钟，最多 200 条。
 - L3 继承触发升级的 L2 修订号。ACP 在发送允许选项前、DS 在调用 `next()` 前同步复查当前持久化修订号。修订号已变化的裁决在本次调用中被拒绝并审计 `stale_verdict`，由后续请求按新设置重新审查。
 - 面板可查看工单的审计与 trace。`fleet_cancel` 可取消排队中和执行中的工单，worktree 保留以供检查。
+- 嵌套编排默认关闭：Codex 启动前探测 `multi_agent*` 特性并在启动/续跑参数中全部 `--disable`，探测失败拒绝派工；Agy 在 L0 拒绝 `swarm`/`teamwork`/`workflow`/`subagent` 等工具；执行期工具事件再次检查并记审计。超时停止先 SIGTERM，限时收集脱敏输出证据，再对进程组 SIGKILL；停止原因、预算、耗时和证据写入审计与 trace。
 
 ### 7.5 仍然保留的硬约束
 

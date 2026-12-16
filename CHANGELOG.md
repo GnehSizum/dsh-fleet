@@ -2,6 +2,21 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 记录用户可感知的变更，版本号沿用项目历史。
 
+## [Unreleased]
+
+### Added
+
+- M1 执行器默认关闸：Codex 启动/续跑显式禁用 `multi_agent*` 特性，按二进制与配置指纹缓存能力探测，探测失败拒绝派发；Agy 及运行时策略拒绝 `swarm`/`teamwork`/`workflow`/`subagent` 等嵌套编排工具，违规事件记为 `guard_violation` 并中止。
+- `idleTimeoutMs` 有效进展空闲超时（仅结构化工具事件、实际文件差异变化、合法状态推进和新的进度摘要重置，达到一半记录 `idle_warning`），以及 `maxDurationMs` 总时限；超时区分 `idle_timeout` 与 `timeout`，先 SIGTERM 限时收集脱敏证据再对进程组 SIGKILL，停止原因和证据写入审计与 trace。
+
+### Changed
+
+- `timeoutMs` 保留为 `maxDurationMs` 的兼容别名；`agy.timeoutMs` 在显式配置 `maxDurationMs` 时统一受总时限覆盖。
+
+### Docs
+
+- 更新 CLUSTER-ARCHITECTURE、ROADMAP、PLAN-subagent-collaboration、VERIFIER、EVAL-stage1 和 P2-READINESS，冻结三方收敛的 M1→M2→M2.5→M3→M4 路线并修正过期状态。
+
 ## [0.29.15] - 2026-12-16
 
 ### Tests / Docs

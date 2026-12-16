@@ -9,7 +9,9 @@ import { redactedJson } from './redact.ts'
 import type { PromptMetadata } from './prompt.ts'
 
 export type TraceDetails =
-  | { event: 'delegate' | 'queued' | 'started' | 'timeout' | 'cancelled' | 'waiting' }
+  | { event: 'delegate' | 'queued' | 'started' | 'cancelled' | 'waiting' }
+  | { event: 'timeout'; reason?: 'idle' | 'duration'; timeoutMs?: number }
+  | { event: 'guard_violation'; rule: string; tool?: string }
   | { event: 'progress'; summary: string }
   | { event: 'resume_fallback'; message: string }
   | ({ event: 'launch' } & Partial<PromptMetadata & ExecutionConfig>)

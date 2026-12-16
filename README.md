@@ -39,6 +39,8 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP 累计消息文本读取，DeepSeek 从宿主 transcript 读取。DS worker 使用 `fleet-<ticketId>` 会话，运行时标题为 `Fleet · <工单标题>`，执行结束后归档。续跑先恢复原会话。每次启动前，Fleet 将该轮解析出的模型和推理强度用于下一次执行。DeepSeek 通过宿主会话的模型选择接口更新，供应商沿用 `ds.provider`。
 
+**嵌套编排默认关闸**：Codex 每次启动（含续跑）都要求能力探测确认 `multi_agent` 等特性可禁用，并显式传入 `--disable` 参数关闭所有 `multi_agent*` 特性；探测按 CLI 二进制指纹和配置指纹缓存，探测失败或无法确认时拒绝派工，不静默降级。Antigravity 的 `swarm`、`teamwork`、`workflow`、`subagent` 等嵌套编排工具由 L0 策略直接拒绝；执行期发现违规工具事件或 Codex 内部协作项时，以 `policy_violation` 中止并记录审计与 trace。
+
 ## 权限模型
 
 - **L0 策略**检查 Antigravity 和 DeepSeek 的工具与作用范围。已知只读工具、边界内文件编辑及明确允许的命令可通过。红带命令和越界写入直接拒绝。缺少可核实范围的请求默认拒绝。Antigravity 在返回 ACP 权限选项前等待裁决，并在收到工作树和 `/tmp` 之外的写入通知时取消会话。**Antigravity 当前没有可强制执行的只读文件系统沙箱**：ACP 的 `--sandbox` 帮助仅声明终端限制，未提供可验证的文件工具强制隔离；Fleet 依赖 L0 拦截与独立 worktree，部分 `write_file` 可能在通知前写入，取消无法回滚已发生的写入。主工作区不受影响，但审阅/只读用途必须在合并前检查 diff；详情页也会显示此限制。DS worker 在工具执行前等待裁决。
@@ -46,6 +48,7 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 - **L2 judge**通过宿主 `llm` 服务审查范围可核实的灰区命令。关闭 judge 时拒绝灰区请求。不可用、超时或响应格式错误时，按 `judge.onUnavailable` 处理，默认拒绝。`cacheTtlMs: 0` 关闭缓存。启用缓存时最多保留 200 条，按策略修订号、工单、工具、命令或路径及工作目录区分。
 - **L3 reviewer**可接手 judge 返回 `escalate` 的请求，以及配置为升级处理的 judge 错误。专用 `fleet-reviewer` 使用宿主默认会话模型，在 `<stateDir>/review` 中串行裁决，工具禁用，每次裁决后归档。关闭 L3、缺少宿主服务、响应无效或超时（含排队）均拒绝。
 - **L4 人工裁决**尚未实现。
+- **嵌套编排默认关闭**：见上节“嵌套编排默认关闸”；Codex 内部多代理与 Antigravity 的 swarm/teamwork/workflow 工具不属于单票执行单元，M1 不提供开启开关。
 
 策略与审查决定写入审计，含层级、原因、修订号及适用的耗时和缓存命中。ACP 返回允许选项或 DS 执行工具前会复查裁决使用的设置修订号。期间设置变更时拒绝本次调用并记录 `stale_verdict`。
 
@@ -65,6 +68,8 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 重试、追加说明和回答均创建新代次，沿用工单、worktree、分支与可恢复会话。失败重试把尝试次数归零，并给执行器上次失败摘要。追加说明保留累计次数，执行器收到原任务和补充文本。回答会附上上一轮问题及用户回答。已有待答问题应走回答入口，尚未确认结束的旧执行会阻止发起新一轮。
 
 进度消息采用 `{"state":"progress","summary":"…"}`。调度器保存当前代次的最新进度并写入审计与 trace，本轮继续占用槽位。是否显示进度取决于执行器发送的消息。
+
+`idleTimeoutMs` 只认可有效进展：结构化工具事件、实际文件差异变化、状态推进和新的进度摘要。普通 stdout/消息流、重复消息、相同进度摘要和无变化事件不会重置空闲计时。达到空闲上限的一半记录一次 `idle_warning`；空闲超限以 `idle_timeout` 停止，总时限超限以 `timeout` 停止。两者都先发 `SIGTERM`，最多等待 5 秒收集脱敏输出证据，再对残留进程组发送 `SIGKILL` 并确认退出；停止原因、预算、耗时和证据写入审计与 trace。
 
 暂停或调低并发上限时，已在执行的尝试继续运行。恢复或提高上限后，调度器从队首选取第一个还有池槽位的任务。暂停状态和并发上限持久化，重启时优先于 profile 默认值。瞬态连接错误或 HTTP 408、5xx 最多尝试三次，分别退避 15 秒、60 秒。退避开始时释放全局和执行器槽位，到期后加入队尾，重新取得槽位才发起下一次尝试。等候期间可取消，调度器关闭时按已启动工单处理，且等候时间计入本轮超时预算。
 
@@ -164,7 +169,8 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `stateDir` | 绝对路径，默认 `~/.dsh/fleet`，可由 `DSH_FLEET_STATE_DIR` 覆盖。SQLite 数据库（WAL）、worktree、报告产物和 trace 均放于此。 |
 | `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds` 各为 2。面板修改的上限在 SQLite 中持久化。 |
 | `schedule.repoConcurrency` | 默认 `0`，保持原队列顺序；正数启用按仓库轮转和每仓库并发上限，仓库内保持 FIFO。 |
-| `timeoutMs` / `baseRef` | Codex 和 DeepSeek 单轮超时默认 `1800000` ms。新工作树基准默认 `HEAD`。 |
+| `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
+| `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
 | `review` | `enabled` 默认 `true`；`agentPreset` 默认 `minimal`（必须含只读/无写工具）；超时 `180000` ms；`maxReworks` 默认 `2`。 |
 | `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`（仅告警）。 |

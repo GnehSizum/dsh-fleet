@@ -1,4 +1,5 @@
 import { failure, type RunResult } from './adapter.ts'
+import type { ProcessStop } from './process.ts'
 
 const transient = /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up|fetch failed)\b/i
 const authentication = /\b(?:UNAUTHENTICATED|auth(?:entication)? (?:failed|failure|required|error)|invalid (?:api key|credentials)|not (?:authenticated|logged in)|login required)\b/i
@@ -9,6 +10,14 @@ export const providerUnavailable = 'provider_unavailable'
 export const resumeUnavailable = 'resume_unavailable'
 export const providerHint = '地区或认证错误，请换支持地区的出口节点并检查认证。'
 export type FailureCategory = 'transient' | 'provider' | 'config' | 'timeout' | 'resume-unavailable' | 'task' | 'cancelled'
+
+export function failureFromStop(stop: ProcessStop): RunResult & { ok: false } {
+  const category: FailureCategory = stop.code === 'cancelled' ? 'cancelled'
+    : stop.code === 'policy_violation' ? 'task' : 'timeout'
+  const result = failure(stop.code, stop.message, category)
+  if (stop.evidence) result.error.evidence = stop.evidence
+  return result
+}
 
 export function executorFailure(code: string, message: string, details = ''): RunResult & { ok: false } {
   const evidence = `${message}\n${details}`

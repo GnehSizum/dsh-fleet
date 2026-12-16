@@ -128,6 +128,7 @@ const zh = {
   failed: '失败', cancelled: '已取消', done: '已完成',
   delegate: '派工', launch: '启动', started: '已启动', tool: '工具调用', retry: '重试', timeout: '超时', finished: '结束',
   unknownRevision: '版本未知', fallback: '降级', fallback_denied: '拒绝降级', stale_result: '丢弃旧代次结果', resume_fallback: '续跑回退',
+  guard_violation: '执行边界拦截',
   promptVersion: '提示词版本 {version}', packageVersion: '插件版本 {version}', unknownVersion: '未知',
   modelEmptyHint: '没有匹配的模型，可直接输入模型 ID',
   attempt: '尝试 {count}', retryDelay: '{seconds} 秒后',
@@ -267,6 +268,7 @@ const en: Record<keyof typeof zh, string> = {
   failed: 'Failed', cancelled: 'Cancelled', done: 'Done',
   delegate: 'Delegated', launch: 'Launch', started: 'Started', tool: 'Tool call', retry: 'Retry', timeout: 'Timed out', finished: 'Finished',
   unknownRevision: 'Unknown revision', fallback: 'Fallback', fallback_denied: 'Fallback denied', stale_result: 'Stale result discarded', resume_fallback: 'Resume fallback',
+  guard_violation: 'Guard blocked',
   promptVersion: 'Prompt version {version}', packageVersion: 'Plugin version {version}', unknownVersion: 'unknown',
   modelEmptyHint: 'No matching models. Enter a model ID.',
   attempt: 'Attempt {count}', retryDelay: 'in {seconds}s',
@@ -581,6 +583,10 @@ function traceMetadata(event: TraceEvent, t: T): string {
   if (event.event === 'fallback_denied') details.push(statusLabel(event.reason, t))
   if (event.event === 'stale_result') details.push(event.phase)
   if (event.event === 'resume_fallback') details.push(event.message)
+  if (event.event === 'guard_violation') {
+    details.push(event.rule)
+    if (event.tool) details.push(event.tool)
+  }
   if (event.event === 'progress') details.push(event.summary)
   if (event.event === 'tool') {
     if (event.name) details.push(event.name)

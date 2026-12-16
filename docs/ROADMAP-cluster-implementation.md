@@ -1,158 +1,130 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：实施路线（Stage 0 已完成，2026-12-13），基于 dsh-fleet 0.26.0、DSH 0.3.0-rc.1。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1 已实现并验证（2026-12-16），下一步为 M2。
+> 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
-> 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[P0/子代理协作计划](PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)。
-> 本文只定义推进顺序与验收门槛，不代表已实现；产品代码未因本文修改。
+> 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](EVAL-stage1.md)。
 
-## 0. 推荐结论
+## 0. 当前路线结论
 
-**先做“验证垂直切片”，不要先做 Foreman、Teamwork 或厂商嵌套。**
-
-新架构的质量杠杆在“可信验证”，不在“更多 agent”。
+当前路线收敛为 `M1 → M2 → M2.5 → M3 → M4`，按阶段退出条件推进，不跳阶段：
 
 ```text
-阶段 0：冻结架构语言与边界
-  ↓
-阶段 1：MVP-A 可信验证闭环（Gate 0 + 独立 Verifier + 评测）
-  ↓（达标才继续）
-阶段 2：MVP-B 受控多票 + 串行集成 + 受限 Foreman
-  ↓
-阶段 3：风险分级审查 + Best-of-N / 模型委员会 + 配额治理
-  ↓
-阶段 4：受控厂商嵌套 + DSH 上游原生成员
+M1  P0.5 执行器收口（三层关闸、idleTimeoutMs / maxDurationMs、进程组回收、文档口径）
+ ↓
+M2  Gate 0/1 与并发保护（ownedPaths 租约、同 worktree 并发边界、反作弊分级、跨家族异构 Verifier、固定评测）
+ ↓
+M2.5 成本归因与降本 Go/No-Go（保留 1.5× 目标，宿主裁决是否进入团队阶段）
+ ↓
+M3  Phase 1A 团队状态基础（极简状态机、teamId/taskKey/原子 ledger、fleet_wait、取消传播、重启对账）
+ ↓
+M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个独立子目录任务并发）
 ```
 
-## 阶段 0：冻结架构语言（已完成 2026-12-13）
+现有评测证明独立 Verifier 有价值，但 D 组成本为 C 组的 1.92× 耗时、2.09× token，超过原 1.5× 目标。因此 M2.5 是进入 M3/M4 前的硬门槛；未通过时允许在隔离环境继续降本，不允许默认启用、扩大并发或规模化推广。
 
-### 目标
+## 1. 阶段目标与退出条件
 
-- 文档统一：Root Main Loop / Durable Execution Plane / Local Delegation / Verification Gates。
-- 明确三条硬边界：
-  1. DEP 是唯一执行与写入主权；
-  2. 一个任务只有一个拆分责任方；
-  3. 厂商内部集群默认关闭。
-- 把上述写成 ADR 或架构决策记录，避免后续实现中漂移。
+### M1｜P0.5 执行器收口（已完成 2026-12-16）
 
-### 交付（已完成）
+**目标**：建立可强制、可验证的执行器边界与超时治理，并修正文档口径。
 
-- [x] [ADR-0001](adr/0001-durable-execution-plane.md)：层名使用 **Durable Execution Plane（DEP）**，`dsh-fleet` 保留为实现名；本阶段不做代码级 rename。
-- [x] [ADR-0002](adr/0002-hard-boundaries.md)：三条硬边界及例外流程。
-- [x] [GLOSSARY.md](GLOSSARY.md)：术语表（主循环、DEP、本地委派、验证门、角色、任务状态）。
-- [x] [CLUSTER-ARCHITECTURE.md](CLUSTER-ARCHITECTURE.md)：架构图、命名、硬边界和 ADR 链接。
-- [x] [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)：阶段 0 完成；阶段 1 实现完成，真实评测待跑。
-- [x] 明确 `dsh-fleet` 是 DEP 的当前实现，不改变包名、数据库表、工具名或客户端文案。
+交付：
 
-### 阶段 0 验收
+- 执行器嵌套编排采用三层关闸：①硬开关（Codex 仅允许禁用 `multi_agent` / `multi_agent_v2` 并能由能力探测确认；Agy 通过 L0 工具白名单/拒绝列表拒绝 `swarm`、`teamwork`、`workflow`、`subagent` 等编排工具）；②启动期能力探测按 CLI 版本与配置指纹缓存，无法确认限制生效时拒绝派发（fail-closed）；③执行期检测与事后审计，发现违规嵌套调用即失败并记录审计/trace。
+- 实现 `idleTimeoutMs`：只有结构化工具事件、实际文件差异变化和合法状态推进重置空闲计时；普通 stdout、重复消息、心跳和无变化事件不重置。
+- 实现独立的 `maxDurationMs` 总时限；`timeoutMs` 保留为旧配置兼容别名。超时分类区分 `idle_timeout` 与 `timeout`，记录停止原因及证据。
+- 超时停止流程为 SIGTERM、限时收集脱敏证据、随后对进程组发送 SIGKILL 并确认退出。
+- 修正 CLUSTER-ARCHITECTURE、EVAL、P2-READINESS 等文档的过期状态。
 
-- 文档中不再把“Fleet”作为架构层名；指代层时使用 DEP，指代实现/工具/面板时使用 `dsh-fleet` / Fleet。
-- 三条硬边界有独立 ADR，并明确例外需要 ADR + 人工批准。
-- 后续设计/实现讨论以 [GLOSSARY.md](GLOSSARY.md) 的术语为准。
+退出条件：默认关闸、能力不支持或未知时拒绝派发、违规嵌套审计、有效进展不被误杀、超过 idleTimeoutMs / maxDurationMs 被正确回收、子进程组与锁完全释放、既有单票回归全部通过。
 
-## 阶段 1：MVP-A —— 可信验证闭环（实现已完成 2026-12-13；真实评测待跑）
+### M2｜Gate 0/1 与并发保护
 
-> 已落地 1A/1B：Gate 0、ownedPaths/范围门、审计快照、fleet_verify 独立 Verifier、返工护栏、`docs/EVAL-stage1.md`。已完成 3 任务 × 4 组（12 次）pilot；简单任务出现 ceiling；merge 任务暴露“相邻”验收歧义，pilot 不足以判断 Context/Verifier 增益。正式 12 题 × 3 次配对评测需先冻结可执行验收。
+**目标**：补齐事前路径保护、反作弊分层和 Verifier 异构强制，为团队写入打基础。
 
-这是当前最值得做的一步，直接补 P0 的最大缺口：**DEP 仍然信任 worker 自报测试**。
+交付：
 
-### 交付 1：Gate 0 可信测试执行器
+- `ownedPaths` 规范化、冲突检查和独占租约，包含 TTL 与续租；正常结束、取消、崩溃和超时统一回收，释放前先确认旧执行器停止。
+- 共享配置文件（`package.json`、lockfile、`tsconfig` 等）默认只读或全局互斥。
+- 同一 worktree 默认串行；仅当两个任务位于独立子目录、读写依赖无冲突、构建/测试缓存与资源独立、验证命令可限定作用域时允许双并发；全量构建/测试和全局差异检查在并发结束后统一执行。
+- Gate 0 增量反作弊扫描：高置信信号（新增无因 `.skip`/`.only`、断言骤降、新增 `@ts-ignore`/`@ts-expect-error`/`eslint-disable`）硬阻断；中置信信号交 Gate 1 复核，保留原始差异和判定依据。
+- Gate 1 异构校验按实际 provider + 规范化 model family 跨家族判定，生产验证优先跨 provider；身份不可确认时拒绝通过；非生产调试降级需宿主显式签字并写审计，结果不得用于生产验收。
+- 沿用固定 8×4×3 评测并分别报告质量与成本结果。
 
-- 从 Context Pack 的 `commands` 或票级验证配置中读取白名单命令；
-- 由 DEP 宿主在隔离 worktree/临时副本中实际执行，限制网络、超时、资源；
-- 记录 `hostVerifiedTests`、真实退出码、输出摘要、内容哈希；
-- 与 worker 自报 `tests` 对比，不一致标记 `integrity_mismatch`；
-- 扫描 `.skip`、删除测试、`ts-ignore`、异常删除等反作弊信号；
-- 结果进入 `fleet_evidence`，并冻结本次审计快照，避免审查期间审计变化导致无意义 409。
+退出条件：路径重叠、父子目录、符号链接、并发竞争与租约回收测试通过；双并发准入与串行回退测试通过；反作弊对抗集与合法重构对照通过；异构身份未知/同家族正确阻断；固定评测完成且不削弱既有质量门槛。
 
-### 交付 2：`ownedPaths` 与范围门
+### M2.5｜成本归因与 Go/No-Go
 
-- Context Pack 增加 `ownedPaths` / `nonGoals`；
-- 写后确定性检查实际 diff 是否越界；
-- 同仓库多票派工前做路径交集校验，重叠则拒绝或串行；
-- 为后续 team 并发打基础。
+**目标**：在进入多数任务编排前证明成本可接受。
 
-### 交付 3：独立 Verifier 闭环
+交付：
 
-- 由根会话或受控流程启动 **spawn 干净上下文**的只读 Verifier；
-- 优先异构模型：Codex 写 → Agy/DS 审，Agy 写 → Codex/DS 审；
-- 只读 `fleet_evidence`，逐条 AC 输出 `met/unmet/unverified` + findings；
-- 调用 `fleet_review`；仅 blocker/major 触发原票返工；
-- 单票自动返工 ≤2 轮；同根因重复、补丁震荡、预算耗尽 → withheld + blocked + 人工。
+- 按任务、执行阶段和 `requestId` 关联成本，归因 Context Pack、重复读盘、Verifier 上下文重建、重试开销；区分墙钟时间、输入/输出 token 与失败消耗，避免重复计费。
+- 优先实施低风险降本：精简 Context Pack、复用未变化证据、diff-only 验证输入、按变更范围分层触发；不通过降低验证强度或删除失败样本来达标。
+- 冻结 C 基线与 D 候选、题集、输入、构建配置、并发和重试预算，重复配对测量并报告波动、失败、重试、无改善及退化。
+- 保留原 1.5× 目标作为默认口径，耗时和 token 分别评估；当前 1.92× / 2.09× 下，若 C 不变需降低约 21.9% 耗时和 28.2% token。由宿主在质量不退化且满足其批准口径后形成可审计 Go/No-Go 决议；口径变更须留痕并保留原口径对照。
 
-### 交付 4：评测基线
+退出条件：分项归因与降本前后同条件对比完成，质量无退化，宿主明确维持或重定义成本口径并签字；通过前不得进入 M3/M4。
 
-- 固定 10–15 题：单文件、多模块、隐藏缺陷、需求歧义、跨票依赖；
-- 对比：单主循环 / 现有 P0 / P0+Gate0 / P0+Gate0+Verifier；
-- 晋级门槛建议：同预算下最终真实通过率 +5 个百分点，或通过率不降、单成功任务成本 −15%；
-- 达不到就保留试验状态，不进入 team 阶段。
+### M3｜Phase 1A 团队状态基础
 
-### 阶段 1 退出条件
+**目标**：建立最小、确定性的多任务状态底座，默认关闭并保持旧接口兼容。
 
-- 隐藏缺陷检出率明显提升；
-- 虚假测试无法通过；
-- 返工收敛；
-- 没有重复派工/通知。
+交付：
 
-## 阶段 2：MVP-B —— 受控多票与 Foreman（约 2–3 周）
+- 只实现 `queued/running/waiting/succeeded/failed/cancelled/timed_out` 七种状态，定义合法转换，终态不可回退。
+- 单写者、单文件原子替换 ledger；`(teamId, taskKey)` 标识逻辑任务，每次执行使用独立 `requestId`，形成 1:N 重试记录并保留各次结果与成本。
+- 新增 `fleet_wait` 事件驱动等待，替代轮询；定义等待超时、重复请求和终态幂等语义。
+- 父/团队取消级联终止在途执行器，确认退出后释放 `ownedPaths`；宿主重启依据 ledger、进程组和进程启动身份对账孤儿任务与残留租约；身份不明时冻结路径交宿主处理。
 
-只有阶段 1 达标后再做：
+退出条件：串行团队任务、重复投递、全部合法/非法状态转换、部分失败、取消传播、等待超时、原子写中断和宿主重启孤儿对账测试通过；旧单票接口 100% 兼容且新功能默认关闭。
 
-- `teamId` + `taskKey` 幂等 + `ownedPaths` + `team ledger`；
-- 串行 Integration Worktree：逐票合入、回归、Success Gate；
-- `fleet_wait` 事件驱动等待，替代轮询；
-- 受限 Foreman：
-  - 真实根会话归属；
-  - 只给 delegate/status/collect/evidence/review/wait；
-  - 仓库、票数、预算、写集全部宿主授权；
-  - 短生命周期，完成一轮即退出；
-  - 默认不常驻、不空转。
+### M4｜Phase 1B 受限 Foreman 试点
 
-### 阶段 2 退出条件
+**目标**：验证有边界的多任务协调价值。
 
-- 多票任务的编排开销比可控；
-- 集成冲突率下降；
-- Foreman 离线不影响工单；
-- 人工协调次数减少。
+交付：
 
-## 阶段 3：风险分级审查与多样性（约 2 周）
+- Foreman 收敛为静态审批派发器：只消费宿主预批准的固定任务清单/DAG，冻结任务内容、依赖、`ownedPaths`、执行器、单票预算、总预算和 `maxConcurrency`（硬上限 2）；只负责依赖就绪派发、`fleet_wait`、预算核算、熔断和失败止损。
+- 禁止动态拆票、改写任务或路径、自行扩大授权/路径/执行器/预算、调整执行策略、递归派工或超过双并发。
+- 首轮双并发仅选择满足 M2 全部隔离条件的两个独立子目录任务；任一条件不满足即退回串行。
+- 并发结束后统一执行集成验证，重新实测包含异构验证、编排、失败及重试的端到端成本，满足宿主批准的质量与成本退出条件后才允许扩大试点。
 
-- Risk Tier 1/2/3：
-  - Tier 1：只 Gate 0；
-  - Tier 2：Gate 0 + 独立 Verifier；
-  - Tier 3：+ Critic / Challenger / Success Auditor。
-- Best-of-N（N=2）：仅在有客观测试/评分器时；
-- 模型委员会：仅架构/安全/迁移决策，异构模型盲审；
-- Quota Governor：绿/黄/红水位，嵌套票权重、预算预留；
-- `fleet_evidence_file`：大补丁按文件分页取证。
+退出条件：未批准任务/路径/执行器、循环依赖、并发超限、单票及总预算耗尽、失败止损、取消级联均按预期处理；串行与合规双并发对照通过，完整 diff、构建、全量测试及端到端成本报告齐全。
 
-## 阶段 4：受控厂商嵌套与上游
+## 2. 本轮不做
 
-- Codex Ultra：只在显式授权、只读、线程数受限、可观测时试点；
-- Agy `/run-workflow`：作为受控票内批处理试点；`/swarm`、`/teamwork` 仍默认禁止嵌套；
-- 每条嵌套能力必须声明：最大深度、成员数、用量覆盖、整组取消、退出确认；
-- 证明不了边界，就继续禁用；
-- 最后再推动 DSH 上游的持久外部任务成员 / adopt-attach / 消息能力协商。
+- Gate 2 Risk Tier / Critic / Challenger；Gate 3 Integration Worktree / Success Auditor；
+- Best-of-N、模型委员会、完整 Quota Governor、`fleet_evidence_file`；
+- 厂商受控嵌套、DSH 上游外部任务成员；
+- 自动合并或推送、通用多 worktree/容器隔离、动态拆票、超过双并发的调度、数据库或分布式编排。
 
-## 现在就能定的几个决策
+## 3. 已完成基线（Stage 0 / Stage 1）
 
-1. **不做**：Foreman、Teamwork、Best-of-N、DAG、自动 merge/push。
-2. **默认关闭**：Codex 内部 subagent、Agy swarm/teamwork、任何厂商嵌套。
-3. **默认保留**：主循环、DEP 单票、独立只读 Verifier、Gate 0。
-4. **先解决**：真实测试执行、范围越界、审计快照、返工震荡。
+- Stage 0：ADR-0001（DEP 命名）、ADR-0002（三条硬边界）、术语表、架构基线文档已冻结。
+- P0：Context Pack、只读取证、结构化审查、原票返工已实现。
+- Stage 1 / MVP-A：Gate 0 宿主可信测试、`integrityMismatch`、写后 `ownedPaths` 范围门、可执行 acceptance checks、Gate 1 独立 Verifier（`fleet_verify` / `fleet_review`、最多两轮返工、防重复 finding、幂等 `requestId`、过期证据 409）已实现。
+- 固定评测 8 题 × 4 组 × 3 次共 96 次完成（D 24/24、C 0/24），06/08/11/12 场景验证通过；clean-control 误报 0/9；盲判由用户授权的独立 Codex 完成；`p2-readiness.mjs` 当前输出 `ready: true`。
+- 仍未完成并纳入当前 M1/M2 的缺口：Codex/Agy 显式默认关闸、`idleTimeoutMs` / `maxDurationMs`、Gate 0 反作弊增量扫描、派工前 `ownedPaths` 租约与并发隔离、跨家族异构 Verifier 强制。
 
-## 风险与需要拍板的事项
+## 4. 风险与治理约束
 
-| 事项 | 需要决定 | 默认建议 |
-| --- | --- | --- |
-| 可信测试执行 | 哪些命令允许宿主执行？是否禁网？超时/资源上限 | 仓库白名单 + 禁网 + 严格超时 |
-| 验证模型 | 用哪个异构模型审查？成本上限 | 按厂商配额选，Codex/Agy/DS 交叉 |
-| ownedPaths | 路径规范化、目录包含、重命名如何处理 | 无法可靠判断时整仓独占 |
-| 评测集 | 用哪些真实任务？验收标准谁定 | 10–15 题，人工先确认 AC |
-| 返工上限 | 每票自动返工次数 | 2 轮；同根因重复即停 |
-| 嵌套试点 | 是否允许 Codex/Agy 内部集群 | 默认关闭，先只读、限额、trace |
+- 执行器版本和配置变化可能使关闸失效；能力未知或关闭机制不可验证时停止对应任务，不静默降级。
+- 租约过期与执行器退出存在时间差；释放路径前必须确认旧进程退出，防止双写。
+- 同 worktree 的路径租约只约束归属，无法自然隔离共享依赖、缓存、构建产物和 Git 状态；无法证明独立性时必须串行。
+- 反作弊扫描和异构模型判定均需保留证据与人工复核/签字通道，避免误伤正常重构或伪造达标。
+- 成本改善不得通过降低验证强度、删除失败样本、改变题集或隐去重试成本实现；质量与成本结论分开报告。
+- 发生越界写入、重复执行、证据错配、孤儿进程或预算失控时停止新增派工，保留现场与 ledger，回退到已验证的单票路径。
+
+## 5. 参考
+
+- [集群协作架构](CLUSTER-ARCHITECTURE.md)
+- [P0/子代理协作计划](PLAN-subagent-collaboration.md)
+- [验收流程](VERIFIER.md)
+- [Stage 1 评测规范](EVAL-stage1.md)
+- [P2 readiness](.../evals/stage1/formal/P2-READINESS.md)
 
 ## 一句话
 
-> **先把“实现者不能自己证明自己正确”这件事工程化，再谈集群智能。**
-
-阶段 1 的 Gate 0 + 独立 Verifier，是投入产出比最高、风险最低、也最符合 Anthropic“先量测再折叠/保留”原则的下一步。
+> **先把执行器边界、验证和成本工程化，再逐步引入团队协作。**

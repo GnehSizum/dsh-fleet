@@ -1,6 +1,7 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, readlinkSync } from 'node:fs'
+import { redact } from '../app/redact.ts'
 import type { ProbeSpec, ProcessIdentity, RunProbe } from './adapter.ts'
 
 function linuxProcessNamespace(): string | undefined {
@@ -120,8 +121,12 @@ export function processStatus(result: ProcessRead, pidStart: string): RunProbe {
   return result.state === 'Z' || result.state === 'X' || result.state === 'x' ? 'gone' : 'alive'
 }
 
+export type ProcessStopCode = 'cancelled' | 'timeout' | 'idle_timeout' | 'policy_violation'
+
 export class ProcessStop extends Error {
-  constructor(readonly code: 'cancelled' | 'timeout', message: string) {
+  evidence?: string
+
+  constructor(readonly code: ProcessStopCode, message: string) {
     super(message)
   }
 }
@@ -189,6 +194,9 @@ export function runProcess(command: string, args: string[], options: Options) {
       clearTimeout(killTimer)
       signal?.removeEventListener('abort', onAbort)
       signalProcessGroup(child, 'SIGKILL')
+      if (stopError instanceof ProcessStop && !stopError.evidence && stderr.trim()) {
+        stopError.evidence = redact(stderr).trim().slice(-1_000)
+      }
       if (stopError) reject(stopError)
       else resolve({ code, stdout, stderr })
     })

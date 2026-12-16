@@ -1,17 +1,18 @@
 import { defaultPools, type DeploymentConfig } from '../deployment.ts'
 import type { AgentAdapter, AgentKind, ProbeDetails, RunHandle, RunProbe, RunResult, StartSpec, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
-import { executorFailure, providerHint, resumeUnavailable } from '../executors/errors.ts'
+import { executorFailure, failureFromStop, providerHint, resumeUnavailable } from '../executors/errors.ts'
 import { executionHostId, ProcessStop } from '../executors/process.ts'
 import type { FleetHealth } from '../health.ts'
 import { modelEffortConflict, type ExecutionConfig, type ModelOverrides, type ModelSource } from '../model-settings.ts'
-import { temporaryRoots } from '../permissions/policy.ts'
+import { nestedOrchestration, temporaryRoots } from '../permissions/policy.ts'
 import type { PromptSettings } from '../prompt-settings.ts'
 import { describeInvalidReport } from '../reports/parse.ts'
 import type { Report } from '../reports/schema.ts'
 import type { ExecutionRun, ResultReport, RunIdentity, Ticket, TicketStore } from '../store/db.ts'
 import type { CancelRequest } from '../ticket-input.ts'
 import type { FleetLimits } from './control.ts'
+import { IdleMonitor } from './idle-monitor.ts'
 import type { createModelCatalog } from './model-catalog.ts'
 import { resolveExecutionConfig, ticketOverrides } from './model-settings.ts'
 import { buildRunPrompt } from './prompt.ts'
@@ -19,7 +20,7 @@ import { quotaWarning, type createQuotaService } from './quota.ts'
 import { redact } from './redact.ts'
 import type { TraceDetails, TraceEntry } from './trace.ts'
 
-export type AdapterDefaults = Pick<StartSpec, 'sandbox' | 'model' | 'effort' | 'timeoutMs' | 'autoReview'>
+export type AdapterDefaults = Pick<StartSpec, 'sandbox' | 'model' | 'effort' | 'timeoutMs' | 'idleTimeoutMs' | 'autoReview'>
 
 type Catalog = ReturnType<typeof createModelCatalog>
 
@@ -38,6 +39,7 @@ interface Options {
   promptSettings?(): PromptSettings
   prepare?(ticket: Ticket, signal: AbortSignal): Promise<Pick<Ticket, 'cwd' | 'branch' | 'baseCommit'>>
   artifacts?(ticket: Ticket, signal: AbortSignal, runId: string): Promise<Report['artifacts']>
+  progressFingerprint?(ticket: Ticket, signal: AbortSignal): Promise<string | null>
   trace?(ticketId: string, entry: TraceEntry): void
   flushDeliveries?(): void
   onTicketError?(ticketId: string, operation: string, error: unknown): void
@@ -81,6 +83,9 @@ interface Job {
   cancelId?: string
   slot?: AgentKind
   backoffCode?: string
+  timeout?: { kind: 'idle' | 'duration'; timeoutMs: number; at: number }
+  budgets?: { maxDurationMs: number; idleTimeoutMs?: number }
+  runStartedAt?: number
   promise: Promise<RunResult>
   resolve(result: RunResult): void
   reject(error: unknown): void
@@ -609,7 +614,7 @@ export class Scheduler {
     let initial = this.resolveConfig(ticket, settings)
     if (signal.aborted) {
       const reason: ProcessStop = signal.reason
-      this.settle(job, failure(reason.code, reason.message, reason.code))
+      this.settle(job, failureFromStop(reason))
       return
     }
     const invalid = this.tokenLimit(ticket.id) ?? this.invalidConfig(kind, initial)
@@ -630,16 +635,53 @@ export class Scheduler {
     let runId = claimed
     job.runId = runId
     job.attempt++
+    job.timeout = undefined
     const answerInput = this.store.answerForRun(runId)
     const { timeoutMs } = settings
-    const timer = setTimeout(() => controller.abort(new ProcessStop('timeout', `Timed out after ${timeoutMs} ms`)), timeoutMs)
+    const idleTimeoutMs = settings.idleTimeoutMs && settings.idleTimeoutMs > 0 ? settings.idleTimeoutMs : undefined
+    job.budgets = { maxDurationMs: timeoutMs, ...(idleTimeoutMs && { idleTimeoutMs }) }
+    job.runStartedAt = Date.now()
+    const timer = setTimeout(() => {
+      if (signal.aborted || job.timeout) return
+      job.timeout = { kind: 'duration', timeoutMs, at: Date.now() }
+      controller.abort(new ProcessStop('timeout', `Timed out after ${timeoutMs} ms`))
+    }, timeoutMs)
     let handle: RunHandle | undefined
     let stopping: Promise<void> | undefined
+    let activeMonitor: IdleMonitor | undefined
+    let lastProgressSummary: string | undefined
+    let lastToolState = new Map<string, string | undefined>()
     const stop = () => {
       if (handle && !stopping) stopping = handle.cancel(signal.reason.message).catch(() => {})
     }
     signal.addEventListener('abort', stop, { once: true })
     const execute = async (launch: () => Promise<RunHandle>): Promise<RunResult> => {
+      let monitor: IdleMonitor | undefined
+      if (idleTimeoutMs) {
+        monitor = new IdleMonitor({
+          idleTimeoutMs,
+          onIdle: () => {
+            if (signal.aborted || job.timeout) return
+            job.timeout = { kind: 'idle', timeoutMs: idleTimeoutMs, at: Date.now() }
+            controller.abort(new ProcessStop('idle_timeout', `Idle timeout after ${idleTimeoutMs} ms without progress`))
+          },
+          onWarning: () => {
+            if (signal.aborted || job.timeout) return
+            const elapsed = monitor?.idleElapsedMs ?? Math.floor(idleTimeoutMs / 2)
+            this.store.appendAudit(job.ticket.id, 'scheduler', 'idle_warning', JSON.stringify({
+              runId, idleTimeoutMs, idleMs: elapsed,
+            }))
+            this.record(job, { event: 'warning', message: `No effective progress for ${elapsed} ms` })
+          },
+          ...(this.options.progressFingerprint && {
+            fingerprint: () => this.options.progressFingerprint!(job.ticket, signal),
+          }),
+        })
+      }
+      activeMonitor = monitor
+      lastProgressSummary = undefined
+      lastToolState = new Map()
+      monitor?.start()
       try {
         handle = await launch()
         if (signal.aborted) stop()
@@ -647,6 +689,8 @@ export class Scheduler {
         if (outcome.usage && this.store.isRunCurrent(runId)) this.store.recordUsage(runId, outcome.usage)
         return outcome
       } finally {
+        monitor?.stop()
+        if (activeMonitor === monitor) activeMonitor = undefined
         await stopping
         handle = undefined
         stopping = undefined
@@ -692,6 +736,10 @@ export class Scheduler {
               this.recordStale(job, 'progress', boundRunId)
             } else {
               this.record(job, { event: 'progress', summary })
+              if (summary !== lastProgressSummary) {
+                lastProgressSummary = summary
+                activeMonitor?.progress()
+              }
             }
             return
           }
@@ -707,6 +755,30 @@ export class Scheduler {
             if (runId === boundRunId) controller.abort(new ProcessStop('cancelled', 'Execution generation changed'))
             return
           }
+          if (event.type === 'tool_call') {
+            const nested = nestedOrchestration(event.toolCall.name)
+            if (nested) {
+              this.store.appendAudit(ticket.id, 'scheduler', 'guard_violation', JSON.stringify({
+                runId: boundRunId, rule: 'nested_orchestration', tool: nested,
+              }))
+              this.record(job, { event: 'guard_violation', rule: 'nested_orchestration', tool: nested })
+              if (!signal.aborted) {
+                controller.abort(new ProcessStop('policy_violation', `Nested orchestration tool is disabled: ${nested}`))
+              }
+              return
+            }
+          }
+          let progressed = event.type === 'spawned' || event.type === 'started' || event.type === 'ds_turn' ||
+            event.type === 'model_fallback'
+          if (event.type === 'tool_call' || event.type === 'tool_call_update') {
+            const key = event.type === 'tool_call' ? event.toolCall.toolCallId : event.toolCallId
+            const status = event.status
+            if (!lastToolState.has(key) || lastToolState.get(key) !== status) {
+              lastToolState.set(key, status)
+              progressed = true
+            }
+          }
+          if (progressed) activeMonitor?.progress()
           const usage = event.type === 'usage' ? event : event.type === 'error' ? event.usage : undefined
           if (usage) this.store.recordUsage(boundRunId, usage)
           if (event.type === 'started') {
@@ -847,7 +919,7 @@ export class Scheduler {
     if (signal.aborted && (result.ok || result.error.code !== 'policy_violation')) {
       if (job.cancellation || result.ok || result.error.category !== 'timeout') {
         const reason: ProcessStop = job.cancellation ?? signal.reason
-        result = failure(reason.code, reason.message, reason.code)
+        result = failureFromStop(reason)
       }
     }
     if (!result.ok && !this.closed) {
@@ -888,7 +960,9 @@ export class Scheduler {
             this.discard(job, 'fallback', runId)
             return
           }
-          if (code === 'timeout') this.record(job, { event: 'timeout' })
+          if (code === 'timeout' || code === 'idle_timeout') {
+            this.record(job, { event: 'timeout', reason: code === 'idle_timeout' ? 'idle' : 'duration' })
+          }
           this.record(job, { event: 'fallback', from, to, code, category, message: 'model dropped on fallback' })
           // Keep the original job promise while the new executor waits for its pool slot.
           job.ticket = next
@@ -964,7 +1038,10 @@ export class Scheduler {
           return
         }
         if (!cancelled) this.recordJobError(job, code, queuedRun)
-        if (code === 'timeout') this.record(job, { event: 'timeout' })
+        if (code === 'timeout' || code === 'idle_timeout') this.recordTimeout(job, code, failed.error.evidence)
+        if (code === 'nested_guard_unavailable') {
+          this.store.appendAudit(id, 'scheduler', 'guard_unavailable', JSON.stringify({ code, message: message.slice(0, 500) }))
+        }
         this.recordFinished(job, state, report)
         job.resolve(failed)
       }
@@ -972,6 +1049,20 @@ export class Scheduler {
       this.recordJobError(job, 'settlement_error', queuedRun)
       job.reject(error)
     }
+  }
+
+  private recordTimeout(job: Job, code: string, evidence?: string): void {
+    const kind = job.timeout?.kind ?? (code === 'idle_timeout' ? 'idle' : 'duration')
+    const timeoutMs = job.timeout?.timeoutMs ?? job.budgets?.maxDurationMs ?? null
+    const detail = {
+      reason: kind, code, timeoutMs,
+      maxDurationMs: job.budgets?.maxDurationMs ?? null,
+      idleTimeoutMs: job.budgets?.idleTimeoutMs ?? null,
+      elapsedMs: job.runStartedAt === undefined ? null : Math.max(0, Date.now() - job.runStartedAt),
+      evidence: evidence ? evidence.slice(0, 1_000) : null,
+    }
+    this.store.appendAudit(job.ticket.id, 'scheduler', 'timeout', JSON.stringify(detail))
+    this.record(job, { event: 'timeout', reason: kind, ...(timeoutMs !== null && { timeoutMs }) })
   }
 
   private recordFinished(job: Job, state: Ticket['state'], report: Report): void {

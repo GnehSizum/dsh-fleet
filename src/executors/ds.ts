@@ -2,6 +2,7 @@ import { redact } from '../app/redact.ts'
 import { reportContract } from '../app/prompt.ts'
 import { describeInvalidReport, parseFinalReport } from '../reports/parse.ts'
 import { failure, type AgentAdapter, type ProbeDetails, type ProbeSpec, type RunProbe, type RunHandle, type RunResult, type StartSpec } from './adapter.ts'
+import { failureFromStop } from './errors.ts'
 import { ProcessStop } from './process.ts'
 import type { ModelOptions } from '../model-settings.ts'
 
@@ -85,7 +86,7 @@ export class DsAdapter implements AgentAdapter {
         return { ok: true, finalText, report }
       } catch (error) {
         const cause = turn.signal.aborted ? turn.signal.reason : error
-        if (cause instanceof ProcessStop) return failure(cause.code, cause.message, cause.code)
+        if (cause instanceof ProcessStop) return failureFromStop(cause)
         if (cause instanceof DsBindingError) return failure('ds_binding_error', cause.message, 'task')
         return failure('ds_error', 'DSH worker request failed.')
       } finally {

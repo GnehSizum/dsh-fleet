@@ -18,6 +18,8 @@ export interface StartSpec extends ModelOptions {
   /** Ask Codex to auto-review its own approval requests; mutually exclusive with an explicit `-s` sandbox. */
   autoReview?: boolean
   timeoutMs: number
+  /** Abort after this many ms without effective progress; 0/undefined disables the idle check. */
+  idleTimeoutMs?: number
   signal: AbortSignal
   onEvent(event: AgentEvent): void
 }
@@ -70,6 +72,8 @@ export type RunError = {
   message: string
   retryable: boolean
   category?: FailureCategory
+  /** Bounded, redacted partial output captured when the process was stopped. */
+  evidence?: string
   /** Set for a timeout only after the adapter has observed executor shutdown. */
   processStopped?: true
 }

@@ -10,6 +10,7 @@ import type { AgentAdapter, AgentKind } from '../executors/adapter.ts'
 import { AgyAdapter } from '../executors/agy.ts'
 import { CodexAdapter } from '../executors/codex.ts'
 import { DsAdapter, DsBindingError } from '../executors/ds.ts'
+import { AgyCapabilityGuard } from '../executors/guard.ts'
 import type { FleetHealth } from '../health.ts'
 import type { JudgeSettings, JudgeSettingsUpdate, JudgeSettingsView } from '../judge-settings.ts'
 import {
@@ -19,6 +20,7 @@ import {
 import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
 import { TicketStore, type AnswerRequest, type ContinuationResult, type Ticket, type TicketQuery } from '../store/db.ts'
 import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
+import { readPatch } from '../worktree/evidence.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
 import { savedControlSchema, ticketAction, type FleetControlUpdate, type FleetLimits } from './control.ts'
 import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
@@ -100,7 +102,9 @@ export class FleetRuntime {
 
   constructor(private readonly ctx: Context, config: DeploymentConfig, private readonly probe = probeExecutors(),
     readonly modelCatalog = createModelCatalog(ctx, config.ds.provider)) {
-    const { stateDir, maxConcurrent, pools, timeoutMs, baseRef, fallback, deliver, codex, agy, ds } = config
+    const { stateDir, maxConcurrent, pools, timeoutMs, maxDurationMs, idleTimeoutMs, baseRef, fallback, deliver, codex, agy, ds } = config
+    const totalTimeoutMs = maxDurationMs ?? timeoutMs
+    const agyTimeoutMs = maxDurationMs ?? agy.timeoutMs
     this.verification = config.verification
     this.reviewConfig = config.review
     this.configuredModels = { codex: { model: codex.model }, agy: { model: agy.model }, ds: { model: ds.model } }
@@ -146,7 +150,7 @@ export class FleetRuntime {
     })
     const adapters = new Map<AgentKind, AgentAdapter>([
       ['codex', new CodexAdapter(join(stateDir, 'tmp'))],
-      ['agy', new AgyAdapter(this.store, undefined, judge, this.reviewer)],
+      ['agy', new AgyAdapter(this.store, undefined, judge, this.reviewer, new AgyCapabilityGuard())],
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.scheduler = new Scheduler(this.store, adapters, {
@@ -160,9 +164,9 @@ export class FleetRuntime {
       flushDeliveries: this.deliveries && (() => { void this.deliveries?.flushDeliveries() }),
       onTicketError: (id, operation, error) => this.ctx.logger.error('Could not %s fleet ticket %s: %s', operation, id, redact(String(error))),
       defaults: new Map<AgentKind, AdapterDefaults>([
-        ['codex', { timeoutMs, ...codex }],
-        ['agy', { ...agy, model: agyModel, sandbox: 'workspace-write' }],
-        ['ds', { model: dsModel, effort: ds.reasoningEffort, timeoutMs, sandbox: 'workspace-write' }],
+        ['codex', { timeoutMs: totalTimeoutMs, idleTimeoutMs, ...codex }],
+        ['agy', { ...agy, timeoutMs: agyTimeoutMs, idleTimeoutMs, model: agyModel, sandbox: 'workspace-write' }],
+        ['ds', { model: dsModel, effort: ds.reasoningEffort, timeoutMs: totalTimeoutMs, idleTimeoutMs, sandbox: 'workspace-write' }],
       ]),
       prepare: async (ticket, signal) => {
         const { repo, id: ticketId, title, baseCommit } = ticket
@@ -199,6 +203,14 @@ export class FleetRuntime {
         } catch (error) {
           signal.throwIfAborted()
           this.ctx.logger.warn('Failed to collect Git diff for ticket %s: %s', id, redact(String(error)))
+        }
+      },
+      progressFingerprint: async (ticket, signal) => {
+        if (!ticket.baseCommit) return null
+        try {
+          return (await readPatch(ticket.cwd, ticket.baseCommit, signal)).fingerprint
+        } catch {
+          return null
         }
       },
     })

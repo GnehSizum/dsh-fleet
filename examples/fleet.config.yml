@@ -7,7 +7,9 @@
       codex: 2
       agy: 2
       ds: 2
-    timeoutMs: 1800000
+    timeoutMs: 1800000       # legacy alias; maxDurationMs takes precedence
+    maxDurationMs: 1800000   # total duration limit for a run
+    idleTimeoutMs: 600000    # warn at 5m, stop at 10m without effective progress
     baseRef: HEAD
     fallback:
       enabled: true

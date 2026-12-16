@@ -540,3 +540,36 @@ it.each([
     expect(store.latestReport(target.id)?.summary).toContain('保留原会话')
   }
 })
+
+it('denies nested orchestration tools at L0 and stops the turn on a tool notification', async () => {
+  const audit = vi.spyOn(store, 'appendAudit')
+  let promptId: string | number | undefined
+  const nested = { toolCallId: 'nested', name: 'run_workflow', kind: 'execute', status: 'pending', args: {} }
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      promptId = frame.id
+      mock.send(mock.update({ sessionUpdate: 'tool_call', ...nested }))
+    } else if (frame.method === 'session/cancel') {
+      mock.send({ id: promptId, result: { stopReason: 'cancelled' } })
+    }
+  })
+  const target = ticket('nested-orchestration')
+  const result = await schedule(new AgyAdapter(store, () => server.transport)).enqueue(target)
+  expect(result).toMatchObject({ ok: false, error: { code: 'policy_violation', category: 'task', retryable: false } })
+  expect(server.frames.at(-1)).toEqual({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'mock-session' } })
+  expect(store.getTicket(target.id)).toMatchObject({ state: 'failed', attempts: 1 })
+  expect(audit).toHaveBeenCalledWith(target.id, 'policy', 'tool_call',
+    JSON.stringify({ rule: 'nested_orchestration', decision: 'deny', tool: 'run_workflow' }))
+})
+
+it('fails closed when the Antigravity ACP capability guard is unavailable', async () => {
+  const transport = vi.fn(() => { throw new Error('transport must not start') })
+  const adapter = new AgyAdapter(store, transport, undefined, undefined, {
+    ensure: async () => ({ ok: false, code: 'nested_guard_unavailable', message: 'ACP unavailable' }),
+  })
+  const result = await schedule(adapter).enqueue(ticket('agy-guard'))
+  expect(result).toMatchObject({ ok: false, error: {
+    code: 'nested_guard_unavailable', category: 'config', retryable: false,
+  } })
+  expect(transport).not.toHaveBeenCalled()
+})

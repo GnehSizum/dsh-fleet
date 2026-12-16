@@ -3,6 +3,7 @@ import { delimiter, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { AgentEvent, StartSpec } from '../src/executors/adapter.ts'
 import { CodexAdapter, codexResult, parseCodexLine } from '../src/executors/codex.ts'
+import { ProcessStop } from '../src/executors/process.ts'
 import { parseFinalReport } from '../src/reports/parse.ts'
 import { tempDir } from './support.ts'
 
@@ -18,11 +19,12 @@ afterEach(() => vi.unstubAllEnvs())
 
 it('normalizes recorded JSONL messages and parses the full ready report', () => {
   const events = ready.trimEnd().split('\n').map(parseCodexLine).filter((event) => event !== undefined)
-  expect(events.map(({ type }) => type)).toEqual(['started', 'message', 'usage'])
+  expect(events.map(({ type }) => type)).toEqual(['started', 'tool_call', 'message', 'usage'])
   expect(events[0]).toEqual({ type: 'started', externalId: '019ab834-2299-7862-89a6-949a2b6da68a' })
-  expect(events[2]).toMatchObject({ type: 'usage', inputTokens: 29486, outputTokens: 95 })
-  if (events[1].type !== 'message') throw new Error('Missing agent message')
-  expect(codexResult(events[1].text)).toMatchObject({
+  expect(events[1]).toMatchObject({ type: 'tool_call', toolCall: { name: 'command_execution' }, status: 'completed' })
+  expect(events[3]).toMatchObject({ type: 'usage', inputTokens: 29486, outputTokens: 95 })
+  if (events[2].type !== 'message') throw new Error('Missing agent message')
+  expect(codexResult(events[2].text)).toMatchObject({
     ok: true,
     report: { state: 'ready', summary: 'Created hello.txt', tests: [{ command: 'test -f hello.txt', exitCode: 0 }] },
   })
@@ -79,7 +81,14 @@ it('validates the complete planning contract and normalizes nullable fields', ()
 })
 
 async function fakeCodex(dir: string, source: string): Promise<void> {
-  await writeFile(join(dir, 'codex'), `#!${process.execPath}\n${source}`, { mode: 0o700 })
+  await writeFile(join(dir, 'codex'), `#!${process.execPath}
+const argv = process.argv.slice(2)
+if (argv[0] === '--version') { process.stdout.write('codex-cli test\\n'); process.exit(0) }
+if (argv[0] === 'features' && argv[1] === 'list') {
+  process.stdout.write('multi_agent deprecated true\\nmulti_agent_v2 stable false\\n')
+  process.exit(0)
+}
+${source}`, { mode: 0o700 })
   vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
 }
 
@@ -135,6 +144,7 @@ it('passes the prompt on stdin, prefers the final-message file and removes run f
     await fakeCodex(dir, `
       import fs from 'node:fs'
       const args = process.argv.slice(2)
+      if (!['--disable', 'multi_agent', 'multi_agent_v2'].every((arg) => args.includes(arg))) process.exit(2)
       const schema = JSON.parse(fs.readFileSync(args[args.indexOf('--output-schema') + 1]))
       if (args.at(-1) !== '-' || schema.additionalProperties !== false || process.env.DSH_FLEET_TEST_SECRET) process.exit(2)
       const input = fs.readFileSync(0, 'utf8')
@@ -148,7 +158,7 @@ it('passes the prompt on stdin, prefers the final-message file and removes run f
     const result = await handle.done
     expect(result, JSON.stringify(result)).toMatchObject({ ok: true, report: { summary: 'Keep this\nexactly.' } })
     expect(handle.externalId).toBe('019ab834-2299-7862-89a6-949a2b6da68a')
-    expect(events.map(({ type }) => type)).toEqual(['spawned', 'started', 'message', 'usage'])
+    expect(events.map(({ type }) => type)).toEqual(['spawned', 'started', 'tool_call', 'message', 'usage'])
     expect(events[0]).toMatchObject({ pid: expect.any(Number), pidStart: expect.stringMatching(/^\d+$/) })
     expect(await readdir(join(dir, 'runs'))).toEqual([])
   } finally {
@@ -214,15 +224,18 @@ it('resumes the saved thread in the supplied cwd and recognizes a missing thread
       import assert from 'node:assert/strict'
       import fs from 'node:fs'
       const args = process.argv.slice(2)
-      if (args[2] === ${JSON.stringify(threadId)}) {
-        assert.deepEqual(args.splice(9, 4), ['-c', 'model_reasoning_effort=ultra', '--model', 'ticket-codex'])
+      const id = args[2]
+      const after = args.slice(7)
+      if (id === ${JSON.stringify(threadId)}) {
+        assert.deepEqual(after.slice(6, 10), ['-c', 'model_reasoning_effort=ultra', '--model', 'ticket-codex'])
+        after.splice(6, 4)
       }
-      const [exec, resume, id, json, skip, sandboxFlag, sandbox, approvalFlag, approval,
-        outputFlag, last, schemaFlag, schema, stdin] = args
-      assert.deepEqual([exec, resume, json, skip, sandboxFlag, sandbox, approvalFlag, approval,
-        outputFlag, schemaFlag, stdin, args.length],
-        ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', 'sandbox_mode="workspace-write"',
-          '-c', 'approval_policy="never"', '-o', '--output-schema', '-', 14])
+      assert.deepEqual(args.slice(0, 3), ['exec', 'resume', id])
+      assert.deepEqual(args.slice(3, 7), ['--disable', 'multi_agent', '--disable', 'multi_agent_v2'])
+      assert.deepEqual(after, ['--json', '--skip-git-repo-check', '-c', 'sandbox_mode="workspace-write"',
+        '-c', 'approval_policy="never"', '-o', after[7], '--output-schema', after[9], '-'])
+      const last = after[7]
+      const schema = after[9]
       assert.equal(process.cwd(), ${JSON.stringify(dir)})
       assert.equal(JSON.parse(fs.readFileSync(schema)).additionalProperties, false)
       const input = fs.readFileSync(0, 'utf8')
@@ -276,6 +289,31 @@ it('cancels and times out a local stand-in process', async () => {
     const timed = await adapter.start(spec(dir, () => {}, 100))
     expect(await timed.done).toMatchObject({ ok: false, error: { code: 'timeout', retryable: false, category: 'timeout', processStopped: true } })
     expect(await readdir(join(dir, 'runs'))).toEqual([])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 10_000)
+
+it('reports idle_timeout with bounded stderr evidence when the scheduler aborts a stalled process', async () => {
+  const dir = await tempDir('codex-idle')
+  try {
+    await fakeCodex(dir, `
+      process.on('SIGTERM', () => process.exit(0))
+      console.error('partial diagnostic from codex')
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'idle-thread' }))
+      setInterval(() => {}, 1000)
+    `)
+    const started = Promise.withResolvers<void>()
+    const controller = new AbortController()
+    const handle = await new CodexAdapter(join(dir, 'runs')).start({ ...spec(dir, () => {}),
+      signal: controller.signal, onEvent: (event) => { if (event.type === 'started') started.resolve() } })
+    await started.promise
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    controller.abort(new ProcessStop('idle_timeout', 'Idle timeout after 100 ms without progress'))
+    await expect(handle.done).resolves.toMatchObject({ ok: false, error: {
+      code: 'idle_timeout', category: 'timeout', processStopped: true,
+      evidence: expect.stringContaining('partial diagnostic from codex'),
+    } })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

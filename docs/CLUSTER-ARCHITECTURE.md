@@ -1,8 +1,8 @@
 # dsh-fleet 集群协作架构设计：1 + 1 + N + 3 Gates
 
-> 状态：架构基线，Stage 0 已冻结（2026-12-13），基于 dsh-fleet 0.26.0、DSH 0.3.0-rc.1。
+> 状态：架构基线，Stage 0 已冻结（2026-12-13）；进度口径更新于 2026-12-16，基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2；M1 已实现并验证，下一步为 M2。
 > 参与讨论：DeepSeek 主循环（本文综合）、Codex 工单 `2d582e66…`、Agy 工单 `09ba89a3…`。
-> 本文只定义架构与路线，不代表已实现；产品代码未因本文修改。
+> 本文定义架构与原则；当前实施路线、完成度和退出条件统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
 >
 > **命名**：本文把持久执行/治理层称为 **Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是该层当前的实现，不再把层名和产品名绑定。
 
@@ -205,7 +205,7 @@ DeepSeek（主循环）、Codex、Agy 的独立提案高度收敛：
 - 同根因连续出现、补丁震荡、预算耗尽 → **withhold + blocked + 人工**；
 - 验证者不可用 → 保持 `unreviewed`，绝不静默 `passed`。
 
-**当前 P0 的最大缺口**：`fleet_evidence` 仍主要信任 worker 自报的 tests。下一步必须先补 **宿主可信测试执行器 + Gate 0**，否则“独立审查”仍可能建立在虚假测试上。
+**进度说明**：Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acceptance checks 已在 0.28.0 落地。当前仍待补齐的是 M1 的执行器默认关闸与 `idleTimeoutMs`/`maxDurationMs` 超时治理，以及 M2 的派工前 `ownedPaths` 租约、同 worktree 并发边界、增量反作弊扫描和跨家族异构 Verifier 强制；其余阶段见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
 
 ## 8. 调度、成本与恢复
 
@@ -240,28 +240,19 @@ DeepSeek（主循环）、Codex、Agy 的独立提案高度收敛：
 
 ## 10. MVP 与路线图
 
-### MVP（P0.5，紧接 0.26.0）
+### 当前实施路线（2026-12-16 三方收敛）
 
-1. **Gate 0 可信测试 + 范围门**：宿主执行审批过的验证命令，记录 `hostVerifiedTests`；实际 diff vs `ownedPaths`；校验 worker 自报测试。
-2. **独立 Verifier 闭环**：`spawn` 干净上下文、异构模型、逐条 AC、`fleet_review`、最多 2 轮返工、防震荡。
-3. **默认关闸**：Codex 内部 agent 默认关闭；Agy 的 swarm/subagent/workflow 工具默认拒绝；补 `idleTimeoutMs`。
-4. **固定 10–15 题评测集**，先证明独立验收的净收益。
+完整目标、交付与退出条件见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。当前顺序为 `M1 → M2 → M2.5 → M3 → M4`，不跳阶段：
 
-### Phase 1
+1. **M1 P0.5 执行器收口**：三层默认关闸、`idleTimeoutMs` / `maxDurationMs` 有效进展超时治理、进程组回收、文档口径修正。
+2. **M2 Gate 0/1 与并发保护**：`ownedPaths` 原子预留与租约、同 worktree 并发边界、增量反作弊分级、跨 provider/model family 异构 Verifier、固定评测复测。
+3. **M2.5 成本归因与 Go/No-Go**：分项归因与轻量降本；保留原 1.5× 目标，质量无退化且宿主批准成本口径后才进入 M3。
+4. **M3 Phase 1A 团队状态基础**：极简状态机、`teamId`/`taskKey`、单文件原子 ledger、`fleet_wait`、取消传播、宿主重启对账；默认关闭并兼容旧接口。
+5. **M4 Phase 1B 受限 Foreman 试点**：静态审批派发器，冻结任务/路径/执行器/预算与 `maxConcurrency ≤ 2`，首轮双并发仅限满足 M2 隔离条件的独立子目录任务。
 
-`teamId + ownedPaths + 串行 Integration + 受限 Foreman + team ledger + fleet_wait`。Foreman 只在多票持续协调时出现，短生命周期，工单归属根会话。
+**已完成基线**：Stage 0 文档冻结；P0 Context Pack / evidence / review；P0.5 的 Gate 0 可信测试、可执行 checks、Gate 1 独立 Verifier 与返工护栏；固定 8×4×3 评测及 P2 readiness。
 
-### Phase 2
-
-Risk Tier 1/2/3 的 Critic/Challenger/Success Auditor、Best-of-N（N=2）、模型委员会、按需 `fleet_evidence_file`、配额 Governor。
-
-### Phase 3
-
-受控厂商嵌套试验（Codex 只读内部、Agy Workflow 票），能力声明、trace、权重、整组取消；不达标继续禁用。
-
-### Phase 4
-
-DSH 上游持久外部任务成员 / adopt-attach / 消息能力协商；在此之前 Liaison 只能是本地代理，不伪装厂商原生成员。
+**本轮不做**：Gate 2 Risk Tier/Critic/Challenger、Gate 3 Integration Worktree/Success Auditor、Best-of-N、模型委员会、完整 Quota Governor、`fleet_evidence_file`、厂商受控嵌套、DSH 上游外部任务成员、自动合并或推送。
 
 ## 11. 明确不要做
 

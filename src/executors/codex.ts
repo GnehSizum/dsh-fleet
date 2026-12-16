@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgentAdapter, AgentEvent, RunHandle, RunResult, StartSpec, TicketMode } from './adapter.ts'
 import { failure } from './adapter.ts'
-import { executorFailure, resumeUnavailable } from './errors.ts'
+import { executorFailure, failureFromStop, resumeUnavailable } from './errors.ts'
+import { CodexCapabilityGuard } from './guard.ts'
 import { probeProcess, ProcessStop, runProcess } from './process.ts'
 import { describeInvalidReport, parseReport } from '../reports/parse.ts'
 import { codexPlanReportSchema, codexReportSchema, type Usage } from '../reports/schema.ts'
@@ -30,11 +31,23 @@ export function parseCodexLine(line: string): AgentEvent | undefined {
       break
     case 'turn.started':
       break // The thread event already reported start with the external ID.
-    case 'item.completed':
-      if (frame.item?.type === 'agent_message' && typeof frame.item.text === 'string') {
-        return { type: 'message', text: frame.item.text }
+    case 'item.started':
+    case 'item.completed': {
+      const item = frame.item
+      if (!item || typeof item !== 'object') break
+      const itemType = typeof item.type === 'string' ? item.type : undefined
+      if (!itemType) break
+      if (itemType === 'agent_message') {
+        if (frame.type === 'item.completed' && typeof item.text === 'string') return { type: 'message', text: item.text }
+        break
       }
-      break
+      if (itemType === 'reasoning' || itemType === 'todo_list' || itemType === 'error') break
+      const status = typeof item.status === 'string' ? item.status
+        : frame.type === 'item.started' ? 'in_progress' : 'completed'
+      const name = typeof item.name === 'string' && item.name ? item.name : itemType
+      return { type: 'tool_call', status,
+        toolCall: { toolCallId: typeof item.id === 'string' ? item.id : itemType, name, kind: itemType } }
+    }
     case 'turn.completed': {
       const usage = codexUsage(frame.usage)
       if (usage) return { type: 'usage', ...usage }
@@ -73,7 +86,7 @@ export class CodexAdapter implements AgentAdapter {
   readonly kind = 'codex'
   readonly probe = probeProcess
 
-  constructor(private readonly tempDir: string) {}
+  constructor(private readonly tempDir: string, private readonly guard = new CodexCapabilityGuard()) {}
 
   start(spec: StartSpec): Promise<RunHandle> {
     return this.run(spec)
@@ -90,7 +103,14 @@ export class CodexAdapter implements AgentAdapter {
     const autoReview = !planning && (spec.autoReview ?? true)
     const aborted = (): RunHandle => {
       const reason = signal.reason instanceof ProcessStop ? signal.reason : new ProcessStop('cancelled', 'Cancelled')
-      return { externalId: '', done: Promise.resolve(failure(reason.code, reason.message, reason.code)), cancel: async () => {} }
+      return { externalId: '', done: Promise.resolve(failureFromStop(reason)), cancel: async () => {} }
+    }
+    if (signal.aborted) return aborted()
+    const capability = await this.guard.ensure()
+    if (!capability.ok) {
+      return { externalId: '',
+        done: Promise.resolve(failure('nested_guard_unavailable', capability.message, 'config')),
+        async cancel() {} }
     }
     if (signal.aborted) return aborted()
     await mkdir(this.tempDir, { recursive: true, mode: 0o700 })
@@ -150,8 +170,8 @@ export class CodexAdapter implements AgentAdapter {
       } catch (error) {
         if (error instanceof ProcessStop) {
           // runProcess settles on child close after signalling its process group.
-          const stopped = failure(error.code, error.message, error.code)
-          if (error.code === 'timeout') stopped.error.processStopped = true
+          const stopped = failureFromStop(error)
+          if (error.code === 'timeout' || error.code === 'idle_timeout') stopped.error.processStopped = true
           return stopped
         }
         return executorFailure('codex_error', error instanceof Error ? error.message : String(error),
@@ -166,14 +186,15 @@ export class CodexAdapter implements AgentAdapter {
       await writeFile(schema, JSON.stringify(planning ? codexPlanReportSchema : codexReportSchema))
       let args: string[]
       if (resumeId) {
-        args = ['exec', 'resume', resumeId, '--json', '--skip-git-repo-check',
+        args = ['exec', 'resume', resumeId, ...capability.disableArgs, '--json', '--skip-git-repo-check',
           '-c', `sandbox_mode="${sandbox}"`, '-c', 'approval_policy="never"']
         if (effort) args.push('-c', `model_reasoning_effort=${effort}`)
         if (model) args.push('--model', model)
         args.push('-o', last, '--output-schema', schema, '-')
       } else {
         // `-s` and `--approve-for-me` are mutually exclusive in Codex; auto-review pins its own sandbox.
-        args = ['exec', '--json', '-C', cwd, '--skip-git-repo-check', '-c', `model_reasoning_effort=${effort ?? 'medium'}`]
+        args = ['exec', ...capability.disableArgs, '--json', '-C', cwd, '--skip-git-repo-check',
+          '-c', `model_reasoning_effort=${effort ?? 'medium'}`]
         args.push(...(autoReview ? ['--approve-for-me'] : ['-s', sandbox]))
         if (planning) args.push('-c', 'approval_policy="never"')
         if (model) args.push('--model', model)

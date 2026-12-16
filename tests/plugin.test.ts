@@ -338,7 +338,7 @@ it('validates the required state directory and applies plugin defaults', () => {
   expect(() => Config({ stateDir: 'relative' })).toThrow()
   expect(() => Config({})).toThrow()
   expect(Config({ stateDir: '/fleet' })).toMatchObject({
-    stateDir: '/fleet', maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2 }, timeoutMs: 1_800_000, baseRef: 'HEAD',
+    stateDir: '/fleet', maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2 }, timeoutMs: 1_800_000, idleTimeoutMs: 600_000, baseRef: 'HEAD',
     codex: { effort: 'medium', sandbox: 'workspace-write' },
     agy: { timeoutMs: 900_000 },
     ds: { provider: 'deepseek-account', reasoningEffort: 'high' },
@@ -348,6 +348,9 @@ it('validates the required state directory and applies plugin defaults', () => {
   })
   expect(Config({ stateDir: '/fleet', maxConcurrent: 1, pools: { agy: 1 } })).toMatchObject({
     maxConcurrent: 1, pools: { codex: 2, agy: 1, ds: 2 },
+  })
+  expect(Config({ stateDir: '/fleet', maxDurationMs: 1234, timeoutMs: 999 })).toMatchObject({
+    maxDurationMs: 1234, timeoutMs: 999, idleTimeoutMs: 600_000,
   })
   expect(Config({ stateDir: '/fleet', ds: { model: 'worker-model', reasoningEffort: 'low' } }).ds).toEqual({
     provider: 'deepseek-account', model: 'worker-model', reasoningEffort: 'low',
@@ -507,6 +510,11 @@ it('attaches to root agents and delegates and collects through the registered to
     const stateDir = join(dir, 'state')
     await writeFile(join(dir, 'codex'), `#!${process.execPath}
       import { readFileSync, writeFileSync } from 'node:fs'
+      const argv = process.argv.slice(2)
+      if (argv[0] === '--version') { process.stdout.write('codex-cli test\\n'); process.exit(0) }
+      if (argv[0] === 'features' && argv[1] === 'list') {
+        process.stdout.write('multi_agent deprecated true\\nmulti_agent_v2 stable false\\n'); process.exit(0)
+      }
       const args = process.argv.slice(2)
       const task = readFileSync(0, 'utf8')
       if (!task.startsWith(${JSON.stringify('[任务]   Create hello.txt\nExactly.\n\n[边界]')})) process.exit(2)
@@ -972,6 +980,11 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
     const repo = await makeRepo(dir)
     await writeFile(join(dir, 'codex'), `#!${process.execPath}
       import { writeFileSync } from 'node:fs';
+      const argv = process.argv.slice(2);
+      if (argv[0] === '--version') { process.stdout.write('codex-cli test\\n'); process.exit(0) }
+      if (argv[0] === 'features' && argv[1] === 'list') {
+        process.stdout.write('multi_agent deprecated true\\nmulti_agent_v2 stable false\\n'); process.exit(0)
+      }
       if (process.argv[2] === 'debug') process.exit(1);
       writeFileSync('partial.txt', process.cwd());
       console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread' }));
@@ -981,6 +994,9 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
     await writeFile(join(dir, 'agy'), `#!${process.execPath}
       import { readFileSync } from 'node:fs';
       import { createInterface } from 'node:readline';
+      const argv = process.argv.slice(2);
+      if (argv[0] === '--version') { console.log('agy 1.5.31'); process.exit(0) }
+      if (argv[0] === 'acp' && argv[1] === '--help') { console.log('--stdio'); process.exit(0) }
       if (process.argv[2] === 'models') process.exit(1);
       const send = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
       createInterface({ input: process.stdin }).on('line', (line) => {

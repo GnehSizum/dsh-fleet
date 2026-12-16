@@ -716,6 +716,13 @@ it('reports a non-retryable timeout and releases the slot after cancellation', a
     ticketId: 'timed', code: 'timeout', runId, generation: 1,
   })
   expect(trace.read('timed', 3).map(({ event }) => event)).toEqual(['finished', 'report', 'timeout'])
+  const timeoutAudit = store.listAudit('timed', 100).find(({ action }) => action === 'timeout')
+  expect(JSON.parse(timeoutAudit!.detail)).toMatchObject({
+    reason: 'duration', code: 'timeout', timeoutMs: 100, maxDurationMs: 100,
+  })
+  expect(trace.read('timed')).toContainEqual(expect.objectContaining({
+    event: 'timeout', reason: 'duration', timeoutMs: 100,
+  }))
 })
 
 const networkFailure = executorFailure('network', 'Connection reset', 'ECONNRESET')
@@ -1400,4 +1407,126 @@ it('blocks a handoff even when only the input counter reaches the budget', async
   expect(store.ticketUsage(target.id)).toEqual({ inputTokens: 12, outputTokens: null, totalTokens: null })
   expect(agy.order).toEqual([])
   expect(store.getTicket(target.id)?.kind).toBe('codex')
+})
+
+function scheduleIdle(adapter: AgentAdapter, idleTimeoutMs: number, timeoutMs = 5_000,
+  progressFingerprint?: ConstructorParameters<typeof Scheduler>[2]['progressFingerprint']): Scheduler {
+  return new Scheduler(store, new Map([[adapter.kind, adapter]]), {
+    maxConcurrent: 1,
+    defaults: new Map([[adapter.kind, { sandbox: 'workspace-write', timeoutMs, idleTimeoutMs }]]),
+    trace: (id, event) => trace.append(id, event),
+    ...(progressFingerprint && { progressFingerprint }),
+  })
+}
+
+it('raises idle_timeout after ineffective output and records warning and timeout evidence', async () => {
+  vi.useFakeTimers()
+  const adapter = new FakeAdapter()
+  scheduler = scheduleIdle(adapter, 100)
+  try {
+    const job = scheduler.enqueue(ticket('idle-stop'))
+    await vi.advanceTimersByTimeAsync(0)
+    for (let index = 0; index < 5; index++) {
+      adapter.events.get('idle-stop')!({ type: 'message', text: 'heartbeat' })
+      await vi.advanceTimersByTimeAsync(10)
+    }
+    expect(adapter.pending.has('idle-stop')).toBe(true)
+    await vi.advanceTimersByTimeAsync(60)
+    await expect(job).resolves.toMatchObject({ ok: false, error: {
+      code: 'idle_timeout', category: 'timeout', message: 'Idle timeout after 100 ms without progress',
+    } })
+    const audits = store.listAudit('idle-stop', 100)
+    expect(audits).toContainEqual(expect.objectContaining({ actor: 'scheduler', action: 'idle_warning' }))
+    const timeout = audits.find(({ action }) => action === 'timeout')
+    expect(JSON.parse(timeout!.detail)).toMatchObject({
+      reason: 'idle', code: 'idle_timeout', timeoutMs: 100, idleTimeoutMs: 100, maxDurationMs: 5_000,
+    })
+    expect(trace.read('idle-stop')).toContainEqual(expect.objectContaining({
+      event: 'timeout', reason: 'idle', timeoutMs: 100,
+    }))
+  } finally {
+    await scheduler?.close()
+    scheduler = undefined
+    vi.useRealTimers()
+  }
+})
+
+it('resets idle time on tool calls and new progress reports but not repeated summaries', async () => {
+  vi.useFakeTimers()
+  const adapter = new FakeAdapter()
+  scheduler = scheduleIdle(adapter, 100)
+  try {
+    const job = scheduler.enqueue(ticket('idle-reset'))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(70)
+    adapter.events.get('idle-reset')!({ type: 'tool_call', toolCall: {
+      toolCallId: 'tool', name: 'read_file',
+    }, status: 'in_progress' })
+    await vi.advanceTimersByTimeAsync(70)
+    expect(adapter.pending.has('idle-reset')).toBe(true)
+    adapter.events.get('idle-reset')!({ type: 'progress', report: { state: 'progress', summary: 'step' } })
+    await vi.advanceTimersByTimeAsync(60)
+    adapter.events.get('idle-reset')!({ type: 'progress', report: { state: 'progress', summary: 'step' } })
+    await vi.advanceTimersByTimeAsync(60)
+    await expect(job).resolves.toMatchObject({ ok: false, error: { code: 'idle_timeout', category: 'timeout' } })
+  } finally {
+    await scheduler?.close()
+    scheduler = undefined
+    vi.useRealTimers()
+  }
+})
+
+it('does not reset idle time for duplicate tool updates with unchanged status', async () => {
+  vi.useFakeTimers()
+  const adapter = new FakeAdapter()
+  scheduler = scheduleIdle(adapter, 100)
+  try {
+    const job = scheduler.enqueue(ticket('idle-tool-duplicate'))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(60)
+    adapter.events.get('idle-tool-duplicate')!({ type: 'tool_call', toolCall: {
+      toolCallId: 'tool', name: 'read_file',
+    }, status: 'in_progress' })
+    await vi.advanceTimersByTimeAsync(40)
+    adapter.events.get('idle-tool-duplicate')!({ type: 'tool_call_update', toolCallId: 'tool', status: 'in_progress' })
+    await vi.advanceTimersByTimeAsync(70)
+    await expect(job).resolves.toMatchObject({ ok: false, error: { code: 'idle_timeout', category: 'timeout' } })
+  } finally {
+    await scheduler?.close()
+    scheduler = undefined
+    vi.useRealTimers()
+  }
+})
+
+it('blocks nested orchestration tool events with policy_violation and guard evidence', async () => {
+  const adapter = new FakeAdapter('agy')
+  scheduler = schedule(adapter, 1)
+  const target = ticket('nested-guard', 'agy')
+  const job = scheduler.enqueue(target)
+  await vi.waitFor(() => expect(adapter.pending.has(target.id)).toBe(true))
+  adapter.events.get(target.id)!({ type: 'tool_call', toolCall: {
+    toolCallId: 'nested', name: 'collab_tool_call',
+  }, status: 'in_progress' })
+  await expect(job).resolves.toMatchObject({ ok: false, error: {
+    code: 'policy_violation', category: 'task', retryable: false,
+  } })
+  expect(store.listAudit(target.id, 100)).toContainEqual(expect.objectContaining({
+    actor: 'scheduler', action: 'guard_violation',
+  }))
+  expect(trace.read(target.id)).toContainEqual(expect.objectContaining({
+    event: 'guard_violation', rule: 'nested_orchestration', tool: 'collab_tool_call',
+  }))
+})
+
+it('records guard_unavailable failures from executors', async () => {
+  const adapter = new FakeAdapter()
+  vi.spyOn(adapter, 'start').mockResolvedValue({ externalId: '',
+    done: Promise.resolve(failure('nested_guard_unavailable', 'blocked', 'config')), async cancel() {} })
+  scheduler = schedule(adapter, 1)
+  await expect(scheduler.enqueue(ticket('guard-unavailable'))).resolves.toMatchObject({ ok: false, error: {
+    code: 'nested_guard_unavailable', category: 'config',
+  } })
+  expect(store.listAudit('guard-unavailable', 100)).toContainEqual(expect.objectContaining({
+    actor: 'scheduler', action: 'guard_unavailable',
+  }))
 })
