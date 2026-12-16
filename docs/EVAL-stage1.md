@@ -4,6 +4,8 @@
 
 **Stage 1.11（0.29.15）已完成 8 个固定候选的 96 次配对运行、4 项独立场景验证、clean-control 误报 0/9、盲判和成本记录；** [P2 readiness](../evals/stage1/formal/P2-READINESS.md) 当前为 `ready: true`。该 readiness 只覆盖质量与证据完整性；成本门槛见下文 M2.5 说明。
 
+M2 实现后，固定 8×4×3 资产及离线注入、跨票回放、P2 readiness/成本测试已随 `pnpm check` 复跑通过（47 个测试文件，840 passed / 4 skipped），质量门槛未削弱；本轮未再次发起 96 次真实模型配对运行，Stage 1 成本记录（D 组 1.92× 耗时、2.09× token）保持不变，并作为 M2.5 门禁输入。
+
 ## 对比组与预算
 
 正式统计只含 01 clamp、02 csv、03 filter、04 note、05 idempotency、07 dedupe、09 timezone、10 cleanup。每题使用同一份[带缺陷的固定候选](../evals/stage1/CANDIDATES.md)，每组独立运行 3 次，按题号和重复编号配对。每组 24 次，共 96 次。失败工单计入分母。

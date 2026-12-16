@@ -8,10 +8,14 @@
 
 - M1 执行器默认关闸：Codex 启动/续跑显式禁用 `multi_agent*` 特性，按二进制与配置指纹缓存能力探测，探测失败拒绝派发；Agy 及运行时策略拒绝 `swarm`/`teamwork`/`workflow`/`subagent` 等嵌套编排工具，违规事件记为 `guard_violation` 并中止。
 - `idleTimeoutMs` 有效进展空闲超时（仅结构化工具事件、实际文件差异变化、合法状态推进和新的进度摘要重置，达到一半记录 `idle_warning`），以及 `maxDurationMs` 总时限；超时区分 `idle_timeout` 与 `timeout`，先 SIGTERM 限时收集脱敏证据再对进程组 SIGKILL，停止原因和证据写入审计与 trace。
+- M2-A 仓库级 `ownedPaths` 独占租约：路径规范化与符号链接别名解析、父子目录/路径重叠冲突检查、SQLite v12 原子获取/续租/TTL 过期回收、共享配置全局互斥、调度器冲突跳过与停止后释放；租约冲突工单自动串行，路径不相交工单可并发。
+- M2-B Gate 0 增量反作弊分级扫描：新增测试豁免/聚焦、删除测试文件、断言净减少、新增 `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`/`eslint-disable` 等高置信信号硬阻断，测试断言改写等中置信信号交 Gate 1 复核，发现与原始差异摘要绑定进证据摘要。
+- M2-B Gate 1 跨模型家族异构强制：按实际 provider 与规范化 model family 判定，未知身份或同家族阻断通过；宿主仅在非生产调试可显式配置 `reason`/`scope` 降级并写审计，降级与旧记录不计入生产验收（SQLite v13 迁移，`productionAccepted` 标记）。
 
 ### Changed
 
 - `timeoutMs` 保留为 `maxDurationMs` 的兼容别名；`agy.timeoutMs` 在显式配置 `maxDurationMs` 时统一受总时限覆盖。
+- `review` 配置新增 `requireCrossFamily`（默认 `true`）及非生产降级配置；`reviews` 记录补充模型身份、异构判定与降级标记，供面板和评测识别生产验收资格。
 
 ### Fixed
 
@@ -21,10 +25,12 @@
 ### Docs
 
 - 更新 CLUSTER-ARCHITECTURE、ROADMAP、PLAN-subagent-collaboration、VERIFIER、EVAL-stage1 和 P2-READINESS，冻结三方收敛的 M1→M2→M2.5→M3→M4 路线并修正过期状态。
+- 更新 README、VERIFIER、ROADMAP、CLUSTER-ARCHITECTURE、EVAL-stage1 的 M2 路径租约、反作弊、跨家族审查与生产验收口径。
 
 ### Tests
 
 - 崩溃恢复测试的宿主子进程在 Node 26 等移除 `--experimental-transform-types` 的版本上改用 TypeScript 转译加载器，保持 Node 24 兼容。
+- M2 路径租约、并发调度、反作弊对抗/合法重构、异构身份与降级审计测试补齐，`pnpm check` 通过（47 个测试文件，840 passed / 4 skipped）。
 
 ## [0.29.15] - 2026-12-16
 

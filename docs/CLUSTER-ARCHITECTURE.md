@@ -1,6 +1,6 @@
 # dsh-fleet 集群协作架构设计：1 + 1 + N + 3 Gates
 
-> 状态：架构基线，Stage 0 已冻结（2026-12-13）；进度口径更新于 2026-12-16，基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2；M1 已实现并验证，下一步为 M2。
+> 状态：架构基线，Stage 0 已冻结（2026-12-13）；进度口径更新于 2026-12-16，基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2；M1、M2 已实现并验证，下一步为 M2.5。
 > 参与讨论：DeepSeek 主循环（本文综合）、Codex 工单 `2d582e66…`、Agy 工单 `09ba89a3…`。
 > 本文定义架构与原则；当前实施路线、完成度和退出条件统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
 >
@@ -205,7 +205,7 @@ DeepSeek（主循环）、Codex、Agy 的独立提案高度收敛：
 - 同根因连续出现、补丁震荡、预算耗尽 → **withhold + blocked + 人工**；
 - 验证者不可用 → 保持 `unreviewed`，绝不静默 `passed`。
 
-Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acceptance checks 已在 0.28.0 落地。M2-A 增加派工前 `ownedPaths` 租约与共享配置互斥。M2-B 增加[增量反作弊扫描和跨家族校验](VERIFIER.md)。同 worktree 双并发与固定评测复测见[路线图](ROADMAP-cluster-implementation.md)。
+Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acceptance checks 已在 0.28.0 落地。M2-A 增加派工前仓库级 `ownedPaths` 租约与共享配置互斥；M2-B 增加[增量反作弊扫描和跨家族校验](VERIFIER.md)。当前 Fleet 按票使用独立 worktree，路径相交工单自动串行、不相交工单可并行；固定评测以离线固定资产和回放测试复跑。详见[路线图](ROADMAP-cluster-implementation.md)。
 
 ## 8. 调度、成本与恢复
 
@@ -245,7 +245,7 @@ Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acc
 完整目标、交付与退出条件见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。当前顺序为 `M1 → M2 → M2.5 → M3 → M4`，不跳阶段：
 
 1. **M1 P0.5 执行器收口**：三层默认关闸、`idleTimeoutMs` / `maxDurationMs` 有效进展超时治理、进程组回收、文档口径修正。
-2. **M2 Gate 0/1 与并发保护**：`ownedPaths` 原子预留与租约、同 worktree 并发边界、增量反作弊分级、跨 provider/model family 异构 Verifier、固定评测复测。
+2. **M2 Gate 0/1 与并发保护（已完成）**：仓库级 `ownedPaths` 原子预留与租约、共享配置互斥与并发边界、增量反作弊分级、跨 provider/model family 异构 Verifier、固定评测离线回放验证。
 3. **M2.5 成本归因与 Go/No-Go**：分项归因与轻量降本；保留原 1.5× 目标，质量无退化且宿主批准成本口径后才进入 M3。
 4. **M3 Phase 1A 团队状态基础**：极简状态机、`teamId`/`taskKey`、单文件原子 ledger、`fleet_wait`、取消传播、宿主重启对账；默认关闭并兼容旧接口。
 5. **M4 Phase 1B 受限 Foreman 试点**：静态审批派发器，冻结任务/路径/执行器/预算与 `maxConcurrency ≤ 2`，首轮双并发仅限满足 M2 隔离条件的独立子目录任务。
