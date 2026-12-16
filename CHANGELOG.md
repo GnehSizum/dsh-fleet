@@ -13,6 +13,10 @@
 
 - `timeoutMs` 保留为 `maxDurationMs` 的兼容别名；`agy.timeoutMs` 在显式配置 `maxDurationMs` 时统一受总时限覆盖。
 
+### Fixed
+
+- L3 reviewer 在状态目录变更后不再因遗留 `fleet-reviewer` 会话绑定旧 review 目录而不可用；检测到目录冲突时回退到按 `<stateDir>/review` 路径哈希隔离的会话 ID，并记录不可用原因。
+
 ### Docs
 
 - 更新 CLUSTER-ARCHITECTURE、ROADMAP、PLAN-subagent-collaboration、VERIFIER、EVAL-stage1 和 P2-READINESS，冻结三方收敛的 M1→M2→M2.5→M3→M4 路线并修正过期状态。

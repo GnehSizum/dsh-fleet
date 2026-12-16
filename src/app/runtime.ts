@@ -40,7 +40,7 @@ import { savedPromptSchema } from './prompt-settings.ts'
 import { createQuotaService } from './quota.ts'
 import { redact, redactedJson } from './redact.ts'
 import { checksHash, reviewSchema, type AcceptanceCheck, type ReviewRequest, type VerifyRequest } from './review.ts'
-import { Reviewer, reviewerSessionId } from './reviewer.ts'
+import { Reviewer } from './reviewer.ts'
 import { Scheduler, type AdapterDefaults } from './scheduler.ts'
 import { service } from './service.ts'
 import { attachTools, isFleetRoot, type Delegation } from './tools.ts'
@@ -238,7 +238,7 @@ export class FleetRuntime {
         this.ctx.logger.warn('Skipping Fleet tool registration for agent %s without a session header', agent.id)
         pending.add(agent)
       }
-      if (agent.id === reviewerSessionId) {
+      if (this.reviewer.owns(agent)) {
         this.reviewer.restrict(agent)
         return
       }

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -9,10 +9,15 @@ import type { DeploymentConfig } from '../deployment.ts'
 import type { TicketStore } from '../store/db.ts'
 import type { SessionController, WorkspaceRegistry } from './ds-host.ts'
 import { reviewInput, type JudgeRequest, type ToolReviewer, type ToolVerdict } from './judge.ts'
+import { redact } from './redact.ts'
 import { service } from './service.ts'
 import { verifierPrefix } from './verifier.ts'
 
 export const reviewerSessionId = 'fleet-reviewer' as Agent['id']
+
+export function reviewerSessionIdFor(cwd: string): Agent['id'] {
+  return `fleet-reviewer-${createHash('sha256').update(cwd).digest('hex').slice(0, 12)}` as Agent['id']
+}
 
 const instructions = [
   'Act as the Fleet supervisor reviewing one proposed grey-zone tool call. Do not execute it or use tools.',
@@ -30,10 +35,12 @@ const verdictSchema = z.strictObject({
 
 type L3Verdict = ToolVerdict & {
   reasonCode: 'allow' | 'deny' | 'disabled' | 'cancelled' | 'timeout' | 'unavailable' | 'invalid_response'
+  sessionId?: Agent['id']
 }
 
 export class Reviewer implements ToolReviewer {
   private readonly cwd: string
+  private readonly scopedSessionId: Agent['id']
   private readonly restricted = new WeakSet<Agent>()
   private queue = Promise.resolve()
 
@@ -43,6 +50,7 @@ export class Reviewer implements ToolReviewer {
     private readonly audit?: TicketStore['appendAudit'],
   ) {
     this.cwd = join(stateDir, 'review')
+    this.scopedSessionId = reviewerSessionIdFor(this.cwd)
   }
 
   setConfig(config: DeploymentConfig['judge']['l3']): void {
@@ -51,22 +59,27 @@ export class Reviewer implements ToolReviewer {
 
   restrict(agent: Agent): void {
     if (this.restricted.has(agent)) return
-    if (!agent.id.startsWith(verifierPrefix) && (agent.id !== reviewerSessionId || agent.session?.header?.cwd !== this.cwd)) return
+    if (!agent.id.startsWith(verifierPrefix) && !this.owns(agent)) return
     agent.ctx.tools.restrict({ allow: [] })
     // The tool mask still permits tools registered directly on this agent.
     agent.ctx.on('tools/pre-execute', async () => ({ kind: 'deny', reason: 'Reviewer tools are disabled' }), { prepend: true })
     this.restricted.add(agent)
   }
 
+  owns(agent: Agent): boolean {
+    return (agent.id === reviewerSessionId || agent.id === this.scopedSessionId) &&
+      agent.session?.header?.cwd === this.cwd
+  }
+
   async review(request: JudgeRequest, worktree: string, action = 'tool_call'): Promise<ToolVerdict> {
     const started = performance.now()
-    const { reasonCode, ...verdict }: L3Verdict = this.config.enabled ? await this.enqueue(request, worktree)
+    const { reasonCode, sessionId = reviewerSessionId, ...verdict }: L3Verdict = this.config.enabled ? await this.enqueue(request, worktree)
       : { decision: 'deny', reason: 'L3 reviewer disabled', reasonCode: 'disabled' }
     try {
       this.audit?.(request.ticketId, 'l3', action, JSON.stringify({
         rule: 'l3', tier: 'L3', revision: request.revision ?? 'unknown',
         reasonCode, ...verdict, tool: request.tool, latencyMs: Math.round(performance.now() - started),
-        sessionId: reviewerSessionId,
+        sessionId,
       }))
     } catch {
       this.ctx.logger.warn('Could not audit L3 review for ticket %s', request.ticketId)
@@ -89,9 +102,11 @@ export class Reviewer implements ToolReviewer {
       const verdict = await Promise.race([operation, aborted.promise])
       signal.throwIfAborted()
       return verdict
-    } catch {
+    } catch (error) {
       if (request.signal?.aborted) return { decision: 'deny', reason: 'L3 review cancelled', reasonCode: 'cancelled' }
       if (deadline.signal.aborted) return { decision: 'deny', reason: 'L3 reviewer timed out', reasonCode: 'timeout' }
+      const detail = error instanceof Error ? redact(error.message).slice(0, 300) : 'unknown error'
+      this.ctx.logger.warn('L3 reviewer unavailable for ticket %s: %s', request.ticketId, detail)
       return { decision: 'deny', reason: 'L3 reviewer unavailable', reasonCode: 'unavailable' }
     } finally {
       clearTimeout(timer)
@@ -108,27 +123,34 @@ export class Reviewer implements ToolReviewer {
     let archive = false
     let active = false
     let idle: Promise<void> | undefined
+    let sessionId = reviewerSessionId
     try {
       await mkdir(this.cwd, { recursive: true, mode: 0o700 })
       signal.throwIfAborted()
-      let resolved = await controller.resolveAgent(reviewerSessionId)
+      let resolved = await controller.resolveAgent(sessionId)
       signal.throwIfAborted()
+      // A legacy stateDir may leave the primary id bound to another review directory.
+      if ('agent' in resolved && resolved.agent.session.header.cwd !== this.cwd) {
+        sessionId = this.scopedSessionId
+        resolved = await controller.resolveAgent(sessionId)
+        signal.throwIfAborted()
+      }
       if ('error' in resolved && resolved.error.code === 'session/not-found') {
-        const created = await controller.create({ sessionId: reviewerSessionId, cwd: this.cwd })
-        if (created.sessionId !== reviewerSessionId) throw new Error('Unexpected reviewer session ID')
+        const created = await controller.create({ sessionId, cwd: this.cwd })
+        if (created.sessionId !== sessionId) throw new Error('Unexpected reviewer session ID')
         archive = true
         signal.throwIfAborted()
-        resolved = await controller.resolveAgent(reviewerSessionId)
+        resolved = await controller.resolveAgent(sessionId)
       }
       if ('error' in resolved) throw new Error('Reviewer agent unavailable')
       const { agent } = resolved
-      if (agent.id !== reviewerSessionId || agent.session.header.cwd !== this.cwd || agent.status !== 'idle') {
+      if (agent.id !== sessionId || agent.session.header.cwd !== this.cwd || agent.status !== 'idle') {
         throw new Error('Reviewer agent is busy or bound to a different session')
       }
       archive = true
       signal.throwIfAborted()
       this.restrict(agent)
-      if (registry.archivedSessionIds.includes(reviewerSessionId)) await registry.unarchiveSession(reviewerSessionId)
+      if (registry.archivedSessionIds.includes(sessionId)) await registry.unarchiveSession(sessionId)
       signal.throwIfAborted()
 
       const id = randomUUID() as Parameters<Agent['followup']>[0]['id']
@@ -148,15 +170,15 @@ export class Reviewer implements ToolReviewer {
         await Promise.race([idle, aborted])
         active = false
         signal.throwIfAborted()
-        return this.readVerdict(agent, id)
+        return { ...this.readVerdict(agent, id), sessionId }
       } finally {
         signal.removeEventListener('abort', cancel)
       }
     } finally {
       try {
-        if (archive && !registry.archivedSessionIds.includes(reviewerSessionId)) {
-          if (active) await registry.archiveSession(reviewerSessionId, { stopActivity: true })
-          else await registry.archiveSession(reviewerSessionId)
+        if (archive && !registry.archivedSessionIds.includes(sessionId)) {
+          if (active) await registry.archiveSession(sessionId, { stopActivity: true })
+          else await registry.archiveSession(sessionId)
         }
       } finally {
         if (active) await idle?.catch(() => {})

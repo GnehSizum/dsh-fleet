@@ -4,7 +4,7 @@ import { rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { JudgeRequest } from '../src/app/judge.ts'
-import { Reviewer, reviewerSessionId } from '../src/app/reviewer.ts'
+import { Reviewer, reviewerSessionId, reviewerSessionIdFor } from '../src/app/reviewer.ts'
 import { Config, type DeploymentConfig } from '../src/deployment.ts'
 import { tempDir } from './support.ts'
 
@@ -47,7 +47,7 @@ function fixture(overrides: Partial<DeploymentConfig['judge']['l3']> = {}) {
   const archivedSessionIds: string[] = []
   const registry = {
     archivedSessionIds,
-    archiveSession: vi.fn(async () => { archivedSessionIds.push(reviewerSessionId) }),
+    archiveSession: vi.fn(async (id: string) => { archivedSessionIds.push(id) }),
     unarchiveSession: vi.fn(async () => { archivedSessionIds.pop() }),
   }
   const services = { sessionController: controller, workspaceRegistry: registry }
@@ -94,14 +94,23 @@ it.each(['not JSON', '{"decision":"escalate","reason":"Uncertain"}', ''])('denie
   expect(registry.archiveSession).toHaveBeenCalledOnce()
 })
 
-it('leaves an existing session with a mismatched directory untouched', async () => {
-  const { reviewer, agent, registry, controller } = fixture()
+it('leaves a legacy session bound elsewhere untouched and creates a directory-scoped session', async () => {
+  const { reviewer, agent, registry, controller, cwd } = fixture()
   agent.session.header.cwd = worktree
-  await expect(reviewer.review(request, worktree)).resolves.toEqual({ decision: 'deny', reason: 'L3 reviewer unavailable' })
-  expect(controller.create).not.toHaveBeenCalled()
-  expect(agent.ctx.tools.restrict).not.toHaveBeenCalled()
-  expect(agent.followup).not.toHaveBeenCalled()
-  expect(registry.archiveSession).not.toHaveBeenCalled()
+  const scopedId = reviewerSessionIdFor(cwd)
+  const scoped = { ...agent, id: scopedId, session: { ...agent.session, header: { cwd } } }
+  controller.resolveAgent
+    .mockResolvedValueOnce({ agent })
+    .mockResolvedValueOnce(notFound)
+    .mockResolvedValueOnce({ agent: scoped })
+  controller.create.mockResolvedValueOnce({ sessionId: scopedId })
+  await expect(reviewer.review(request, worktree)).resolves.toEqual(allow)
+  expect(controller.resolveAgent.mock.calls).toEqual([[reviewerSessionId], [scopedId], [scopedId]])
+  expect(controller.create).toHaveBeenCalledExactlyOnceWith({ sessionId: scopedId, cwd })
+  expect(agent.ctx.tools.restrict).toHaveBeenCalledOnce()
+  expect(agent.followup).toHaveBeenCalledOnce()
+  expect(registry.archiveSession).toHaveBeenCalledExactlyOnceWith(scopedId)
+  expect(registry.archivedSessionIds).toEqual([scopedId])
 })
 
 it('denies when disabled or session services are unavailable', async () => {

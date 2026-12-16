@@ -46,7 +46,7 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 - **L0 策略**检查 Antigravity 和 DeepSeek 的工具与作用范围。已知只读工具、边界内文件编辑及明确允许的命令可通过。红带命令和越界写入直接拒绝。缺少可核实范围的请求默认拒绝。Antigravity 在返回 ACP 权限选项前等待裁决，并在收到工作树和 `/tmp` 之外的写入通知时取消会话。**Antigravity 当前没有可强制执行的只读文件系统沙箱**：ACP 的 `--sandbox` 帮助仅声明终端限制，未提供可验证的文件工具强制隔离；Fleet 依赖 L0 拦截与独立 worktree，部分 `write_file` 可能在通知前写入，取消无法回滚已发生的写入。主工作区不受影响，但审阅/只读用途必须在合并前检查 diff；详情页也会显示此限制。DS worker 在工具执行前等待裁决。
 - **L1 自动审查**由 Codex CLI 负责。新会话默认传 `--approve-for-me`，配合 `workspace-write`。设置 `codex.autoReview: false` 后使用 `-s <sandbox>`。续跑使用 `-c` 设置 `sandbox_mode` 和 `approval_policy="never"`，仍受派工时记录的写权限和当前配置约束。
 - **L2 judge**通过宿主 `llm` 服务审查范围可核实的灰区命令。关闭 judge 时拒绝灰区请求。不可用、超时或响应格式错误时，按 `judge.onUnavailable` 处理，默认拒绝。`cacheTtlMs: 0` 关闭缓存。启用缓存时最多保留 200 条，按策略修订号、工单、工具、命令或路径及工作目录区分。
-- **L3 reviewer**可接手 judge 返回 `escalate` 的请求，以及配置为升级处理的 judge 错误。专用 `fleet-reviewer` 使用宿主默认会话模型，在 `<stateDir>/review` 中串行裁决，工具禁用，每次裁决后归档。关闭 L3、缺少宿主服务、响应无效或超时（含排队）均拒绝。
+- **L3 reviewer**可接手 judge 返回 `escalate` 的请求，以及配置为升级处理的 judge 错误。专用 `fleet-reviewer` 使用宿主默认会话模型，在 `<stateDir>/review` 中串行裁决，工具禁用，每次裁决后归档；状态目录变更时检测遗留会话绑定其他 review 目录的情况，并改用按 review 目录派生的隔离会话 ID。关闭 L3、缺少宿主服务、响应无效或超时（含排队）均拒绝。
 - **L4 人工裁决**尚未实现。
 - **嵌套编排默认关闭**：见上节“嵌套编排默认关闸”；Codex 内部多代理与 Antigravity 的 swarm/teamwork/workflow 工具不属于单票执行单元，M1 不提供开启开关。
 
