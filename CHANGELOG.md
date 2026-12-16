@@ -17,6 +17,10 @@
 
 - 更新 CLUSTER-ARCHITECTURE、ROADMAP、PLAN-subagent-collaboration、VERIFIER、EVAL-stage1 和 P2-READINESS，冻结三方收敛的 M1→M2→M2.5→M3→M4 路线并修正过期状态。
 
+### Tests
+
+- 崩溃恢复测试的宿主子进程在 Node 26 等移除 `--experimental-transform-types` 的版本上改用 TypeScript 转译加载器，保持 Node 24 兼容。
+
 ## [0.29.15] - 2026-12-16
 
 ### Tests / Docs

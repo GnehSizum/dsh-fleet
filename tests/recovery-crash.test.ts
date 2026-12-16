@@ -12,8 +12,12 @@ import { tempDir } from './support.ts'
 
 async function crashHost(dir: string, phase?: 'before' | 'after' | 'answer') {
   // Type stripping alone rejects TypeScript parameter properties.
-  const child = spawn(process.execPath, ['--experimental-transform-types',
-    join(import.meta.dirname, 'support', 'crash-child.ts'), dir, ...(phase ? [phase] : [])])
+  const child = spawn(process.execPath, [
+    ...(process.allowedNodeEnvironmentFlags.has('--experimental-transform-types')
+      ? ['--experimental-transform-types']
+      : ['--import', new URL('./support/register-ts.mjs', import.meta.url).href]),
+    join(import.meta.dirname, 'support', 'crash-child.ts'), dir, ...(phase ? [phase] : []),
+  ])
   let stderr = ''
   child.stderr.setEncoding('utf8').on('data', (text: string) => { stderr += text })
   const [code, signal] = await once(child, 'close')
