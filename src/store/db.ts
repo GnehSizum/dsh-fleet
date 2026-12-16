@@ -684,6 +684,17 @@ export class TicketStore {
       WHERE ticket_id = ?`).get(ticketId) as TokenSummary
   }
 
+  codexThreadUsage(ticketId: string, externalId: string) {
+    // A partial SUM cannot serve as the baseline for a later cumulative counter.
+    return this.db.prepare(`SELECT
+        CASE WHEN count(input_tokens) = count(*) THEN sum(input_tokens) END AS inputTokens,
+        CASE WHEN count(output_tokens) = count(*) THEN sum(output_tokens) END AS outputTokens,
+        CASE WHEN count(total_tokens) = count(*) THEN sum(total_tokens) END AS totalTokens
+      FROM runs JOIN run_usage USING (run_id)
+      WHERE ticket_id = ? AND kind = 'codex' AND external_id = ? AND finished_at IS NOT NULL
+        AND source = 'executor' AND seq = -1`).get(ticketId, externalId) as TokenSummary
+  }
+
   // A partial counter is a lower bound, even when the exact total is unknown.
   knownTokens(ticketId: string): number | null {
     return this.db.prepare(`SELECT sum(coalesce(total_tokens, input_tokens, output_tokens)) AS known

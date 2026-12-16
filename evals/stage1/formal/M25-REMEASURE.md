@@ -1,6 +1,6 @@
 # M2.5-B 固定配对复测方案
 
-**宿主已批准冻结项（2026-12-16），待执行。** [宿主决议](M25-COST.md) 仍为 No-Go，目标仍为 D/C 耗时、token 各不超过 1.5×。冻结项和 96 个样本位顺序已写入 [批次清单生成器](m25-manifest.mjs) 及 [M25-BATCH-MANIFEST.json](M25-BATCH-MANIFEST.json)；本次未发起真实模型或 Agy 调用。
+**M25-B-v1 已因单次 token 触限锁定，完成 0/96。** 详见[首次联调诊断](#6-m25-d-首次联调诊断)。[宿主决议](M25-COST.md) 仍为 No-Go，目标仍为 D/C 耗时、token 各不超过 1.5×。2026-12-16 批准的冻结项和 96 个样本位顺序见[批次清单生成器](m25-manifest.mjs)及 [M25-BATCH-MANIFEST.json](M25-BATCH-MANIFEST.json)。
 
 | 已批准冻结项 | 批次清单值 |
 | --- | --- |
@@ -70,7 +70,7 @@ node evals/stage1/formal/m25-cost.mjs path/to/new/status.json
 
 ## 5. M2.5-C 执行器
 
-**尚未执行真实复测。** 以下命令从本仓库根目录运行。只有宿主在额度、账户和隔离条件都确认后才启动正式批次。保持同一个工作树和构建产物直至结束。执行器只读取冻结清单，不重新生成或更新清单。
+**以下是冻结版本的操作记录，不要对已锁定的批次执行。** 命令从本仓库根目录运行。只有宿主在额度、账户和隔离条件都确认后才启动正式批次。保持同一个工作树和构建产物直至结束。执行器只读取冻结清单，不重新生成或更新清单。
 
 ### 离线预检
 
@@ -125,3 +125,25 @@ node -p 'require(process.argv[1]).tickets?.[0]?.runs.map(r=>[r.generation,r.revi
 ```
 
 首轮源码去掉 JSDoc 后仍有差异会标记 `first_round_implementation` 供人工核对。模型身份以会话请求和 Fleet 记录为准，保留 Fleet 对 Codex 路由的原始标识。未独立确认的检出、误通过、盲判和附加场景不自动填报。按第 4 节读取状态，成本缺测时暂不运行比值计算。批次目录可能包含题库、会话和诊断材料，应保持私有，不提交或整目录外发。
+
+## 6. M2.5-D 首次联调诊断
+
+只读核对样本 001（04/r3/D）。`results/001.json` 记录 `interrupted`、`budget_tokens`、`tokens: null`，`status.json` 中四组完成数和成功数均为 0，失败列表为空。001 占用原位置，仍列为缺测。002–096 未执行。
+
+**Verifier 身份。** DSH 0.3.0-rc.2 子会话的 `model/selection` 和 `request/header` 都是 `deepseek-account/deepseek-flash`、`max`，与结果中的 `verifierSelection` 一致。默认模型和 minimal 预设已生效。首轮 `npm test` 退出 0，`npm run check` 退出 1，判定 `changes_requested`。DSH 在交付 `activation.result` 前释放子代理，此时按 ID 查找已无法取得模型。Fleet 现按本次子会话 ID 捕获实际请求头，缺少可确认身份时仍拒绝通过。断网模拟中使用本地模型和 Codex 替身，复验通过时 Builder 为 gpt，Verifier 为 deepseek，`crossFamily` 和 `productionAccepted` 均为 true。真实 001 没有第二轮验收结果。
+
+**用量。** Fleet trace 有两次 launch，各自对应一个 run。SQLite 的 `run_usage` 每代只有一条 executor 记录（seq = −1），两代的 `runs.external_id` 相同。Codex CLI 0.178.0 的同一个 rollout 中，按 turn 分组的 7 和 5 条 `token_usage_record` 分别求和，与每轮末条的 `turn_token_usage` 一致。缓存命中已计入输入。
+
+| 阶段 | 输入 | 输出 | 已知合计 |
+| --- | ---: | ---: | ---: |
+| Codex 第一代 | 107035 | 1448 | 108483 |
+| Codex 第二代增量 | 108522 | 1340 | 109862 |
+| 根会话 | 35726 | 965 | 36691 |
+| Verifier 首轮 | 3609 | 3506 | 7115 |
+| 已知用量 | 254892 | 7259 | 262151 |
+
+第二代入账的 215557 + 2788 = 218345 正好是末条 `thread_token_usage`，包含第一代。原 `knownTokens` 370634 多算了 108483。根会话的前三个 `step_end` 分别为 8744、8926、9155，末步从子进程停止前的根会话日志取 9866。通知不另加，Verifier 只计一次。根会话没有 final，262151 是已知下限，不能替代完整成本或推算账户扣费。
+
+**停止与建议。** Fleet 对同工单、同线程的 Codex resume 快照扣除此前已记的执行器用量。CLI 在轮末才回报时，runner 即使每 250 ms 轮询也可能超额。去重后仍超出单次上限 62151，原记录和额度保持不变。任一结果或状态文件记录触限时，runner 在预检前以退出码 2 报告锁定，`--resume` 不重跑或改写结果。新中断记录的 `success` 为 null，汇总只计 finished。
+
+修复涉及 Fleet 源码，现有预检仍要求与 `e156de3` 一致。建议宿主在新一轮授权前重新冻结被测提交，评估按请求监测用量和为返工预留额度。整批 1200 万即使全给 96 个样本，平均也只有 12.5 万，附加场景还要共用。应一并评估单次及整批上限，不能据 001 单例外推全批或解锁续跑。

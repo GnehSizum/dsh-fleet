@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it } from 'vitest'
@@ -209,6 +209,37 @@ it('recovers records atomically in frozen sequence, skips failures and refuses b
   expect(pending(slots, readRecords(workDir, manifest), true)).toEqual([])
   atomicJson(path, { ...row, entry: slots[2].entry })
   expect(() => readRecords(workDir, manifest)).toThrow()
+})
+
+it.each(['result', 'status'])('reports a budget lock from %s before preflight and leaves interrupted 001 unscored', async source => {
+  const workDir = await workspace()
+  // Give the CLI and the synthetic batch separate roots, as required by --resume.
+  const repo = await workspace()
+  const formal = join(repo, 'evals/stage1/formal')
+  cpSync(join(import.meta.dirname, '../evals/stage1/formal'), formal, { recursive: true })
+  symlinkSync(join(import.meta.dirname, '../src'), join(repo, 'src'), 'dir')
+  const file = 'M25-BATCH-MANIFEST.json'
+  writeFileSync(join(workDir, file), readFileSync(join(formal, file)))
+  const path = join(directory(join(workDir, 'results')), '001.json')
+  const status = join(workDir, 'status.json')
+  const row = { ...slots[0], batchId: manifest.batchId, sequenceHash: manifest.sequenceHash, workDir,
+    state: 'interrupted', hidden: null, success: false, tokens: null, knownTokens: 370634, batchStartedAt: 1,
+    stopReason: source === 'result' ? 'budget_tokens' : 'interrupted' }
+  atomicJson(path, row)
+  atomicJson(status, summarize(workDir, [row], 1, source === 'status' ? 'budget_tokens' : null))
+  const before = [path, status].map(file => readFileSync(file, 'utf8'))
+  const result = spawnSync(process.execPath, [join(formal, 'm25-runner.mjs'), '--work-dir', workDir,
+    '--resume', '--only', '1,2'], { encoding: 'utf8', env: { HOME: workDir, PATH: '' } })
+  expect(result.status, result.stderr).toBe(2)
+  expect(result.stderr).toMatch(/budget_tokens.*--resume/)
+  const summary = JSON.parse(result.stdout)
+  expect(summary).toMatchObject({ totalRuns: 0, stopReason: 'budget_tokens', budgetDebited: 370634, unknownUsage: [1],
+    groups: { D: { runs: 0, finalSuccess: 0, failed: [] } }, hidden: { note: { D: [null, null, null] } } })
+  expect(summary.gaps).toEqual(manifest.order)
+  expect([path, status].map(file => readFileSync(file, 'utf8'))).toEqual(before)
+  expect(readdirSync(workDir)).not.toContain('shared')
+  expect(readdirSync(join(workDir, 'results'))).toEqual(['001.json'])
+  expect(pending(slots, [{ ...row, stopReason: 'interrupted' }], true)).toEqual(slots.slice(1))
 })
 
 it('rejects extra dispatch, wrong checks, stale generations and a second infrastructure retry', () => {

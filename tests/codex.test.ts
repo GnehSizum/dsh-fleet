@@ -5,6 +5,7 @@ import type { AgentEvent, StartSpec } from '../src/executors/adapter.ts'
 import { CodexAdapter, codexResult, parseCodexLine } from '../src/executors/codex.ts'
 import { ProcessStop } from '../src/executors/process.ts'
 import { parseFinalReport } from '../src/reports/parse.ts'
+import { TicketStore } from '../src/store/db.ts'
 import { tempDir } from './support.ts'
 
 const ready = await readFile(new URL('./fixtures/codex/ready.jsonl', import.meta.url), 'utf8')
@@ -212,6 +213,56 @@ it.each([
       message: 'Codex 模型不可用，请检查 Fleet 的 Codex 模型配置及账号权限。',
     } })
   } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('charges Codex thread snapshots once across resume, repeated events and final reports', async () => {
+  const dir = await tempDir('codex-usage')
+  const store = new TicketStore(join(dir, 'fleet.sqlite'))
+  try {
+    await fakeCodex(dir, `
+      import fs from 'node:fs'
+      const [thread_id, input_tokens, output_tokens, total_tokens] = JSON.parse(fs.readFileSync(0, 'utf8'))
+      console.log(JSON.stringify({ type: 'thread.started', thread_id }))
+      const usage = { input_tokens, output_tokens, total_tokens, cached_input_tokens: 1 }
+      for (let i = 0; i < 2; i++) console.log(JSON.stringify({ type: 'turn.completed', usage }))
+      fs.writeFileSync(argv[argv.indexOf('-o') + 1], JSON.stringify({ state: 'ready', summary: 'done' }))
+    `)
+    store.createTicket({ id: 'id', title: '', brief: '', kind: 'codex', repo: dir, cwd: dir, branch: 'test' })
+    async function run(thread: string, input?: number, output?: number, total?: number) {
+      const ticket = store.getTicket('id')!
+      if (ticket.generation) store.appendInput(ticket.id, { requestId: String(ticket.generation), text: 'continue' })
+      const runId = store.beginRun(store.getTicket('id')!, 'host')!
+      const adapter = new CodexAdapter(join(dir, 'runs'), undefined, store)
+      const request = { ...spec(dir, event => {
+        if (event.type === 'started') store.updateRun(runId, { externalId: event.externalId })
+        if (event.type === 'usage') store.recordUsage(runId, event)
+      }), prompt: JSON.stringify([thread, input, output, total]) }
+      const handle = await (ticket.externalId ? adapter.resume(request, ticket.externalId) : adapter.start(request))
+      const result = await handle.done
+      if (!result.ok || !result.usage) throw new Error('missing usage')
+      const { inputTokens, outputTokens } = result.usage
+      expect(store.usageByRun('id').at(-1)).toMatchObject({ inputTokens: inputTokens ?? null, outputTokens: outputTokens ?? null })
+      store.recordUsage(runId, result.usage)
+      store.finishRun(runId, 'ready', { state: 'ready', summary: 'done', usage: result.usage }, 'done')
+      return result.usage
+    }
+    await run('thread', 107035, 1448)
+    expect(await run('thread', 215557, 2788)).toMatchObject({ inputTokens: 108522, outputTokens: 1340 })
+    expect(store.knownTokens('id')).toBe(218345)
+    expect(store.costSummary('id')!.stages.builder.totalTokens).toBe(218345)
+    store.recordUsage(store.getTicket('id')!.currentRunId!, { totalTokens: 25 }, 'notification', 1)
+    expect(await run('thread', 215657, 2800, 218457)).toMatchObject({ inputTokens: 100, outputTokens: 12, totalTokens: 112 })
+    expect(await run('thread', undefined, undefined, 218460)).toMatchObject({ totalTokens: 3 })
+    const partial = await run('thread', 215700, 2810)
+    expect(partial.totalTokens).toBe(50)
+    expect(partial.inputTokens).toBeUndefined()
+    expect(partial.outputTokens).toBeUndefined()
+    expect(await run('replacement', 220000, 3000)).toMatchObject({ inputTokens: 220000, outputTokens: 3000 })
+    expect(await run('replacement', 100, 2)).toMatchObject({ inputTokens: 100, outputTokens: 2 })
+  } finally {
+    store.close()
     await rm(dir, { recursive: true, force: true })
   }
 })

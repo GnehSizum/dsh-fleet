@@ -1822,6 +1822,56 @@ async function verifierFixture(review = {}, verification = {}) {
     services, startActivation, dispose, childModel, emit }
 }
 
+it('binds the actual headless verifier request across disposal and D rework', async () => {
+  const command = 'node check.cjs candidate'
+  const { verify, startActivation, children, childModel, root, emit, file, reply, ready, store, ticketId } =
+    await verifierFixture({ agentPreset: 'minimal' }, { allowedCommands: ['node check.cjs', command] })
+  const activate = startActivation.getMockImplementation()!
+  const config = { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'max' }
+  const models = { builder: { family: 'gpt' }, verifier: { provider: config.provider, model: config.model, family: 'deepseek' },
+    crossFamily: true }
+  root.agent.model.current = () => ({ provider: 'openai', model: 'gpt-5' })
+  childModel.model = 'gpt-5'
+  startActivation.mockImplementation(async spec => {
+    const activation = await activate(spec)
+    const header = { type: 'request/header', data: { header: { config } } }
+    emit({ id: spec.childId }, header)
+    emit({ id: 'fleet-verifier-unrelated' }, { ...header, data: { header: { config: childModel } } })
+    // DSH settles the activation promise only after unregistering the child.
+    children.pop()
+    return activation
+  })
+  await writeFile(file, "if (process.argv[2] === 'candidate') process.exit(1)")
+  Object.assign(reply, { verdict: 'changes_requested', findings: [{ severity: 'major', message: 'missing case' }] })
+  const checks = [{ id: 'candidate', command, expectedExitCode: 0 }]
+  expect(await verify({ requestId: 'g1', checks, rework: true })).toMatchObject({
+    status: 200, review: { verdict: 'changes_requested', rework: true, productionAccepted: false, models },
+    result: { generation: 2 },
+  })
+  await writeFile(file, '// fixed case')
+  ready()
+  Object.assign(reply, { verdict: 'passed', findings: [] })
+  expect(await verify({ requestId: 'g2', checks, rework: true })).toMatchObject({
+    status: 200, review: { verdict: 'passed', productionAccepted: true, models },
+  })
+  expect(store.latestReview(ticketId)).toMatchObject({ models, productionAccepted: true })
+  expect(store.costSummary(ticketId)!.events.filter(e => e.stage === 'verifier').map(e => e.target))
+    .toEqual([config.model, config.model])
+}, 30_000)
+
+it('does not borrow another request or the parent model for a released verifier', async () => {
+  const { verify, startActivation, emit, children } = await verifierFixture()
+  const activate = startActivation.getMockImplementation()!
+  startActivation.mockImplementationOnce(async spec => {
+    const activation = await activate(spec)
+    emit({ id: 'fleet-verifier-unrelated' }, { type: 'request/header',
+      data: { header: { config: { provider: 'deepseek-account', model: 'deepseek-flash' } } } })
+    children.pop()
+    return activation
+  })
+  expect(await verify()).toMatchObject({ status: 409, code: 'model_identity_unknown', models: { crossFamily: null } })
+})
+
 it('validates acceptance checks on both tools without starting a verifier', async () => {
   const { root, ticketId, startActivation } = await verifierFixture()
   const valid = { id: 'a_1-B', command: 'node check.cjs' }

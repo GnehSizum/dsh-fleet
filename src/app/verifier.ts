@@ -6,7 +6,7 @@ import { isSharedConfig } from '../worktree/path-leases.ts'
 import { testPath } from './anti-cheat.ts'
 import { compactContext } from './context.ts'
 import type { FleetRuntime } from './runtime.ts'
-import { agentIdentity } from './model-identity.ts'
+import { agentIdentity, type ModelIdentity } from './model-identity.ts'
 import { verdictSchema } from './review.ts'
 import { service } from './service.ts'
 
@@ -92,7 +92,7 @@ function parseOutput(output: readonly ContentBlock[]) {
 
 export async function runVerifier(ctx: Context, parent: Agent, cwd: string, evidence: object,
   agentPreset: string, timeoutMs: number, caller: AbortSignal,
-  onInput?: (childId: string, bytes: number) => void) {
+  onInput?: (childId: string, bytes: number) => { identity?: ModelIdentity }) {
   const deadline = new AbortController()
   const signal = AbortSignal.any([caller, deadline.signal])
   const timer = setTimeout(() => deadline.abort(), timeoutMs)
@@ -107,7 +107,7 @@ export async function runVerifier(ctx: Context, parent: Agent, cwd: string, evid
     // DSH mounts the explicit preset or rejects startup. Never retry without it.
     const childId = (verifierPrefix + randomUUID()) as Agent['id']
     const text = verifierPrompt(evidence)
-    onInput?.(childId, Buffer.byteLength(text))
+    const observed = onInput?.(childId, Buffer.byteLength(text))
     const activation = await subagents.startActivation({
       provider: 'spawn', delivery: 'caller', parent, childId,
       label: 'Fleet Verifier', cwd, agentPreset, signal,
@@ -116,14 +116,14 @@ export async function runVerifier(ctx: Context, parent: Agent, cwd: string, evid
     try {
       const result = await Promise.race([activation.result, interrupted.promise])
       signal.throwIfAborted()
-      if (result.stopReason !== 'completed') {
+      if (activation.childId !== childId || result.stopReason !== 'completed') {
         return { status: 502 as const, code: 'verifier_failed', error: 'Verifier 未正常完成验收' }
       }
       const review = parseOutput(result.output)
       if (!review) return { status: 502 as const, code: 'verifier_invalid_json', error: 'Verifier 输出不符合验收 JSON 契约' }
-      // The registry may release the child during dispose. Never substitute the parent's route.
-      const verifier = agentIdentity(ctx, activation.childId)
-      return { status: 200 as const, reviewer: activation.childId || activation.name, verifier, review }
+      // DSH can unregister the child before resolving result. Prefer its last actual request.
+      const verifier = observed?.identity ?? agentIdentity(ctx, childId)
+      return { status: 200 as const, reviewer: childId, verifier, review }
     } finally {
       await activation.dispose()
     }

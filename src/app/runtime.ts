@@ -32,7 +32,7 @@ import { fleetRoute } from './http.ts'
 import { Judge, type ToolJudge } from './judge.ts'
 import { judgeSettingsUpdateSchema } from './judge-settings.ts'
 import { createModelCatalog } from './model-catalog.ts'
-import { agentIdentity, builderIdentity, checkReviewModels, compareModels, type ModelIdentity, type ReviewPolicy } from './model-identity.ts'
+import { agentIdentity, builderIdentity, checkReviewModels, compareModels, modelIdentity, type ModelIdentity, type ReviewPolicy } from './model-identity.ts'
 import {
   collectModelSuggestions, resolveExecutionConfig, retryModelSchema, savedModelOverridesSchema, savedModelsSchema,
   ticketOverrides, updateModelGroups, type RetryModel,
@@ -76,6 +76,13 @@ function ticketTimes({ state, createdAt, updatedAt }: Pick<Ticket, 'state' | 'cr
   }
 }
 
+interface ActiveVerifier {
+  runId: string
+  requestId: string
+  steps: Map<number, ReturnType<typeof tokens>>
+  identity?: ModelIdentity
+}
+
 export class FleetRuntime {
   readonly quota = createQuotaService()
   readonly externalRuns = createExternalRuns(() => this.store.activeRunProcesses())
@@ -86,7 +93,7 @@ export class FleetRuntime {
   private readonly dsProvider: string
   private readonly pendingReviews = new Map<string, ReturnType<FleetRuntime['verifyOnce']>>()
   private readonly pendingManualReviews = new Map<string, ReturnType<FleetRuntime['recordReview']>>()
-  private readonly activeVerifiers = new Map<string, { runId: string; requestId: string; steps: Map<number, ReturnType<typeof tokens>> }>()
+  private readonly activeVerifiers = new Map<string, ActiveVerifier>()
   private verifierHook = false
   private readonly restrictedVerifiers = new WeakSet<Agent>()
   private readonly verifying = new Map<string, Promise<HostTest[]>>()
@@ -155,7 +162,7 @@ export class FleetRuntime {
       return !!run && run.finishedAt === null
     })
     const adapters = new Map<AgentKind, AgentAdapter>([
-      ['codex', new CodexAdapter(join(stateDir, 'tmp'))],
+      ['codex', new CodexAdapter(join(stateDir, 'tmp'), undefined, this.store)],
       ['agy', new AgyAdapter(this.store, undefined, judge, this.reviewer, new AgyCapabilityGuard())],
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
@@ -332,6 +339,10 @@ export class FleetRuntime {
         }
         const turn = usageTurns.get(session)
         const verifier = this.activeVerifiers.get(session.id)
+        if (verifier && event.type === 'request/header') {
+          const { provider, model } = event.data.header.config
+          verifier.identity = modelIdentity(provider, model)
+        }
         if ((!turn && !verifier) || (event.type !== 'assistant/message' && event.type !== 'assistant/attempt')) return
         const chunk = event.data.stream?.findLast(item => item.type === 'chunk' && item.chunk.type === 'usage')
         const usage = (event.type === 'assistant/message' && event.data.usage) ||
@@ -904,7 +915,7 @@ export class FleetRuntime {
     if (!this.verifierHook) return { status: 503, code: 'verifier_unavailable', error: '无法安装只读验收保护' }
     const { agentPreset, timeoutMs } = this.reviewConfig
     const payload = verifierPayload(evidence)
-    const active = { runId: evidence.runId, requestId, steps: new Map<number, ReturnType<typeof tokens>>() }
+    const active: ActiveVerifier = { runId: evidence.runId, requestId, steps: new Map() }
     const startedAt = Date.now()
     let outcome: Awaited<ReturnType<typeof runVerifier>> | undefined
     let childId: string | undefined
@@ -916,6 +927,7 @@ export class FleetRuntime {
           childId = id
           verifierInputBytes = bytes
           this.activeVerifiers.set(id, active)
+          return active
         })
     } finally {
       if (childId) this.activeVerifiers.delete(childId)

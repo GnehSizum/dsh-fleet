@@ -7,6 +7,8 @@ import { CodexCapabilityGuard } from './guard.ts'
 import { probeProcess, ProcessStop, runProcess } from './process.ts'
 import { describeInvalidReport, parseReport } from '../reports/parse.ts'
 import { codexPlanReportSchema, codexReportSchema, type Usage } from '../reports/schema.ts'
+import { tokens, type TokenSummary } from '../store/cost.ts'
+import type { TicketStore } from '../store/db.ts'
 
 function codexUsage(usage: Record<string, unknown> | undefined): Usage | undefined {
   if (!usage || typeof usage !== 'object') return
@@ -16,6 +18,21 @@ function codexUsage(usage: Record<string, unknown> | undefined): Usage | undefin
     totalTokens: typeof usage.total_tokens === 'number' ? usage.total_tokens : undefined,
     model: typeof usage.model === 'string' ? usage.model : undefined,
   }
+}
+
+// exec resume reports the thread snapshot. Subtract the same pre-launch baseline
+// for every delivery, including the copy returned with the final report.
+function turnUsage(usage: Usage, previous: TokenSummary): Usage {
+  const current = tokens(usage)
+  const delta: Usage = { model: usage.model }
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens'] as const) {
+    const before = previous[key]
+    const after = current[key]
+    if (before === null || after === null) continue
+    if (after < before) return usage // Never subtract across a counter reset.
+    delta[key] = after - before
+  }
+  return delta
 }
 
 export function parseCodexLine(line: string): AgentEvent | undefined {
@@ -86,7 +103,8 @@ export class CodexAdapter implements AgentAdapter {
   readonly kind = 'codex'
   readonly probe = probeProcess
 
-  constructor(private readonly tempDir: string, private readonly guard = new CodexCapabilityGuard()) {}
+  constructor(private readonly tempDir: string, private readonly guard = new CodexCapabilityGuard(),
+    private readonly store?: Pick<TicketStore, 'codexThreadUsage'>) {}
 
   start(spec: StartSpec): Promise<RunHandle> {
     return this.run(spec)
@@ -113,6 +131,7 @@ export class CodexAdapter implements AgentAdapter {
         async cancel() {} }
     }
     if (signal.aborted) return aborted()
+    const previous = resumeId && this.store?.codexThreadUsage(spec.ticketId, resumeId)
     await mkdir(this.tempDir, { recursive: true, mode: 0o700 })
     const dir = await mkdtemp(join(this.tempDir, 'codex-'))
     const last = join(dir, 'last.json')
@@ -124,8 +143,12 @@ export class CodexAdapter implements AgentAdapter {
     const cliErrors: Extract<AgentEvent, { type: 'error' }>[] = []
 
     function receive(line: string): void {
-      const event = parseCodexLine(line)
+      let event = parseCodexLine(line)
       if (!event) return
+      if (previous && previous.totalTokens !== null && externalId === resumeId) {
+        if (event.type === 'usage') event = { type: 'usage', ...turnUsage(event, previous) }
+        if (event.type === 'error' && event.usage) event.usage = turnUsage(event.usage, previous)
+      }
       switch (event.type) {
         case 'started': externalId = event.externalId; break
         case 'message': {

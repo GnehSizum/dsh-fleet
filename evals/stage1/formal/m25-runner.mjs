@@ -310,7 +310,8 @@ async function sample(work, profiles, slot, facts, balance) {
     const interrupted = stopLimit(reason) || reason === 'interrupted'
     const hidden = interrupted ? null : detail.hidden
     Object.assign(record, detail, { process: processResult, stopReason: reason, endedAt, elapsedMs: endedAt - record.startedAt,
-      state: interrupted ? 'interrupted' : 'finished', hidden, success: hidden === 0, deviations: [...observer.deviations] })
+      state: interrupted ? 'interrupted' : 'finished', hidden, success: interrupted ? null : hidden === 0,
+      deviations: [...observer.deviations] })
     save(record)
     return record
   } finally {
@@ -338,8 +339,21 @@ export async function main(args) {
   const lock = new DatabaseSync(join(work, 'lock.sqlite'))
   try {
     lock.exec('BEGIN EXCLUSIVE')
-    for (const dir of ['results', 'runs', 'shared']) directory(join(work, dir))
+    directory(join(work, 'results'))
     const records = readRecords(work, manifest)
+    const statusFile = join(work, 'status.json')
+    const prior = existsSync(statusFile) ? readJson(statusFile) : null
+    if (prior) {
+      assert.equal(prior.workDir, work)
+      assert.equal(prior.sequenceHash, sequenceHash)
+      assert.ok(prior.totalRuns <= records.length, 'Results removed since last status')
+    }
+    let started = records[0]?.batchStartedAt ?? prior?.batchStartedAt ?? null
+    // A result checkpoint may precede status.json, and a batch stop may have no new result.
+    // Honor either latch before selecting slots, probing tools or rewriting any records.
+    let reason = records.find(row => stopLimit(row.stopReason))?.stopReason ?? prior?.stopReason
+    if (stopLimit(reason)) return summarize(work, records, started, reason)
+    for (const dir of ['runs', 'shared']) directory(join(work, dir))
     const forward = values.resume && !values.start && !values.only
       ? selected.filter(slot => slot.seq > (records.at(-1)?.seq ?? 0)) : selected
     const todo = pending(forward, records, offline || values.resume)
@@ -354,14 +368,6 @@ export async function main(args) {
     const configFile = join(work, 'preflight.json')
     if (existsSync(configFile)) assert.deepEqual(readJson(configFile), config, 'Preflight changed')
     else atomicJson(configFile, config)
-    const statusFile = join(work, 'status.json')
-    const prior = existsSync(statusFile) ? readJson(statusFile) : null
-    if (prior) {
-      assert.equal(prior.workDir, work)
-      assert.equal(prior.sequenceHash, sequenceHash)
-      assert.ok(prior.totalRuns <= records.length, 'Results removed since last status')
-    }
-    let started = records[0]?.batchStartedAt ?? prior?.batchStartedAt ?? null
     const publish = reason => {
       const status = summarize(work, records, started, reason)
       atomicJson(statusFile, status)
@@ -371,10 +377,8 @@ export async function main(args) {
       if (!prior) publish(null)
       return { work, batchId, preflight: 'passed', tasks: materials.size, selected: selected.length, modelCalls: 0, ...probe }
     }
-    let reason = records.find(row => stopLimit(row.stopReason))?.stopReason ?? prior?.stopReason
-    if (stopLimit(reason)) return publish(reason)
     for (const row of records.filter(r => r.state === 'running')) {
-      Object.assign(row, { state: 'interrupted', tokens: null, stopReason: row.stopReason ?? 'interrupted' })
+      Object.assign(row, { state: 'interrupted', tokens: null, hidden: null, success: null, stopReason: row.stopReason ?? 'interrupted' })
       atomicJson(resultFile(work, row.seq), row)
     }
     started ??= Date.now()
@@ -403,6 +407,7 @@ if (import.meta.main) {
   try {
     const result = await main(process.argv.slice(2))
     console.log(JSON.stringify(result))
+    if (stopLimit(result.stopReason)) console.error(`M25 runner: 批次已锁定（${result.stopReason}），--resume 不能解锁或重跑中断样本。`)
     if (result.stopReason) process.exitCode = 2
   } catch (error) {
     console.error('M25 runner:', error.message.split('\n')[0])
