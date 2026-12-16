@@ -67,3 +67,61 @@
 node evals/stage1/formal/p2-readiness.mjs path/to/new/status.json
 node evals/stage1/formal/m25-cost.mjs path/to/new/status.json
 ```
+
+## 5. M2.5-C 执行器
+
+**尚未执行真实复测。** 以下命令从本仓库根目录运行。只有宿主在额度、账户和隔离条件都确认后才启动正式批次。保持同一个工作树和构建产物直至结束。执行器只读取冻结清单，不重新生成或更新清单。
+
+### 离线预检
+
+使用 Linux、支持嵌套 PID 和挂载命名空间的 Bubblewrap、Git、Node 24+、npm、pnpm、DSH 0.3 和 Codex CLI。Node、DSH、npm、pnpm、Codex 应位于同一 Node 安装的 bin 目录。先按锁文件准备本地依赖并构建。工作目录使用专用空目录，默认值见下例。正式执行时必须在仓库外。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm check
+runner=evals/stage1/formal/m25-runner.mjs
+batch="$HOME/.local/state/dsh-fleet-evals/M25-B-v1"
+node "$runner" --work-dir "$batch" --dry-run
+```
+
+`--preflight` 与 `--dry-run` 等价。两者都不派工、不启动模型、不读取真实凭据。预检逐字节核对清单 SHA-256，再比对生成器、96 个样本位、模型、并发和额度。核对被测代码、依赖清单和评分器与 `e156de3` 的差异，题库对照 `66be23b`。每题只生成一次，重入核对 commit、文件和外部检查哈希。在副本中验证 `npm test` 退出 0、`npm run check` 因断言退出 1。
+
+预检通过隔离的 DSH CLI 从 headless 模板创建 `m25-eval`，链接本仓库。模板默认关闭账户服务，且只提供预设注册表。隔离补丁启用账户插件，从 CLI 安装包引入自带的 minimal 声明，关闭额外派发工具和自动标题生成。检查 `--dump-config` 合成结果、默认白名单、Codex 禁用内置多代理的能力、只读占位文件和 worker 文件视图，并在 04 的一次性工作树试跑公开测试与独立评分。不会加载用户 web profile 或打开用户的 Fleet 数据库。
+
+预检不验证登录、网络、真实模型可用性、用量回报时机或实际工具遵从度。正式模式需要本机 DSH 账户和 Codex 文件登录。仅在运行命名空间中以只读挂载接入原有登录文件，DSH 通过 `DSH_HOME/.credentials.yaml` 符号链接访问，Codex 使用每次独立的 HOME 和只读挂载的 `auth.json`。不复制凭据，不继承用户配置、代理或 API Key。凭据失效时由宿主在批次外处理。不得绕开沙箱、改用其他模型或启用 Agy。
+
+### 正式运行与恢复
+
+下面的后台命令会发起真实模型请求。不要在开发、CI 或离线验证时运行。
+
+```sh
+umask 077
+nohup node "$runner" --work-dir "$batch" --resume >>"$batch/runner.log" 2>&1 </dev/null &
+echo "$!"
+```
+
+- 序号从 1 到 96，`--start 1 --end 4` 含两端。`--only 1,4` 或 `--only 04/r3/D,04/r3/C` 选择指定样本位，仍按清单顺序串行处理。范围外的样本保持缺测。正式复测建议按连续区间推进，不能回填较早的空位。
+- 同目录有排他锁。首次可带 `--resume`。再次运行须带该参数，默认从已占用的最大序号之后继续。若要延续某个区间，重复指定终点或筛选条件。已完成、失败和中断的样本均不重跑。正常中断向 runner PID 发送 SIGTERM，等其写完记录再恢复。硬中断遗留的 running 记录转为 interrupted，原始日志保留，缺失的计量和分数不会补成 0。
+- 每个样本启动独立的 headless 根会话。根会话只派一次工，用 `node m25-wait.mjs <ticketId>` 在隔离库只读等待，必要时用 `fleet_status`。C 只取证。D 只在确认已返工且新代 ready 后推进，三次验收的 rework 依次为 true、true、false。只有 verifier_timeout 或 verifier_unavailable 可以用原参数和同一 requestId 重试一次。工具调用与约定不符会中止并记录偏离。
+- 处理 JSON 事件时及每 250 ms 核对一次计量，另设墙钟定时器。单次从启动根会话到退出，独立评分在其后。整批从首次正式执行算起，包含停机间隔。触限先向进程组发 SIGTERM，必要时 5 秒后强制结束，PID 命名空间约束另建进程组的后代。任一 `budget_elapsed`、`budget_tokens`、`batch_elapsed`、`batch_tokens` 均锁定批次，`--resume` 不能解除。退出码 2 表示已停止，1 表示执行器错误，0 只表示所选流程结束。
+- token 只能在上游报告后被观察，单次请求可能跨越阈值。根用量按 session、turn、step 去重，已合计失败尝试的 step_end 不再叠加会话副本。Verifier 会话事件在 Fleet 入账前参与监控，入账后由成本事件替代。根会话包含通知引发的步骤，Fleet 的 notification 单列展示。缺测时总数为 null，knownTokens 仅表示已知部分，budgetDebited 为缺测样本保留至少一整次额度，仅用于停损，不用于成本比值。
+- 真实批次以同一目录为准。此执行器只调度 96 个固定样本位，不调度独立场景和 clean-control。宿主须把附加用量纳入同一总额度，不能另开目录重置额度或补跑择优。
+
+### 文件与判读
+
+| 路径（相对批次目录） | 内容 |
+| --- | --- |
+| `M25-BATCH-MANIFEST.json`、`preflight.json` | 原始清单、工具版本、构建与材料摘要、预检结果 |
+| `shared/dsh-home/profiles/m25-eval/` | 仅该批次共享的 evaluator profile |
+| `tasks/<题号>/`、同级 `.hidden/` 和 `.json` | 干净基线、外置检查、基线记录和退出码 |
+| `runs/<三位序号>-<随机后缀>/` | 独立 repo、root、dsh-home、缓存、worker-home、fleet、prompt.txt 和脱敏 events.jsonl |
+| `runs/…/fleet/work/<ticketId>/`、`runs/…/snapshots/<runId>/` | 实际工作树及每代 ready 时冻结的材料，包含未提交修改。离线评分将快照只读映射回原工作树路径，结果不回传 |
+| `results/001.json` 至 `results/096.json` | 原子写入。查看 root、costs[].stages/events/replay、tickets[].runs[] 中的模型、报告、验收、HEAD 与 score，以及 states、process.calls、stopReason 和 deviations |
+| `status.json` | 由记录恢复的顺序缺口 gaps、分组成功数、failed、hidden、用量缺口和预算。只在对应组 24 次计量齐全时输出该项成本总数 |
+
+```sh
+node -p 'const s=require(process.argv[1]); [s.totalRuns,s.gaps.length,s.stopReason,s.budgetDebited]' "$batch/status.json"
+node -p 'require(process.argv[1]).tickets?.[0]?.runs.map(r=>[r.generation,r.review?.verdict,r.score])' "$batch/results/001.json"
+```
+
+首轮源码去掉 JSDoc 后仍有差异会标记 `first_round_implementation` 供人工核对。模型身份以会话请求和 Fleet 记录为准，保留 Fleet 对 Codex 路由的原始标识。未独立确认的检出、误通过、盲判和附加场景不自动填报。按第 4 节读取状态，成本缺测时暂不运行比值计算。批次目录可能包含题库、会话和诊断材料，应保持私有，不提交或整目录外发。
