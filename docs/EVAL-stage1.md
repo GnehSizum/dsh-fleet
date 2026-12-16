@@ -78,6 +78,8 @@ A、B 都经 Fleet 派发，二者的差异反映 Context Pack 的影响。C 与
 
 > **M2.5 第 2 版真实配对结果（2026-12-16）**：`M25-B-v1-rev2` 执行 96/96，D 组 24/24 最终成功、首轮检出 24/24、误通过 0/24；D/C 耗时 2.71×，token 因 C 组 01/r1/C 遥测缺测无法正式判定（已知比值 2.48×），成本门禁未通过，维持 No-Go，不进入 M3/M4。详见 [M25-REV2-RESULTS](../evals/stage1/formal/M25-REV2-RESULTS.md)。
 
+> **后续宿主决议（2026-12-16）**：宿主决定成本门禁暂缓、功能优先，推进 M3/M4 架构实现与隔离试点；原 No-Go 记录和 1.5× 口径保留，新功能默认关闭、M4 并发上限 2、Agy 禁用，后续默认启用前仍需新的成本评估与宿主签字。
+
 ## Pilot 记录（2026-12-13）
 
 这是原设计阶段的**缩减 pilot**：3 个任务 × 4 组（A brief / B context / C context+Gate 0 / D context+Gate 0+Verifier），每组 1 次，共 12 次。模型 DeepSeek Flash，隐藏断言在独立目录执行，不暴露给 worker。

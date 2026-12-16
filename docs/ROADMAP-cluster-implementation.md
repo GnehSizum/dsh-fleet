@@ -1,13 +1,13 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5 已实现并验证（2026-12-16）；M2.5 宿主 Go/No-Go 决议为 **No-Go**，不进入 M3/M4。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5 已实现并验证（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，以默认关闭和受控试点推进 M3/M4。
 > 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
 > 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](EVAL-stage1.md)。
 
 ## 0. 当前路线结论
 
-当前路线收敛为 `M1 → M2 → M2.5 → M3 → M4`，按阶段退出条件推进，不跳阶段：
+当前路线收敛为 `M1 → M2 → M2.5 → M3 → M4`，按阶段退出条件推进，不跳阶段。宿主于 2026-12-16 决定暂缓成本门禁、优先完善架构功能，进入 M3/M4；新能力默认关闭，M4 并发硬上限 2，Agy 继续禁用，成本归因保留，后续再决定是否重跑成本验证：
 
 ```text
 M1  P0.5 执行器收口（三层关闸、idleTimeoutMs / maxDurationMs、进程组回收、文档口径）
@@ -70,6 +70,10 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 退出条件：分项归因与降本前后同条件对比完成，质量无退化，宿主明确维持或重定义成本口径并签字；通过前不得进入 M3/M4。
 
 实现与决议：追加 SQLite v14 成本归因事件，按工单/代次/run/`requestId`/阶段记录 builder、retry/fallback、evidence、verifier、review/notification 的耗时、输入输出 token、失败消耗、缓存命中与字节数，并保持 `run_usage` 与回放去重；低风险降本实现 Context Pack 精简（固定样例 447→368 字节）、Verifier 精简/diff-only 输入与全层通过输出省略去重（M2.5-B 后固定样例：纯文档 6881→3649、源码 6878→3648、测试 6884→3653、配置 6878→3648、混合 6896→3665 字节）及按 `docs/tests/source/config/mixed` 的安全分层输入，未绕过任何校验。固定基线脚本显示 D/C 耗时 1.92×、token 2.09×，未达 1.5×。宿主第 2 版真实配对复测 `M25-B-v1-rev2` 已完成 96/96：D 组 24/24 最终成功、0 误通过；D/C 耗时 **2.71×**，token 因 C 组 1 个样本遥测缺测无法正式判定（已知比值 2.48×）；详见 [M25-REV2-RESULTS](../evals/stage1/formal/M25-REV2-RESULTS.md)。按门禁维持 **No-Go**，不进入 M3/M4；累计与独立盲判、附加场景、clean-control 和成本口径调整须在新的宿主批准后另行执行。
+
+### 宿主成本门禁暂缓决议（2026-12-16）
+
+宿主决定：成本问题暂缓，优先按原设计完善完整架构功能。保留 M2.5 原 No-Go 记录、固定基线、第 2 版真实复测数据与 1.5× 口径对照，不修改历史结果；暂不因成本门禁阻断 M3/M4 的功能实现与隔离试点。约束：M3/M4 新功能默认关闭；M4 并发硬上限 2；Agy 继续禁用；不默认启用到生产或扩大并发；继续保留成本归因数据；Gate 2/3（Risk Tier/Critic/Challenger/Integration Worktree/Success Auditor）仍不在本轮范围。后续若要默认启用或规模化推广，仍需重新评估成本并取得新的宿主签字。
 
 ### M3｜Phase 1A 团队状态基础
 
