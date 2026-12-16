@@ -43,6 +43,10 @@ export const Config = Schema.object({
   schedule: Schema.object({
     repoConcurrency: Schema.natural().default(0),
   }).default({}),
+  team: Schema.object({
+    enabled: Schema.boolean().default(false),
+    maxConcurrency: Schema.natural().min(1).max(2).default(2),
+  }).default({}),
   pools: Schema.object({
     codex: Schema.natural().min(1).default(defaultPools.codex),
     agy: Schema.natural().min(1).default(defaultPools.agy),

@@ -20,6 +20,7 @@ import {
 import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
 import { sumTokens, tokens, type CostEvent } from '../store/cost.ts'
 import { TicketStore, type AnswerRequest, type ContinuationResult, type Ticket, type TicketQuery } from '../store/db.ts'
+import { TeamService } from '../team/service.ts'
 import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { readPatch } from '../worktree/evidence.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
@@ -84,6 +85,7 @@ interface ActiveVerifier {
 }
 
 export class FleetRuntime {
+  readonly teams?: TeamService
   readonly quota = createQuotaService()
   readonly externalRuns = createExternalRuns(() => this.store.activeRunProcesses())
   private readonly store: TicketStore
@@ -132,6 +134,7 @@ export class FleetRuntime {
       throw new Error('codex.sandbox=read-only requires codex.autoReview=false')
     }
     this.worktrees = new WorktreeManager(stateDir, baseRef)
+    if (config.team?.enabled) this.teams = new TeamService(config)
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     const notify = deliver.enabled && deliver.mode !== 'panel'
     this.store = new TicketStore(join(stateDir, 'fleet.sqlite'), notify

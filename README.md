@@ -171,6 +171,7 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `stateDir` | 绝对路径，默认 `~/.dsh/fleet`，可由 `DSH_FLEET_STATE_DIR` 覆盖。SQLite 数据库（WAL）、worktree、报告产物和 trace 均放于此。 |
 | `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds` 各为 2。面板修改的上限在 SQLite 中持久化。 |
 | `schedule.repoConcurrency` | 默认 `0`，保持原队列顺序；正数启用按仓库轮转和每仓库并发上限，仓库内按 FIFO 选取，跳过等待路径租约的工单。 |
+| `team.enabled` / `team.maxConcurrency` | 团队账本默认关闭。每个团队同时处于 `running` 或 `waiting` 的尝试合计上限为 1 或 2，默认 2。单票调度上限保持不变。 |
 | `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
 | `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
@@ -186,6 +187,15 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 审查设置在 SQLite 中持久化，保存后用于后续裁决。「恢复默认」清除覆盖并使用 profile 配置。保存或恢复均增加 `fleet.judge` 修订号，同时记录变更前后的生效值。
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
+
+### 团队账本（Phase 1A）
+
+仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用账本不会注册新工具、自动派工或调用模型。
+
+- `createTeam` 和 `addTask` 固定任务内容、执行器和 `ownedPaths`。同一团队的 `taskKey` 唯一。同一 `stateDir` 中，`startAttempt` 仅对同一任务、相同初始参数的 `requestId` 返回已有记录。
+- 有活动尝试时，用 `transitionAttempt` 在运行与等待间切换。`recordAttemptResult` 可补齐缺失字段。`finalizeAttempt` 封存结果并结束任务，失败或超时时可显式传入 `{ retry: true }` 让任务等待新 `requestId`。终态不可回退。
+- 团队在所有任务结束后按 `failed`、`timed_out`、`cancelled`、`succeeded` 的优先级取终态。`summary` 中的 `partialFailure` 表示成功与未成功的终态任务并存。尝试消耗按已知值求和，全部缺测时返回 `null`，另列缺测次数。`elapsedMs` 合计可能包含并行重叠时间。
+- 每个团队只从 `teams/<teamId>/ledger.json` 恢复，忽略未发布的临时文件。同一进程按状态目录串行写入，跨进程遇到 `teams/.writer.lock` 拒写。遇到残留锁或损坏账本，保留现场并由宿主核实进程身份和账本后处理，服务不会自动抢锁或重建损坏文件。
 
 ## 预设兼容性
 
