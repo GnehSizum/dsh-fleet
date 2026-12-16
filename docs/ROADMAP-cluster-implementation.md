@@ -69,7 +69,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 退出条件：分项归因与降本前后同条件对比完成，质量无退化，宿主明确维持或重定义成本口径并签字；通过前不得进入 M3/M4。
 
-实现与决议：追加 SQLite v14 成本归因事件，按工单/代次/run/`requestId`/阶段记录 builder、retry/fallback、evidence、verifier、review/notification 的耗时、输入输出 token、失败消耗、缓存命中与字节数，并保持 `run_usage` 与回放去重；低风险降本实现 Context Pack 精简（固定样例 447→368 字节）、Verifier 精简/diff-only 输入与全层通过输出省略去重（M2.5-B 后固定样例：纯文档 6881→3649、源码 6878→3648、测试 6884→3653、配置 6878→3648、混合 6896→3665 字节）及按 `docs/tests/source/config/mixed` 的安全分层输入，未绕过任何校验。固定基线脚本显示 D/C 耗时 1.92×、token 2.09×，未达 1.5×；本轮未重跑 96 次真实配对。宿主选择维持 1.5× 目标并判定 **No-Go**，详见 [M25-COST](../evals/stage1/formal/M25-COST.md)；固定配对复测方案见 [M25-REMEASURE](../evals/stage1/formal/M25-REMEASURE.md)，启动前仍需宿主逐项确认模型/强度/额度/Agy 范围；不进入 M3/M4。
+实现与决议：追加 SQLite v14 成本归因事件，按工单/代次/run/`requestId`/阶段记录 builder、retry/fallback、evidence、verifier、review/notification 的耗时、输入输出 token、失败消耗、缓存命中与字节数，并保持 `run_usage` 与回放去重；低风险降本实现 Context Pack 精简（固定样例 447→368 字节）、Verifier 精简/diff-only 输入与全层通过输出省略去重（M2.5-B 后固定样例：纯文档 6881→3649、源码 6878→3648、测试 6884→3653、配置 6878→3648、混合 6896→3665 字节）及按 `docs/tests/source/config/mixed` 的安全分层输入，未绕过任何校验。固定基线脚本显示 D/C 耗时 1.92×、token 2.09×，未达 1.5×；本轮未重跑 96 次真实配对。宿主选择维持 1.5× 目标并判定 **No-Go**，详见 [M25-COST](../evals/stage1/formal/M25-COST.md)；固定配对复测方案见 [M25-REMEASURE](../evals/stage1/formal/M25-REMEASURE.md)，宿主已批准冻结项（worker Codex gpt-6.3-astra/xhigh、根与 Verifier DS deepseek-flash/max、Agy 禁用、单次 45 分钟/20 万 token、整批 1200 万 token/36 小时），待按 96 个样本位执行；不进入 M3/M4。
 
 ### M3｜Phase 1A 团队状态基础
 
