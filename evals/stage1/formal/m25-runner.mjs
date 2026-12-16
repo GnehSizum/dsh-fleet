@@ -14,7 +14,7 @@ import {
 import { evidenceFields, Observer } from './m25-observe.mjs'
 
 const manifestFile = join(import.meta.dirname, 'M25-BATCH-MANIFEST.json')
-const digest = 'bdd90e5cb846f40c88f27221a7061d22421f5e5ba1d2800743ae1ec1c16e1df1'
+const digest = '1a5166f8455bfacce541fc5ebacee4edaf41c56b0f1095f61b55ae7d445c7069'
 const sequenceHash = '581981895ea5bf511326961fd402248c555ea4df244a7c95b68b5cbe7bb4c6a9'
 
 export function validateManifest(bytes = readFileSync(manifestFile)) {

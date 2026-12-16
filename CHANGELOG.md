@@ -32,6 +32,7 @@
 - 更新 README、VERIFIER、ROADMAP、CLUSTER-ARCHITECTURE、EVAL-stage1 的 M2 路径租约、反作弊、跨家族审查与生产验收口径。
 - 新增 `evals/stage1/formal/M25-COST.md` 冻结成本对照与宿主 **No-Go** 决议（维持 1.5× 目标，不进入 M3/M4）；更新 ROADMAP、CLUSTER-ARCHITECTURE、EVAL-stage1 的 M2.5 状态。
 - 新增 `evals/stage1/formal/M25-REMEASURE.md`、`m25-manifest.mjs` 与 `M25-BATCH-MANIFEST.json`：记录宿主批准的冻结模型/强度、Agy 禁用、放宽容度（单次 45 分钟/20 万 token，整批 1200 万 token/36 小时）和 96 个固定样本顺序。
+- M2.5 复测执行器首发联调修复后按宿主授权修订为第 2 版冻结：被测提交 `b563aee`、单次 45 分钟/60 万 token、整批 3000 万 token/36 小时；原锁定校准批次保留，新批次 `M25-B-v1-rev2` 保持 96 顺序不变。
 - M2.5-B 更新 [R3 离线字节测量](evals/stage1/formal/M25-COST.md)，冻结 [8×4×3 真实配对复测方案](evals/stage1/formal/M25-REMEASURE.md)。未启动真实复测，宿主 No-Go 决议不变。
 
 ### Tests

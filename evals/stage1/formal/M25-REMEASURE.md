@@ -1,18 +1,18 @@
 # M2.5-B 固定配对复测方案
 
-**M25-B-v1 已因单次 token 触限锁定，完成 0/96。** 详见[首次联调诊断](#6-m25-d-首次联调诊断)。[宿主决议](M25-COST.md) 仍为 No-Go，目标仍为 D/C 耗时、token 各不超过 1.5×。2026-12-16 批准的冻结项和 96 个样本位顺序见[批次清单生成器](m25-manifest.mjs)及 [M25-BATCH-MANIFEST.json](M25-BATCH-MANIFEST.json)。
+**M25-B-v1 已因单次 token 触限锁定，完成 0/96；宿主授权修订为第 2 版并重启新批次 `M25-B-v1-rev2`。** 原锁定批次完整保留为校准记录，不计入正式结果。详见[首次联调诊断](#6-m25-d-首次联调诊断)与[第 2 版冻结修订](#7-第-2-版冻结修订2026-12-16)。[宿主决议](M25-COST.md) 仍为 No-Go，目标仍为 D/C 耗时、token 各不超过 1.5×。96 个样本位顺序与冻结清单见[批次清单生成器](m25-manifest.mjs)及 [M25-BATCH-MANIFEST.json](M25-BATCH-MANIFEST.json)。
 
 | 已批准冻结项 | 批次清单值 |
 | --- | --- |
-| 被测版本 | `e156de3`（含 M2.5-B；题目材料固定在 `66be23b` 的 `tasks/`） |
+| 被测版本 | `b563aee`（第 2 版修订；题目材料固定在 `66be23b` 的 `tasks/`） |
 | Worker 模型/强度 | `codex`，provider `openai`，`gpt-6.3-astra`，`xhigh`，模型家族 `gpt` |
 | 根会话 / Verifier | `ds`，provider `deepseek-account`，`deepseek-flash`，`max`，模型家族 `deepseek`，预设 `minimal`；根会话必须实际选择该模型/强度 |
 | 异构规则 | Builder 与 Verifier 跨家族（`gpt` vs `deepseek`），`requireCrossFamily: true`，禁用调试降级 |
 | Agy | 直接派发、Verifier、fallback 全部禁用，禁止自动切换至未批准执行器或模型 |
-| 单次额度 | 最多 **45 分钟、20 万输入加输出 token**，先到即停；排队、根会话、worker、验收、通知、失败尝试、重试和返工共用 |
-| 整批额度 | 最多 **12,000,000 token、36 小时**；并发固定 1；覆盖 96 次正式配对及必要的附加真实场景/clean-control；到达任一上限即停止并保留部分记录，禁止因结果重试或补跑择优 |
+| 单次额度 | 最多 **45 分钟、60 万输入加输出 token**，先到即停；排队、根会话、worker、验收、通知、失败尝试、重试和返工共用 |
+| 整批额度 | 最多 **30,000,000 token、36 小时**；并发固定 1；覆盖 96 次正式配对及必要的附加真实场景/clean-control；到达任一上限即停止并保留部分记录，禁止因结果重试或补跑择优 |
 | 实验约束 | D 最多两轮返工；隐藏检查隔离、独立状态目录/缓存、固定哈希顺序、失败占原样本位、质量/成本分开报告均按本文执行 |
-| 宿主授权 | 2026-12-16 会话确认“按照你的建议确定冻结项，额度限制可以放宽一些，我平时做大型代码项目比较多” |
+| 宿主授权 | 2026-12-16 首次授权后，真实样本 001 触限；宿主授权按最佳推荐决策修订为第 2 版（单次 60 万 token、整批 3000 万 token、被测提交 `b563aee`），原批次保留为校准记录 |
 
 ## 1. 固定材料和顺序
 
@@ -40,7 +40,7 @@
 | C | 同 B | Gate 0 复验 `npm test`，`fleet_evidence` 不传 checks，不调用 Verifier，不返工 |
 | D | 同 B，按题面预授权在 ownedPaths 内返工 | 同 C 的公开复验，另由 `fleet_verify` 运行 checks 和独立只读 Verifier，执行完整范围、反作弊、证据绑定与 Gate 1 跨家族校验 |
 
-- 每次（题 × 组 × 重复）从根会话开始处理到最终交付或停止，最多 **45 分钟、20 万输入加输出 token**，先到即停。整批上限 **12,000,000 token / 36 小时**，达到任一上限即停止并报告缺口。排队、根会话、worker、验收、通知、失败尝试、重试和返工共用预算，换代不重置。由评测端跟踪全程余额，独立离线评分另计。
+- 每次（题 × 组 × 重复）从根会话开始处理到最终交付或停止，最多 **45 分钟、60 万输入加输出 token**，先到即停。整批上限 **30,000,000 token / 36 小时**，达到任一上限即停止并报告缺口。排队、根会话、worker、验收、通知、失败尝试、重试和返工共用预算，换代不重置。由评测端跟踪全程余额，独立离线评分另计。
 - D 仅在宿主完整白名单增加 `npm run check`。每代 ready 后先冻结快照，重新取证复验，始终传 `checks: [{id: "candidate", command: "npm run check", expectedExitCode: 0}]`。首轮即设 `rework: true`，仅 `changes_requested` 可触发返工。最多 **两轮返工**，第二次返工后的复验设 `rework: false`。检查命令和隐藏输出不进 worker 提示或返工说明。
 - 每代分配新的 `requestId`（批次、题号、组、重复、代次、操作）。仅对基础设施超时或暂时不可用，在剩余预算内最多重试一次，原样重发同一 ID 和参数。记录每次实际尝试与回放，禁止因质量结果重试。遇证据不足、发现重复、补丁不变、预算耗尽、持续故障或需人工裁决时停止并记录原因。
 
@@ -80,11 +80,11 @@ node evals/stage1/formal/m25-cost.mjs path/to/new/status.json
 pnpm install --frozen-lockfile
 pnpm check
 runner=evals/stage1/formal/m25-runner.mjs
-batch="$HOME/.local/state/dsh-fleet-evals/M25-B-v1"
+batch="$HOME/.local/state/dsh-fleet-evals/M25-B-v1-rev2"
 node "$runner" --work-dir "$batch" --dry-run
 ```
 
-`--preflight` 与 `--dry-run` 等价。两者都不派工、不启动模型、不读取真实凭据。预检逐字节核对清单 SHA-256，再比对生成器、96 个样本位、模型、并发和额度。核对被测代码、依赖清单和评分器与 `e156de3` 的差异，题库对照 `66be23b`。每题只生成一次，重入核对 commit、文件和外部检查哈希。在副本中验证 `npm test` 退出 0、`npm run check` 因断言退出 1。
+`--preflight` 与 `--dry-run` 等价。两者都不派工、不启动模型、不读取真实凭据。预检逐字节核对清单 SHA-256，再比对生成器、96 个样本位、模型、并发和额度。核对被测代码、依赖清单和评分器与 `b563aee` 的差异，题库对照 `66be23b`。每题只生成一次，重入核对 commit、文件和外部检查哈希。在副本中验证 `npm test` 退出 0、`npm run check` 因断言退出 1。
 
 预检通过隔离的 DSH CLI 从 headless 模板创建 `m25-eval`，链接本仓库。模板默认关闭账户服务，且只提供预设注册表。隔离补丁启用账户插件，从 CLI 安装包引入自带的 minimal 声明，关闭额外派发工具和自动标题生成。检查 `--dump-config` 合成结果、默认白名单、Codex 禁用内置多代理的能力、只读占位文件和 worker 文件视图，并在 04 的一次性工作树试跑公开测试与独立评分。不会加载用户 web profile 或打开用户的 Fleet 数据库。
 
@@ -146,4 +146,8 @@ node -p 'require(process.argv[1]).tickets?.[0]?.runs.map(r=>[r.generation,r.revi
 
 **停止与建议。** Fleet 对同工单、同线程的 Codex resume 快照扣除此前已记的执行器用量。CLI 在轮末才回报时，runner 即使每 250 ms 轮询也可能超额。去重后仍超出单次上限 62151，原记录和额度保持不变。任一结果或状态文件记录触限时，runner 在预检前以退出码 2 报告锁定，`--resume` 不重跑或改写结果。新中断记录的 `success` 为 null，汇总只计 finished。
 
-修复涉及 Fleet 源码，现有预检仍要求与 `e156de3` 一致。建议宿主在新一轮授权前重新冻结被测提交，评估按请求监测用量和为返工预留额度。整批 1200 万即使全给 96 个样本，平均也只有 12.5 万，附加场景还要共用。应一并评估单次及整批上限，不能据 001 单例外推全批或解锁续跑。
+修复涉及 Fleet 源码，当时预检要求与被测提交 `e156de3` 一致（第 2 版修订已更新为 `b563aee`）。建议宿主在新一轮授权前重新冻结被测提交，评估按请求监测用量和为返工预留额度。整批 1200 万即使全给 96 个样本，平均也只有 12.5 万，附加场景还要共用。应一并评估单次及整批上限，不能据 001 单例外推全批或解锁续跑。
+
+## 7. 第 2 版冻结修订（2026-12-16）
+
+宿主授权按最佳推荐决策修订冻结，旧批次 `M25-B-v1` 不解除锁定、不改写、不补跑，完整保留为校准记录。新批次目录为 `~/.local/state/dsh-fleet-evals/M25-B-v1-rev2`，携带 `revision: 2`、`supersedes: M25-B-v1` 的新清单与独立 `preflight.json`/结果目录。被测提交更新为 `b563aee`（包含 Verifier 身份捕获与 Codex 跨代用量去重修复）；worker Codex `gpt-6.3-astra/xhigh`、根与 Verifier DS `deepseek-flash/max`、Agy 禁用、跨家族强制、96 个样本顺序与哈希均不变。单次额度调整为 **45 分钟 / 60 万 token**，整批调整为 **36 小时 / 3000 万 token**；旧批次 0/96 不计入新批次结果，新批次从头按同一顺序执行全部 96 个样本位。

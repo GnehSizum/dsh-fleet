@@ -10,5 +10,7 @@ it('freezes the approved M2.5-B batch manifest and deterministic order', () => {
   expect(manifest.sequenceHash).toBe('581981895ea5bf511326961fd402248c555ea4df244a7c95b68b5cbe7bb4c6a9')
   expect(manifest.order.filter(entry => entry.endsWith('/A'))).toHaveLength(24)
   expect(manifest.order.filter(entry => entry.endsWith('/D'))).toHaveLength(24)
-  expect(frozen).toMatchObject({ agy: false, concurrency: 1, maxReworks: 2, requireCrossFamily: true, degradation: false })
+  expect(frozen).toMatchObject({ revision: 2, supersedes: 'M25-B-v1', subjectCommit: 'b563aee',
+    perRun: { tokens: 600_000 }, batch: { tokens: 30_000_000 },
+    agy: false, concurrency: 1, maxReworks: 2, requireCrossFamily: true, degradation: false })
 })

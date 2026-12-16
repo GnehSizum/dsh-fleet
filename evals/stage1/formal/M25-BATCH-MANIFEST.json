@@ -1,6 +1,8 @@
 {
   "batchId": "M25-B-v1",
-  "subjectCommit": "e156de3",
+  "revision": 2,
+  "supersedes": "M25-B-v1",
+  "subjectCommit": "b563aee",
   "worker": {
     "executor": "codex",
     "provider": "openai",
@@ -23,10 +25,10 @@
   "maxReworks": 2,
   "perRun": {
     "elapsedMs": 2700000,
-    "tokens": 200000
+    "tokens": 600000
   },
   "batch": {
-    "tokens": 12000000,
+    "tokens": 30000000,
     "elapsedMs": 129600000
   },
   "approvedAt": "2026-12-16",

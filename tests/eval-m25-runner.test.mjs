@@ -167,12 +167,12 @@ it('attributes DB events once and uses partial verifier sessions only until Flee
 })
 
 it('enforces all four inclusive stop limits without resetting on rework', () => {
-  const base = { batchStartedAt: 0, startedAt: 10, knownTokens: 199999, previousTokens: 0 }
+  const base = { batchStartedAt: 0, startedAt: 10, knownTokens: manifest.perRun.tokens - 1, previousTokens: 0 }
   expect(budget(base, 100)).toBeNull()
-  expect(budget({ ...base, knownTokens: 200000 }, 100)).toBe('budget_tokens')
-  expect(budget({ ...base, previousTokens: 11800001 }, 100)).toBe('batch_tokens')
-  expect(budget(base, 2700010)).toBe('budget_elapsed')
-  expect(budget({ ...base, startedAt: 129599999 }, 129600000)).toBe('batch_elapsed')
+  expect(budget({ ...base, knownTokens: manifest.perRun.tokens }, 100)).toBe('budget_tokens')
+  expect(budget({ ...base, previousTokens: manifest.batch.tokens + 1 }, 100)).toBe('batch_tokens')
+  expect(budget(base, manifest.perRun.elapsedMs + 10)).toBe('budget_elapsed')
+  expect(budget({ ...base, startedAt: manifest.batch.elapsedMs - 1 }, manifest.batch.elapsedMs)).toBe('batch_elapsed')
 })
 
 it('terminates a simulated headless process and durably latches its token stop', async () => {
@@ -181,11 +181,11 @@ it('terminates a simulated headless process and durably latches its token stop',
   const record = { startedAt: Date.now(), batchStartedAt: Date.now(), previousTokens: 0, eventsPath: join(dir, 'events') }
   const fake = (file, args, options) => spawn(process.execPath, ['-e',
     'console.log(process.argv[1]); console.log(process.argv[2]); setInterval(()=>{}, 1000)',
-    JSON.stringify(session), JSON.stringify(step(1, { totalTokens: 200000 }))], options)
+    JSON.stringify(session), JSON.stringify(step(1, { totalTokens: manifest.perRun.tokens }))], options)
   const save = row => atomicJson(join(dir, 'stop'), row)
   const result = await drive(record, { args: [], cwd: dir, env: {} }, plan(slots[1], '/repo'), observer, save, fake)
   expect(result.signal).toBe('SIGTERM')
-  expect(JSON.parse(readFileSync(join(dir, 'stop')))).toMatchObject({ stopReason: 'budget_tokens', knownTokens: 200000 })
+  expect(JSON.parse(readFileSync(join(dir, 'stop')))).toMatchObject({ stopReason: 'budget_tokens', knownTokens: manifest.perRun.tokens })
 })
 
 it('recovers records atomically in frozen sequence, skips failures and refuses backfill or a latched stop', async () => {
@@ -203,7 +203,7 @@ it('recovers records atomically in frozen sequence, skips failures and refuses b
   expect(() => pending(slots, records, true)).toThrow(/backfill/)
   expect(() => pending(slots, records, false)).toThrow(/resume/)
   expect(pending(slots.slice(1), records, true)).toEqual(slots.slice(2))
-  expect(summarize(workDir, records, 1)).toMatchObject({ totalRuns: 1, knownTokens: 133, budgetDebited: 200000,
+  expect(summarize(workDir, records, 1)).toMatchObject({ totalRuns: 1, knownTokens: 133, budgetDebited: manifest.perRun.tokens,
     groups: { B: { failed: ['note r3'] } }, cost: { B: { tokens: null } } })
   atomicJson(path, { ...row, stopReason: 'budget_elapsed' })
   expect(pending(slots, readRecords(workDir, manifest), true)).toEqual([])
@@ -233,7 +233,7 @@ it.each(['result', 'status'])('reports a budget lock from %s before preflight an
   expect(result.status, result.stderr).toBe(2)
   expect(result.stderr).toMatch(/budget_tokens.*--resume/)
   const summary = JSON.parse(result.stdout)
-  expect(summary).toMatchObject({ totalRuns: 0, stopReason: 'budget_tokens', budgetDebited: 370634, unknownUsage: [1],
+  expect(summary).toMatchObject({ totalRuns: 0, stopReason: 'budget_tokens', budgetDebited: manifest.perRun.tokens, unknownUsage: [1],
     groups: { D: { runs: 0, finalSuccess: 0, failed: [] } }, hidden: { note: { D: [null, null, null] } } })
   expect(summary.gaps).toEqual(manifest.order)
   expect([path, status].map(file => readFileSync(file, 'utf8'))).toEqual(before)

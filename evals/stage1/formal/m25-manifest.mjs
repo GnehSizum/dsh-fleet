@@ -7,7 +7,9 @@ export const groups = ['A', 'B', 'C', 'D']
 export const reps = ['r1', 'r2', 'r3']
 
 export const frozen = {
-  subjectCommit: 'e156de3',
+  revision: 2,
+  supersedes: 'M25-B-v1',
+  subjectCommit: 'b563aee',
   worker: { executor: 'codex', provider: 'openai', model: 'gpt-6.3-astra', effort: 'xhigh', family: 'gpt' },
   reviewer: { executor: 'ds', provider: 'deepseek-account', model: 'deepseek-flash', effort: 'max', family: 'deepseek', preset: 'minimal' },
   requireCrossFamily: true,
@@ -15,8 +17,8 @@ export const frozen = {
   agy: false,
   concurrency: 1,
   maxReworks: 2,
-  perRun: { elapsedMs: 45 * 60 * 1000, tokens: 200_000 },
-  batch: { tokens: 12_000_000, elapsedMs: 36 * 60 * 60 * 1000 },
+  perRun: { elapsedMs: 45 * 60 * 1000, tokens: 600_000 },
+  batch: { tokens: 30_000_000, elapsedMs: 36 * 60 * 60 * 1000 },
   approvedAt: '2026-12-16',
   approvedBy: 'host',
 }
