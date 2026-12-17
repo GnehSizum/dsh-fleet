@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tempDir } from './support.ts'
 import { expect, it, vi } from 'vitest'
 import { DshHost, type SessionQuery } from '../src/app/ds-host.ts'
-import type { ToolJudge, ToolReviewer } from '../src/app/judge.ts'
+import type { ToolJudge } from '../src/app/judge.ts'
 import type { ModelSeed } from '../src/app/model-selection.ts'
 import { TicketStore, type Ticket } from '../src/store/db.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
@@ -68,13 +68,12 @@ function fixture(header: { cwd?: string; origin?: 'subagent' } = { cwd }, modelS
   } as unknown as Context
   const audit = vi.fn()
   const judge = { review: vi.fn<ToolJudge['review']>() }
-  const reviewer = { review: vi.fn<ToolReviewer['review']>() }
   const signal = new AbortController().signal
   const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'allow' }))
   const call = (name: string, args: unknown, parent?: ToolExecution['parent']) =>
     [...hooks][0]({ name, arguments: args, signal, parent }, next)
-  return { host: new DshHost(ctx, modelSeed, audit, judge, reviewer), agent, agents, controller, registry, query, titles, services,
-    logger, audit, hooks, dispose, judge, reviewer, call, next, signal }
+  return { host: new DshHost(ctx, modelSeed, audit, judge), agent, agents, controller, registry, query, titles, services,
+    logger, audit, hooks, dispose, judge, call, next, signal }
 }
 
 it('applies the resolved selection for each DS launch in the existing session', async () => {
@@ -155,7 +154,7 @@ it.each(['AbortError', 'TimeoutError'])('disposes a late observation after %s an
 })
 
 it('guards the same worker once and audits both denials and allowed calls', async () => {
-  const { host, agent, call, audit, judge, reviewer, next } = fixture()
+  const { host, agent, call, audit, judge, next } = fixture()
   await Promise.all([host.ensure(sessionId, cwd, title), host.ensure(sessionId, cwd, title)])
   expect(agent.ctx.on).toHaveBeenCalledExactlyOnceWith('tools/pre-execute', expect.any(Function), { prepend: true })
   await expect(call('bash', { command: 'cat /etc/passwd' }))
@@ -165,7 +164,6 @@ it('guards the same worker once and audits both denials and allowed calls', asyn
   await expect(call('write', { file_path: path }))
     .resolves.toEqual({ kind: 'deny', reason: `Write outside worktree or /tmp: ${path}` })
   expect(judge.review).not.toHaveBeenCalled()
-  expect(reviewer.review).not.toHaveBeenCalled()
   expect(next).toHaveBeenCalledOnce()
   expect(audit.mock.calls).toEqual([
     ['task', 'policy', 'tool_call', JSON.stringify({ rule: 'sensitive_path', decision: 'deny', tool: 'bash' })],
@@ -232,7 +230,7 @@ it('denies PTC programs outside the single SDK call form', async () => {
 })
 
 it.each(['allow', 'deny'] as const)('applies a judge %s verdict before reaching the next policy', async (decision) => {
-  const { host, call, audit, judge, reviewer, next, signal } = fixture()
+  const { host, call, audit, judge, next, signal } = fixture()
   await host.ensure(sessionId, cwd, title)
   const command = 'python3 x.py'
   const verdict = Promise.withResolvers<Awaited<ReturnType<ToolJudge['review']>>>()
@@ -244,24 +242,23 @@ it.each(['allow', 'deny'] as const)('applies a judge %s verdict before reaching 
   }, cwd, 'tool_call')
   verdict.resolve({ decision, reason: 'Judge reason', cached: false })
   await expect(pending).resolves.toEqual(decision === 'allow' ? { kind: 'allow' } : { kind: 'deny', reason: 'Judge reason' })
-  expect(reviewer.review).not.toHaveBeenCalled()
   expect(next).toHaveBeenCalledTimes(decision === 'allow' ? 1 : 0)
   expect(audit).toHaveBeenCalledExactlyOnceWith('task', 'policy', 'tool_call',
     JSON.stringify({ rule: 'command_review', decision: 'review', tool: 'bash' }))
 })
 
 it.each(['allow', 'deny'] as const)('uses the L3 %s verdict when the DS judge escalates', async (decision) => {
-  const { host, call, judge, reviewer, next, signal } = fixture()
+  const { host, call, judge, next, signal } = fixture()
   await host.ensure(sessionId, cwd, title)
-  judge.review.mockResolvedValue({ decision: 'escalate', reason: 'Uncertain', cached: false })
-  reviewer.review.mockResolvedValue({ decision, reason: 'L3 reason' })
+  judge.review.mockResolvedValueOnce({ decision: 'escalate', reason: 'Uncertain', cached: false })
+    .mockResolvedValueOnce({ decision, reason: 'L3 reason', cached: false })
   const command = 'python3 -c "print(9)"'
   await expect(call('bash', { command })).resolves.toEqual(
     decision === 'allow' ? { kind: 'allow' } : { kind: 'deny', reason: 'L3 reason' },
   )
-  expect(reviewer.review).toHaveBeenCalledExactlyOnceWith({
+  expect(judge.review).toHaveBeenNthCalledWith(2, {
     ticketId: 'task', tool: 'bash', command, path: undefined, cwd, signal,
-  }, cwd, 'tool_call')
+  }, cwd, 'tool_call', 'L3')
   expect(next).toHaveBeenCalledTimes(decision === 'allow' ? 1 : 0)
 })
 

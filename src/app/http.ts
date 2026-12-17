@@ -2,11 +2,12 @@ import type { WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { defaultTicketLimit, maxTicketLimit, ticketStateFilters } from '../store/db.ts'
-import { maxBatchReadSize, maxInputLength } from '../ticket-input.ts'
+import { maxBatchReadSize } from '../contracts.ts'
 import { controlUpdateSchema } from './control.ts'
 import { judgeSettingsUpdateSchema } from './judge-settings.ts'
-import { modelRevisionSchema, modelSettingsUpdateSchema, retryModelSchema, sessionIdSchema, sessionModelSettingsUpdateSchema } from './model-settings.ts'
+import { modelRevisionSchema, modelSettingsUpdateSchema, sessionIdSchema, sessionModelSettingsUpdateSchema } from './model-settings.ts'
 import { promptResetSchema, promptUpdateSchema } from './prompt-settings.ts'
+import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
 type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
@@ -16,37 +17,19 @@ type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
 const acknowledgeBody = z.strictObject({ acknowledged: z.boolean() })
 const batchReadBody = z.strictObject({
-  ticketIds: z.array(z.string().trim().min(1).max(128)).min(1).max(maxBatchReadSize),
+  ticketIds: z.array(trimmedText.max(128)).min(1).max(maxBatchReadSize),
 })
-const requestId = z.string().trim().min(1)
-const expectedRun = {
-  expectedGeneration: z.int().nonnegative().optional(),
-  expectedRunId: z.string().trim().min(1).nullable().optional(),
-}
-const cancelBody = z.strictObject({ ...expectedRun, requestId: requestId.optional(), reason: z.string().trim().min(1).optional() })
-export const answerBody = z.strictObject({
-  attentionId: z.string().trim().min(1),
-  requestId,
-  answer: z.string().refine((text) => text.trim().length > 0),
-})
-const redeliverBody = z.strictObject({ runKey: z.string().trim().min(1).max(256) })
-const retryBody = z.strictObject({ ...expectedRun, requestId, overrides: retryModelSchema.optional() })
-  .refine(body => !body.overrides || body.expectedGeneration !== undefined)
-const inputBody = z.strictObject({
-  ...expectedRun,
-  requestId,
-  text: z.string().max(maxInputLength).refine((text) => text.trim().length > 0),
-})
+const redeliverBody = z.strictObject({ runKey: trimmedText.max(256) })
 const resetBody = z.strictObject({})
 const sessionModelsPath = '/fleet/api/session/models'
-export const maxBodyBytes = 128 * 1024
+const optionalKind = executorKind.optional()
 const ticketQuery = z.object({
   state: z.enum(ticketStateFilters).optional(),
   cluster: z.literal('true').transform(() => true as const).optional(),
-  ticketId: z.string().min(1).max(128).optional(),
+  ticketId: ticketIdSchema.max(128).optional(),
   deliveryIssues: z.literal('true').transform(() => true as const).optional(),
   needs: z.literal('true').transform(() => true as const).optional(),
-  kind: z.enum(['codex', 'agy', 'ds']).optional(),
+  kind: optionalKind,
   repo: z.string().min(1).max(4096).startsWith('/').regex(/^[^\0]+$/).optional(),
   includeRepos: z.literal('true').transform(() => true as const).optional(),
   q: z.string().max(200).optional(),
@@ -127,13 +110,13 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           json(res, 200, await fleet.health())
         } else if (pathname === '/fleet/api/quota' && (req.method === 'GET' || req.method === 'POST')) {
           const sources = url.searchParams.getAll('source')
-          const [source] = sources
-          if (sources.length > 1 || (source !== undefined && source !== 'codex' && source !== 'agy' && source !== 'ds')) {
+          const source = optionalKind.safeParse(sources[0])
+          if (sources.length > 1 || !source.success) {
             json(res, 400, { error: 'Invalid quota source' })
             return
           }
           const force = req.method === 'POST'
-          json(res, 200, source ? await fleet.quota(force, source) : await fleet.quota(force))
+          json(res, 200, source.data ? await fleet.quota(force, source.data) : await fleet.quota(force))
         } else if (req.method === 'GET' && pathname === '/fleet/api/external') {
           json(res, 200, await fleet.externalRuns())
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {

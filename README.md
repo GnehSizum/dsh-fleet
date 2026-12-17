@@ -46,7 +46,7 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 - **L0 策略**检查 Antigravity 和 DeepSeek 的工具与作用范围。已知只读工具、边界内文件编辑及明确允许的命令可通过。红带命令和越界写入直接拒绝。缺少可核实范围的请求默认拒绝。Antigravity 在返回 ACP 权限选项前等待裁决，并在收到工作树和 `/tmp` 之外的写入通知时取消会话。**Antigravity 当前没有可强制执行的只读文件系统沙箱**：ACP 的 `--sandbox` 帮助仅声明终端限制，未提供可验证的文件工具强制隔离；Fleet 依赖 L0 拦截与独立 worktree，部分 `write_file` 可能在通知前写入，取消无法回滚已发生的写入。主工作区不受影响，但审阅/只读用途必须在合并前检查 diff；详情页也会显示此限制。DS worker 在工具执行前等待裁决。
 - **L1 自动审查**由 Codex CLI 负责。新会话默认传 `--approve-for-me`，配合 `workspace-write`。设置 `codex.autoReview: false` 后使用 `-s <sandbox>`。续跑使用 `-c` 设置 `sandbox_mode` 和 `approval_policy="never"`，仍受派工时记录的写权限和当前配置约束。
 - **L2 judge**通过宿主 `llm` 服务审查范围可核实的灰区命令。关闭 judge 时拒绝灰区请求。不可用、超时或响应格式错误时，按 `judge.onUnavailable` 处理，默认拒绝。`cacheTtlMs: 0` 关闭缓存。启用缓存时最多保留 200 条，按策略修订号、工单、工具、命令或路径及工作目录区分。
-- **L3 reviewer**可接手 judge 返回 `escalate` 的请求，以及配置为升级处理的 judge 错误。专用 `fleet-reviewer` 使用宿主默认会话模型，在 `<stateDir>/review` 中串行裁决，工具禁用，每次裁决后归档；状态目录变更时检测遗留会话绑定其他 review 目录的情况，并改用按 review 目录派生的隔离会话 ID。关闭 L3、缺少宿主服务、响应无效或超时（含排队）均拒绝。
+- **L3 复核**由 Judge 在 L2 返回 `escalate` 时发起，包括 `judge.onUnavailable: escalate` 指定的错误升级。每次升级都通过宿主 `llm` 独立调用一次，只发送当前工具的结构化审查数据，不带 L2 结论、会话历史或工具。L3 不创建或归档 DSH 会话，不缓存裁决。禁用、取消、超时、服务不可用、响应无效或再次升级均拒绝。升级前和执行前会核对设置修订号，变化时拒绝并记录 `stale_verdict`。Gate 1 Verifier 仍独立执行验收。
 - **L4 人工裁决**尚未实现。
 - **嵌套编排默认关闭**：见上节“嵌套编排默认关闸”；Codex 内部多代理与 Antigravity 的 swarm/teamwork/workflow 工具不属于单票执行单元，M1 不提供开启开关。
 
@@ -184,7 +184,7 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
 | `agy` | `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
-| `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。旧 profile 的 `onUnavailable: allow` 需改为支持的值，SQLite 中旧的 `allow` 会在启动时迁移为 `deny`。 |
+| `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 需改为支持的值，SQLite 中旧的 `allow` 会在启动时迁移为 `deny`。 |
 
 审查设置在 SQLite 中持久化，保存后用于后续裁决。「恢复默认」清除覆盖并使用 profile 配置。保存或恢复均增加 `fleet.judge` 修订号，同时记录变更前后的生效值。
 
@@ -307,7 +307,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 - **插件未显示**。确认 tgz 装入正在使用的 profile，该 profile 的 Fleet 条目有可写的绝对 `stateDir`。修改后重启 DSH Web，并打开进程打印的 loopback 地址。
 - **会话「派工」与其它插件重复或缺失**。Fleet 使用独立的会话视图 ID，与 dsh-context 共存。旧客户端仍有冲突时，确认已加载当前版本并重启 Web，再重新打开页面。
 - **Codex 无法恢复原会话**。CLI 明确报告会话丢失、不可恢复或续跑协议不支持时，调度器在原工作树开新会话，审计与 trace 记录 `resume_fallback`。其它续跑错误按各自原因处理。
-- **Antigravity 工具被拒绝**。检查工具名、路径与命令，查看 L0 审计及后续 judge/reviewer 裁决。灰区调用需要可核实的范围，judge 无法裁决时默认拒绝。
+- **Antigravity 工具被拒绝**。检查工具名、路径与命令，查看 L0 审计及后续 Judge 的 L2/L3 裁决。灰区调用需要可核实的范围，judge 无法裁决时默认拒绝。
 - **DeepSeek worker 不可用或无输出**。确认 profile 提供 `sessionController` 并有可用的模型配置和登录。无 assistant 输出时查看 `ds_no_output` 的会话事件统计。Headless profile 也需要同一服务才能创建 worker。
 - **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex 和 Antigravity 探测 CLI 版本，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。这些信号反映 CLI 或服务存在情况。
 
@@ -332,7 +332,7 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 
 ## 工具与报告参考
 
-默认十个工具仅向有会话 header、无 `parentSession` 且 `origin` 不是 `subagent` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，给 reviewer 限制工具。
+默认十个工具仅向有会话 header、无 `parentSession` 且 `origin` 不是 `subagent` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，禁用 Gate 1 Verifier 的工具。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |

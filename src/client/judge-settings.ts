@@ -1,6 +1,5 @@
-import {
-  judgeRouteNameMaxLength, judgeTimeLimits, unavailablePolicies, type JudgeSettingsUpdate,
-} from '../judge-settings.ts'
+import type { JudgeSettingsUpdate } from '../app/judge-settings.ts'
+import { judgeRouteNameMaxLength, judgeTimeLimits, unavailablePolicies } from '../contracts.ts'
 
 export const judgeNameFields = ['provider', 'model'] as const
 export const judgeTimeFields = ['timeoutMs', 'cacheTtlMs', 'l3TimeoutMs'] as const

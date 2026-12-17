@@ -1,9 +1,9 @@
 import type { FleetControlUpdate } from '../app/control.ts'
-import { queueBacklogMs, type FleetHealth } from '../health.ts'
+import type { FleetHealth } from '../app/health.ts'
+import type { ReviewRequest } from '../app/review.ts'
+import { executorKinds, maxBatchReadSize, queueBacklogMs, type AgentKind } from '../contracts.ts'
 import type { TicketStage } from '../store/db.ts'
-import { maxBatchReadSize, type ReviewRequest } from '../ticket-input.ts'
 
-export const kinds = ['codex', 'agy', 'ds'] as const
 export const panelTabs = ['needs', 'tickets', 'settings'] as const
 export type PanelTab = typeof panelTabs[number]
 export const filterStates = ['open', 'queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done', 'deliveryIssues', 'all'] as const
@@ -37,7 +37,7 @@ export function elapsed(ms: number): string {
 
 export interface TicketFilters {
   state: TicketFilterState | 'needs'
-  kind: 'all' | typeof kinds[number]
+  kind: 'all' | AgentKind
   repo?: string
   q: string
   offset: number
@@ -104,8 +104,8 @@ export function healthIssues(health: FleetHealth) {
   const { executors, circuit, queue: { oldestWaitMs }, lastFailure,
     pendingDeliveries = 0, stuckDeliveries = 0, droppedDeliveries = 0 } = health
   const issues: (
-    | { type: 'executor'; kind: typeof kinds[number]; reason: FleetHealth['executors']['codex']['reason'] }
-    | { type: 'circuit'; kind: typeof kinds[number]; until?: number }
+    | { type: 'executor'; kind: AgentKind; reason: FleetHealth['executors']['codex']['reason'] }
+    | { type: 'circuit'; kind: AgentKind; until?: number }
     | { type: 'queue'; wait: number }
     | { type: 'failure'; failure: NonNullable<FleetHealth['lastFailure']> }
     | { type: 'delivery'; pending: number; stuck: number; dropped: number }
@@ -113,7 +113,7 @@ export function healthIssues(health: FleetHealth) {
   if (droppedDeliveries > 0 || stuckDeliveries > 0) {
     issues.push({ type: 'delivery', pending: pendingDeliveries, stuck: stuckDeliveries, dropped: droppedDeliveries })
   }
-  for (const kind of kinds) {
+  for (const kind of executorKinds) {
     if (!executors[kind].available) issues.push({ type: 'executor', kind, reason: executors[kind].reason })
     if (circuit[kind].open) issues.push({ type: 'circuit', kind, until: circuit[kind].until })
   }
@@ -147,7 +147,7 @@ export function pageBounds(offset: number, limit: number, total: number) {
   return { page, pages, offset: (page - 1) * limit }
 }
 
-export const limitFields = ['maxConcurrent', ...kinds] as const
+export const limitFields = ['maxConcurrent', ...executorKinds] as const
 export type LimitDraft = Partial<Record<typeof limitFields[number], string>>
 
 export function parseLimitDraft(draft: LimitDraft): FleetControlUpdate | undefined {

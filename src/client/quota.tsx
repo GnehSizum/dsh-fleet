@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-import type { FleetQuota, QuotaIssueCode, QuotaState } from '../quota.ts'
+import type { FleetQuota, QuotaIssueCode, QuotaSource, QuotaState } from '../app/quota.ts'
+import { executorKinds } from '../contracts.ts'
 import { agentLogos } from './agent-logos.tsx'
 
 type T = TranslateNS<'dshFleet'>
-type Kind = 'codex' | 'agy' | 'ds'
-const kinds = ['codex', 'agy', 'ds'] as const
 const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 })
 const date = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 const warningThreshold = 10
@@ -52,7 +51,7 @@ function displayBalance(balance: NonNullable<FleetQuota['ds']['balances']>[numbe
 function summary(data: FleetQuota | undefined, t: T) {
   const remaining = { codex: minimum(data?.codex.windows), agy: minimum(data?.agy.windows), ds: undefined }
   const balance = data?.ds.balances?.[0]
-  return kinds.map((kind) => {
+  return executorKinds.map((kind) => {
     const state = data?.[kind]
     const value = remaining[kind]
     const text = state && state.status !== 'ok' ? t(`quota_${state.status}`)
@@ -78,7 +77,7 @@ const issueLabels: Record<QuotaIssueCode, keyof typeof quotaZh> = {
 }
 
 function QuotaStatusLine({ state, kind, remaining, t }: {
-  state: QuotaState & { checkedAt: number }; kind: Kind; remaining?: number; t: T
+  state: QuotaState & { checkedAt: number }; kind: QuotaSource; remaining?: number; t: T
 }) {
   const cause = state.error ? issueLabels[state.error] : undefined
   const level = tone(state, remaining)

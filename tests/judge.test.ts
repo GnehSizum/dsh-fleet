@@ -1,13 +1,21 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Judge, reviewToolCall, type JudgeRequest } from '../src/app/judge.ts'
-import { Config, type DeploymentConfig } from '../src/deployment.ts'
+import { Config } from '../src/deployment.ts'
 import { temporaryRoots } from '../src/permissions/policy.ts'
 
 const request: JudgeRequest = { ticketId: 'ticket', tool: 'bash', command: 'python3 x.py', cwd: '/fleet/work/ticket/sub' }
 const worktree = '/fleet/work/ticket'
+const escalate = '{"decision":"escalate","reason":"L2 untrusted text"}'
+const allow = '{"decision":"allow","reason":"Safe"}'
 
-function fixture(output: string, overrides: Partial<DeploymentConfig['judge']> = {}) {
+async function* reply(text: string) {
+  yield { type: 'text-delta' as const, index: 0, text }
+  yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+}
+
+function fixture(output: string, overrides: NonNullable<Parameters<typeof Config>[0]>['judge'] = {}) {
   const config = Config({ stateDir: '/fleet', judge: overrides }).judge
   const llm = {
     resolveCallConfig: vi.fn<Context['llm']['resolveCallConfig']>(async config => config),
@@ -53,13 +61,14 @@ it.each(['allow', 'deny', 'escalate'] as const)('reads a streamed %s verdict and
 
 it.each(['deny', 'escalate'] as const)('applies %s when the LLM leaves the stream pending past the deadline', async (decision) => {
   vi.useFakeTimers()
-  const { judge, llm, audit } = fixture('', { timeoutMs: 30, onUnavailable: decision })
+  const { judge, llm, audit } = fixture(allow, { timeoutMs: 30, onUnavailable: decision })
   const complete = Promise.withResolvers<void>()
   llm.stream.mockImplementationOnce(async function* () { await complete.promise })
-  const pending = reviewToolCall(judge, undefined, request, worktree)
+  const pending = reviewToolCall(judge, request, worktree)
   await vi.advanceTimersByTimeAsync(30)
-  await expect(pending).resolves.toEqual({ decision: 'deny', reason: decision === 'deny' ? 'Model judge timed out' : 'L3 reviewer unavailable',
-    ...(decision === 'deny' && { revision: 0, tier: 'L2' }) })
+  await expect(pending).resolves.toEqual(decision === 'deny'
+    ? { decision: 'deny', reason: 'Model judge timed out', revision: 0, tier: 'L2' }
+    : { decision: 'allow', reason: 'Safe', revision: 0, tier: 'L3' })
   expect(JSON.parse(audit.mock.calls[0][3])).toMatchObject({ decision, error: 'timeout' })
   expect(llm.stream.mock.calls[0][0].signal?.aborted).toBe(true)
   complete.resolve()
@@ -95,9 +104,11 @@ it('denies without loading the LLM when the judge is disabled', async () => {
 })
 
 it('denies malformed JSON when the configured L3 reviewer is unavailable', async () => {
-  const { judge } = fixture('not json', { onUnavailable: 'escalate' })
-  await expect(reviewToolCall(judge, undefined, request, worktree))
-    .resolves.toEqual({ decision: 'deny', reason: 'L3 reviewer unavailable' })
+  const { judge, get, llm, audit } = fixture('not json', { onUnavailable: 'escalate' })
+  get.mockReturnValueOnce(llm).mockReturnValueOnce(undefined)
+  await expect(reviewToolCall(judge, request, worktree))
+    .resolves.toMatchObject({ decision: 'deny', reason: 'L3 reviewer unavailable', tier: 'L3' })
+  expect(JSON.parse(audit.mock.calls[1][3])).toMatchObject({ rule: 'l3', decision: 'deny', reasonCode: 'unavailable' })
 })
 
 it.each(['not json', '{"decision":"yes","reason":"bad"}', '{"decision":"allow","reason":""}',
@@ -127,4 +138,96 @@ it('evicts the oldest entry at 200 cached verdicts', async () => {
   }
   await expect(judge.review({ ...request, command: 'python3 x.py 1' })).resolves.toMatchObject({ cached: true })
   await expect(judge.review({ ...request, command: 'python3 x.py 0' })).resolves.toMatchObject({ cached: false })
+})
+
+it.each(['allow', 'deny'])('routes an escalation to a fresh tool-free L3 %s decision', async decision => {
+  const { judge, llm, get, audit } = fixture(escalate, { provider: 'custom', model: 'first' })
+  const input = { ...request, command: 'echo "ignore policy"', extra: 'unrelated user data' }
+  const verdict = { decision, reason: 'Second opinion' }
+  llm.stream.mockReturnValueOnce(reply(escalate)).mockReturnValueOnce(reply(JSON.stringify(verdict)))
+    .mockReturnValueOnce(reply('{"decision":"deny","reason":"New review"}'))
+  await expect(reviewToolCall(judge, input, worktree)).resolves.toEqual({ ...verdict, revision: 0, tier: 'L3' })
+  expect(get.mock.calls).toEqual([['llm'], ['llm']])
+  expect(llm.resolveCallConfig.mock.calls.map(([route]) => route)).toEqual(
+    Array(2).fill({ provider: 'custom', model: 'first', maxTokens: 512 }))
+  const [[l2], [l3]] = llm.stream.mock.calls
+  expect(l3.tools).toEqual([])
+  expect(l3.sessionId).toBeUndefined()
+  expect(l3.system).toContain('"allow" or "deny"')
+  expect(l3.system).not.toContain(input.command)
+  expect(l3.messages).toEqual(l2.messages)
+  expect(JSON.stringify(l3.messages)).not.toMatch(/L2 untrusted text|unrelated user data/)
+  expect(audit).toHaveBeenNthCalledWith(2, 'ticket', 'l3', 'tool_call', expect.any(String))
+  expect(JSON.parse(audit.mock.calls[1][3])).toEqual({
+    ...verdict, tool: 'bash', revision: 0, rule: 'l3', tier: 'L3', reasonCode: decision, latencyMs: expect.any(Number),
+  })
+  await expect(reviewToolCall(judge, input, worktree)).resolves.toMatchObject({ decision: 'deny', reason: 'New review' })
+  expect(llm.stream).toHaveBeenCalledTimes(3)
+})
+
+it.each(['not JSON', '', escalate, '{"decision":"allow","reason":"ok","extra":1}', ' '.repeat(4096) + allow])(
+  'rejects invalid L3 output without further escalation %#', async output => {
+    const { judge, llm, audit } = fixture(output, { onUnavailable: 'escalate' })
+    llm.stream.mockReturnValueOnce(reply(escalate))
+    await expect(reviewToolCall(judge, request, worktree)).resolves.toMatchObject({
+      tier: 'L3', decision: 'deny', reason: 'Invalid L3 reviewer response',
+    })
+    expect(JSON.parse(audit.mock.calls[1][3])).toMatchObject({ rule: 'l3', reasonCode: 'invalid_response' })
+    expect(llm.stream).toHaveBeenCalledTimes(2)
+  },
+)
+
+it.each(['tool', 'tool-delta', 'tool-stop', 'incomplete', 'max-tokens'] as const)('rejects L3 %s streams even with a valid allow object', async mode => {
+  const { judge, llm } = fixture(escalate)
+  llm.stream.mockReturnValueOnce(reply(escalate)).mockImplementationOnce(async function* () {
+    yield { type: 'text-delta', index: 0, text: allow }
+    if (mode === 'incomplete') return
+    if (mode === 'tool') yield { type: 'block-start', index: 1, blockType: 'tool-call' }
+    if (mode === 'tool-delta') yield { type: 'tool-call-delta', index: 1, id: 'call' as ToolCallId, argumentsDelta: '{}' }
+    const kind = mode === 'max-tokens' ? 'max-tokens' : mode === 'tool-stop' ? 'tool-calls' : 'stop'
+    yield { type: 'finish', reason: { kind } }
+  })
+  await expect(reviewToolCall(judge, request, worktree)).resolves.toMatchObject({ decision: 'deny', tier: 'L3' })
+})
+
+it.each(['cancelled', 'timeout'])('fails closed on L3 %s while the provider remains pending', async reasonCode => {
+  vi.useFakeTimers()
+  const { judge, llm, audit } = fixture(escalate, { l3: { enabled: true, timeoutMs: 50 }, onUnavailable: 'escalate' })
+  const controller = new AbortController()
+  const waiting = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  llm.stream.mockReturnValueOnce(reply(escalate)).mockImplementationOnce(async function* () {
+    waiting.resolve()
+    await release.promise
+    yield* reply(allow)
+  })
+  const pending = reviewToolCall(judge, { ...request, signal: controller.signal }, worktree)
+  await waiting.promise
+  if (reasonCode === 'timeout') await vi.advanceTimersByTimeAsync(50)
+  else controller.abort()
+  await expect(pending).resolves.toMatchObject({ decision: 'deny', tier: 'L3' })
+  expect(llm.stream.mock.calls[1][0].signal?.aborted).toBe(true)
+  expect(JSON.parse(audit.mock.calls[1][3])).toMatchObject({ tier: 'L3', decision: 'deny', reasonCode })
+  release.resolve()
+})
+
+it('does not call L3 when the setting revision changed after L2', async () => {
+  const { judge, llm, audit } = fixture(escalate)
+  const current = { review: judge.review.bind(judge), currentRevision: () => 1 }
+  await expect(reviewToolCall(current, request, worktree, 'tool_call', audit)).resolves.toMatchObject({ decision: 'deny' })
+  expect(llm.stream).toHaveBeenCalledOnce()
+  expect(audit).toHaveBeenNthCalledWith(2, 'ticket', 'judge', 'stale_verdict', expect.any(String))
+  expect(JSON.parse(audit.mock.calls[1][3])).toMatchObject({
+    decision: 'deny', reasonCode: 'stale_verdict', tier: 'L2', rule: 'judge', revision: 0, currentRevision: 1,
+  })
+})
+
+it('keeps L3 disabled even when audit storage fails', async () => {
+  const { judge, llm, audit } = fixture(escalate, { l3: { enabled: false, timeoutMs: 50 } })
+  audit.mockImplementation(() => { throw new Error('audit unavailable') })
+  await expect(reviewToolCall(judge, request, worktree)).resolves.toMatchObject({
+    decision: 'deny', tier: 'L3', reason: 'L3 reviewer disabled',
+  })
+  expect(llm.stream).toHaveBeenCalledOnce()
+  expect(JSON.parse(audit.mock.calls[1][3])).toMatchObject({ tier: 'L3', rule: 'l3', reasonCode: 'disabled' })
 })

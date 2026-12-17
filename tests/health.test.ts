@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { assessHealth, probeExecutors } from '../src/app/health.ts'
-import type { FleetHealth } from '../src/health.ts'
+import { assessHealth, probeExecutors, type FleetHealth } from '../src/app/health.ts'
 
 const executors: FleetHealth['executors'] = { codex: { available: true }, agy: { available: true }, ds: { available: true } }
 const closed: FleetHealth['circuit'] = { codex: { open: false }, agy: { open: false }, ds: { open: false } }

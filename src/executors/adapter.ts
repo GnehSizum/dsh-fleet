@@ -2,9 +2,9 @@ import { redact } from '../app/redact.ts'
 import type { Report, Usage } from '../reports/schema.ts'
 import type { ToolCall } from '../permissions/policy.ts'
 import type { FailureCategory } from './errors.ts'
-import type { ModelOptions } from '../model-settings.ts'
+import type { ModelOptions } from '../app/model-settings.ts'
+import type { AgentKind } from '../contracts.ts'
 
-export type AgentKind = 'codex' | 'agy' | 'ds'
 export type TicketMode = 'plan' | 'implement'
 export type WriteScope = 'read-only' | 'workspace-write'
 

@@ -8,7 +8,7 @@ import {
   initialTicketFilters, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
   orderedFindings, pruneSelection, togglePage, toggleTicket,
 } from '../src/client/control.ts'
-import type { FleetHealth } from '../src/health.ts'
+import type { FleetHealth } from '../src/app/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
 
 it('localizes known service errors and statuses while preserving unknown values', () => {

@@ -6,49 +6,45 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { builtInModels, type DeploymentConfig } from '../deployment.ts'
-import type { AgentAdapter, AgentKind } from '../executors/adapter.ts'
+import { modelEffortConflict, promptSections, type AgentKind } from '../contracts.ts'
+import type { AgentAdapter } from '../executors/adapter.ts'
 import { AgyAdapter } from '../executors/agy.ts'
 import { CodexAdapter } from '../executors/codex.ts'
 import { DsAdapter, DsBindingError } from '../executors/ds.ts'
 import { AgyCapabilityGuard } from '../executors/guard.ts'
-import type { FleetHealth } from '../health.ts'
-import type { JudgeSettings, JudgeSettingsUpdate, JudgeSettingsView } from '../judge-settings.ts'
-import {
-  modelEffortConflict, type ModelDefaults, type ModelOverrides, type ModelSettings, type ModelSettingsUpdate,
-  type ModelSettingsView, type SessionModelSettingsView,
-} from '../model-settings.ts'
-import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
 import { sumTokens, tokens, type CostEvent } from '../store/cost.ts'
-import { TicketStore, type AnswerRequest, type ContinuationResult, type TeamBinding, type Ticket, type TicketQuery } from '../store/db.ts'
+import { TicketStore, type ContinuationResult, type TeamBinding, type Ticket, type TicketQuery } from '../store/db.ts'
 import { recheckUpstream, verifyCheckout } from '../team/composition.ts'
 import { Foreman } from '../team/foreman.ts'
 import type { PlanInput } from '../team/plan.ts'
 import { teamReport } from '../team/report.ts'
 import { recordedTree, taskTree } from '../team/snapshot.ts'
 import { teamSnapshot, waitForChange, type WaitRequest } from '../team/wait.ts'
-import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { readPatch } from '../worktree/evidence.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
 import { savedControlSchema, ticketAction, type FleetControlUpdate, type FleetLimits } from './control.ts'
 import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
 import { DshHost, type AgentPresets, type SessionController, type SessionQuery } from './ds-host.ts'
 import { createExternalRuns } from './external-runs.ts'
-import { assessHealth, probeExecutors } from './health.ts'
+import { assessHealth, probeExecutors, type FleetHealth } from './health.ts'
 import { fleetRoute } from './http.ts'
 import { Judge, type ToolJudge } from './judge.ts'
-import { judgeSettingsUpdateSchema } from './judge-settings.ts'
+import { judgeSettingsUpdateSchema, type JudgeSettings, type JudgeSettingsUpdate, type JudgeSettingsView } from './judge-settings.ts'
 import { createModelCatalog } from './model-catalog.ts'
 import { agentIdentity, builderIdentity, checkReviewModels, compareModels, modelIdentity, type ModelIdentity, type ReviewPolicy } from './model-identity.ts'
 import {
   collectModelSuggestions, resolveExecutionConfig, retryModelSchema, savedModelOverridesSchema, savedModelsSchema,
-  ticketOverrides, updateModelGroups, type RetryModel,
+  ticketOverrides, updateModelGroups, type ModelDefaults, type ModelOverrides, type ModelSettings,
+  type ModelSettingsUpdate, type ModelSettingsView, type SessionModelSettingsView,
 } from './model-settings.ts'
 import { defaultSections, defaultVersions } from './prompt.ts'
-import { savedPromptSchema } from './prompt-settings.ts'
+import {
+  savedPromptSchema, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView,
+} from './prompt-settings.ts'
 import { createQuotaService } from './quota.ts'
 import { redact, redactedJson } from './redact.ts'
+import type { AnswerRequest, AppendInputRequest, CancelRequest, RetryRequest } from './requests.ts'
 import { checksHash, reviewSchema, type AcceptanceCheck, type ReviewRequest, type VerifyRequest } from './review.ts'
-import { Reviewer } from './reviewer.ts'
 import { Scheduler, type AdapterDefaults } from './scheduler.ts'
 import { service } from './service.ts'
 import { attachTools, isFleetRoot, type Delegation } from './tools.ts'
@@ -109,13 +105,12 @@ export class FleetRuntime {
   private readonly scheduler: Scheduler
   private readonly traces: TraceStore
   private readonly dsHost: DshHost
-  private readonly reviewer: Reviewer
   private readonly cleanup = new AbortController()
   private readonly deliveries?: ResultDeliveryQueue
   private readonly configuredModels: ModelOverrides
   private readonly modelDefaults: ModelDefaults
   private judge: Judge
-  private judgeRevision: number
+  private readonly l3Defaults: DeploymentConfig['judge']['l3']
   private readonly judgeDefaults: JudgeSettings
   private judgeOverrides: JudgeSettingsUpdate = {}
   private activeJudgeSettings: JudgeSettings
@@ -151,27 +146,24 @@ export class FleetRuntime {
     this.judgeDefaults = { ...l2, l3Enabled: l3.enabled, l3TimeoutMs: l3.timeoutMs }
     this.migrateJudgeSettings()
     const saved = this.store.getVersionedSetting(judgeKey)
-    this.judgeRevision = saved.revision
+    this.l3Defaults = l3
     this.judgeOverrides = this.readJudgeOverrides(saved.value)
     this.activeJudgeSettings = { ...this.judgeDefaults, ...this.judgeOverrides }
-    this.judge = new Judge(ctx, this.activeJudgeSettings, audit, saved.revision)
-    this.reviewer = new Reviewer(ctx, stateDir, {
-      enabled: this.activeJudgeSettings.l3Enabled, timeoutMs: this.activeJudgeSettings.l3TimeoutMs,
-    }, audit)
+    this.judge = this.createJudge(saved.revision)
     const judge: ToolJudge = {
-      review: (...args) => {
-        this.refreshJudge()
-        return this.judge.review(...args)
+      review: (request, worktree, action, tier) => {
+        if (tier !== 'L3') this.refreshJudge()
+        return this.judge.review(request, worktree, action, tier)
       },
       currentRevision: () => this.store.getVersionedSetting(judgeKey).revision,
     }
-    this.dsHost = new DshHost(ctx, { ...ds, model: dsModel }, audit, judge, this.reviewer, (runId) => {
+    this.dsHost = new DshHost(ctx, { ...ds, model: dsModel }, audit, judge, (runId) => {
       const run = this.store.getRun(runId)
       return !!run && run.finishedAt === null
     })
     const adapters = new Map<AgentKind, AgentAdapter>([
       ['codex', new CodexAdapter(join(stateDir, 'tmp'), undefined, this.store)],
-      ['agy', new AgyAdapter(this.store, undefined, judge, this.reviewer, new AgyCapabilityGuard())],
+      ['agy', new AgyAdapter(this.store, undefined, judge, new AgyCapabilityGuard())],
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.scheduler = new Scheduler(this.store, adapters, {
@@ -310,10 +302,6 @@ export class FleetRuntime {
       else if (!pending.has(agent)) {
         this.ctx.logger.warn('Skipping Fleet tool registration for agent %s without a session header', agent.id)
         pending.add(agent)
-      }
-      if (this.reviewer.owns(agent)) {
-        this.reviewer.restrict(agent)
-        return
       }
       if (agent.id.startsWith(verifierPrefix)) {
         // The verifier must be physically unable to write or inspect beyond the supplied evidence.
@@ -680,15 +668,18 @@ export class FleetRuntime {
     return this.activeJudgeSettings
   }
 
+  private createJudge(revision: number) {
+    const { l3Enabled, l3TimeoutMs, ...l2 } = this.activeJudgeSettings
+    const l3 = { ...this.l3Defaults, enabled: l3Enabled, timeoutMs: l3TimeoutMs }
+    return new Judge(this.ctx, { ...l2, l3 }, this.store.appendAudit.bind(this.store), revision)
+  }
+
   private refreshJudge(): void {
     const { value, revision } = this.store.getVersionedSetting(judgeKey)
-    if (revision === this.judgeRevision) return
-    this.judgeRevision = revision
+    if (revision === this.judge.revision) return
     this.judgeOverrides = this.readJudgeOverrides(value)
     this.activeJudgeSettings = { ...this.judgeDefaults, ...this.judgeOverrides }
-    const settings = this.activeJudgeSettings
-    this.judge = new Judge(this.ctx, settings, this.store.appendAudit.bind(this.store), revision)
-    this.reviewer.setConfig({ enabled: settings.l3Enabled, timeoutMs: settings.l3TimeoutMs })
+    this.judge = this.createJudge(revision)
   }
 
   private readPromptSettings({ value, revision }: { value?: string; revision: number }): PromptSettings {
@@ -1255,7 +1246,7 @@ export class FleetRuntime {
     return { status: 200 as const, result: answer.result }
   }
 
-  retry(ticketId: string, request: string | (RetryRequest & { overrides?: RetryModel })) {
+  retry(ticketId: string, request: string | RetryRequest) {
     const body = typeof request === 'string' ? { requestId: request } : request
     return this.scheduleContinuation('retry', this.store.retryTicket(ticketId, body, (ticket, overrides) => {
       if (!retryModelSchema.safeParse(overrides).success) return 'invalid_retry_model'

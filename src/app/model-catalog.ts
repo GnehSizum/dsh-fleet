@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { runProcess } from '../executors/process.ts'
 import { maxModelLength, type CatalogModel, type CatalogSourceStatus, type ModelCatalog,
-  type ModelCatalogStatus, type ReasoningEffort } from '../model-settings.ts'
+  type ModelCatalogStatus, type ReasoningEffort } from '../contracts.ts'
 import { effortSchema, modelNameSchema } from './model-settings.ts'
 import { service } from './service.ts'
 

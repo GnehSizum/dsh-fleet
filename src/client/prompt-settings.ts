@@ -1,6 +1,5 @@
-import {
-  maxPromptSectionLength, promptSections, type PromptOverride, type PromptSettingsUpdate,
-} from '../prompt-settings.ts'
+import type { PromptOverride, PromptSettingsUpdate } from '../app/prompt-settings.ts'
+import { maxPromptSectionLength, promptSections } from '../contracts.ts'
 
 export function isStalePromptOverride(override: PromptOverride | null | undefined, defaultVersion: string): boolean {
   return !!override && override.baseVersion !== defaultVersion

@@ -7,10 +7,10 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { parse } from 'yaml'
 import type { DsTurn, ProbeDetails, ProbeSpec, StartSpec } from '../executors/adapter.ts'
 import { DsBindingError, type DsHost } from '../executors/ds.ts'
-import type { ModelOptions } from '../model-settings.ts'
 import { classifyDshTool, policyAuditDetail, type PolicyDecision } from '../permissions/policy.ts'
 import type { Ticket, TicketStore } from '../store/db.ts'
-import { checkToolVerdict, reviewToolCall, type ToolJudge, type ToolReviewer } from './judge.ts'
+import { checkToolVerdict, reviewToolCall, type ToolJudge } from './judge.ts'
+import type { ModelOptions } from './model-settings.ts'
 import { modelSelectionSeed, toModelSelection, type ModelSeed } from './model-selection.ts'
 import { redact } from './redact.ts'
 import { service } from './service.ts'
@@ -30,9 +30,9 @@ export interface AgentPresets {
   readDocument?(id: string): Promise<{ content: string }>
 }
 
-export interface WorkspaceRegistry {
+interface WorkspaceRegistry {
   readonly archivedSessionIds: readonly Agent['id'][]
-  archiveSession(id: Agent['id'], options?: { stopActivity?: boolean }): Promise<void>
+  archiveSession(id: Agent['id']): Promise<void>
   unarchiveSession(id: Agent['id']): Promise<void>
   list(): readonly { path: string; title: string; setTitle(title: string): Promise<void> }[]
 }
@@ -147,7 +147,6 @@ export class DshHost implements DsHost {
     private readonly modelSeed?: ModelSeed,
     private readonly audit?: TicketStore['appendAudit'],
     private readonly judge?: ToolJudge,
-    private readonly reviewer?: ToolReviewer,
     private readonly isUnresolvedRun?: (runId: string) => boolean,
   ) {}
 
@@ -275,7 +274,7 @@ export class DshHost implements DsHost {
       const request = {
         ticketId, tool: name, command: result.command, path: result.path, cwd: result.commandCwd ?? workingDirectory, signal,
       }
-      const reviewed = await reviewToolCall(this.judge, this.reviewer, request, cwd, 'tool_call', this.audit)
+      const reviewed = await reviewToolCall(this.judge, request, cwd, 'tool_call', this.audit)
       if (signal.aborted) return { kind: 'cancel' }
       const verdict = checkToolVerdict(this.judge, reviewed, request, this.audit)
       return verdict.decision === 'allow' ? next() : { kind: 'deny', reason: verdict.reason }

@@ -1,7 +1,5 @@
 import Schema from '@deepseek-ai/schemastery'
-import type { AgentKind } from './executors/adapter.ts'
-import { unavailablePolicies } from './judge-settings.ts'
-import { reasoningEfforts } from './model-settings.ts'
+import { reasoningEfforts, unavailablePolicies, type AgentKind } from './contracts.ts'
 
 export const defaultPools = { codex: 2, agy: 2, ds: 2 }
 // Apply executor defaults at runtime so an omitted model stays distinguishable from a configured one.
@@ -102,6 +100,9 @@ export const Config = Schema.object({
     cacheTtlMs: Schema.natural().default(600_000),
     onUnavailable: Schema.union(unavailablePolicies).default('deny'),
     l3: Schema.object({
+      // Omitted routes inherit the effective L2 settings without changing legacy profile hashes.
+      provider: Schema.string().min(1),
+      model: Schema.string().min(1),
       enabled: Schema.boolean().default(true),
       timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(15_000),
     }).default({}),

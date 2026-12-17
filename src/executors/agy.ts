@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { checkToolVerdict, reviewToolCall, type ToolJudge, type ToolReviewer } from '../app/judge.ts'
+import { checkToolVerdict, reviewToolCall, type ToolJudge } from '../app/judge.ts'
 import { redact } from '../app/redact.ts'
 import { classify, policyAuditDetail, type ToolCall } from '../permissions/policy.ts'
 import { describeInvalidReport, parseFinalReport, parseReport } from '../reports/parse.ts'
@@ -78,7 +78,6 @@ export class AgyAdapter implements AgentAdapter {
     private readonly store: Pick<TicketStore, 'appendAudit'>,
     private readonly transport: (cwd: string) => AcpTransport = spawnAcp,
     private readonly judge?: ToolJudge,
-    private readonly reviewer?: ToolReviewer,
     private readonly guard?: GuardProbe,
   ) {}
 
@@ -92,7 +91,7 @@ export class AgyAdapter implements AgentAdapter {
 
   private async run(spec: StartSpec, resumeId?: string): Promise<RunHandle> {
     const { cwd, ticketId, signal, timeoutMs } = spec
-    const { judge, reviewer, store } = this
+    const { judge, store } = this
     const abortReason = () => signal.reason instanceof ProcessStop
       ? signal.reason : new ProcessStop('cancelled', 'Cancelled')
     if (signal.aborted) {
@@ -201,7 +200,7 @@ export class AgyAdapter implements AgentAdapter {
           cwd: policy.commandCwd ?? cwd, signal: permissionLifetime.signal,
         }
         const audit = store.appendAudit.bind(store)
-        const reviewed = await reviewToolCall(judge, reviewer, request, cwd, 'request_permission', audit)
+        const reviewed = await reviewToolCall(judge, request, cwd, 'request_permission', audit)
         const verdict = checkToolVerdict(judge, reviewed, request, audit)
         decision = verdict.decision
         reason = verdict.reason

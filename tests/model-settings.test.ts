@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { collectModelSuggestions, resolveExecutionConfig } from '../src/app/model-settings.ts'
 import { executionConfigFields, modelDraftConflict, modelEfforts, parseModelDraft, parseSessionModelDraft, retryPreview } from '../src/client/model-settings.ts'
 import { Config } from '../src/deployment.ts'
-import { reasoningEfforts, type CatalogModel } from '../src/model-settings.ts'
+import { reasoningEfforts, type CatalogModel } from '../src/contracts.ts'
 
 it('previews the inherited source of each cleared ticket field independently', () => {
   const inherited = resolveExecutionConfig('ds', {}, { effort: 'low' }, { model: 'session' })

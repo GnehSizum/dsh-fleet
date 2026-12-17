@@ -1,8 +1,8 @@
 import { z } from 'zod'
 import { fallbackModels } from '../deployment.ts'
-import type { AgentKind } from '../executors/adapter.ts'
-import { executorKinds, maxModelLength, reasoningEfforts, type ExecutionConfig, type ModelOptions,
-  type ModelOverrides, type ModelSettingsUpdate, type ModelSuggestions, type ReasoningEffort } from '../model-settings.ts'
+import {
+  executorKinds, maxModelLength, reasoningEfforts, type AgentKind, type ModelCatalog, type ModelCatalogStatus, type ReasoningEffort,
+} from '../contracts.ts'
 
 export const modelNameSchema = z.string().min(1).max(maxModelLength).regex(/\S/, 'Model must contain nonblank text')
 export const effortSchema = z.enum(reasoningEfforts)
@@ -31,6 +31,38 @@ export const modelSettingsUpdateSchema = z.strictObject({
 })
 export const sessionIdSchema = z.string().min(1).max(128).regex(/^[\p{L}\p{N}._-]+$/u).refine((id) => id !== '.' && id !== '..')
 export const sessionModelSettingsUpdateSchema = modelSettingsUpdateSchema.extend({ session: sessionIdSchema })
+
+export type ModelOptions = z.output<typeof reasoning>
+export type ModelOverrides = z.output<typeof savedModelOverridesSchema>
+export type ModelSettings = z.output<typeof savedModelsSchema>
+export type ModelSettingsUpdate = z.output<typeof modelSettingsUpdateSchema>
+export type SessionModelSettingsUpdate = z.output<typeof sessionModelSettingsUpdateSchema>
+type ReasoningDefaults = { model: string | null; effort: ReasoningEffort }
+export type ModelDefaults = { codex: ReasoningDefaults; agy: { model: string | null }; ds: ReasoningDefaults }
+export type ModelSuggestions = Record<AgentKind, string[]>
+
+export type ModelSource = 'ticket' | 'session' | 'panel' | 'config'
+export interface ExecutionConfig {
+  model: string | null
+  effort: ReasoningEffort | null
+  modelSource: ModelSource | null
+  effortSource: ModelSource | null
+}
+
+export interface ModelSettingsView {
+  settings: ModelSettings
+  defaults: ModelDefaults
+  effective: Record<AgentKind, ExecutionConfig>
+  suggestions: ModelSuggestions
+  catalog: ModelCatalog
+  catalogStatus: ModelCatalogStatus
+  revision: number
+}
+
+export interface SessionModelSettingsView extends Omit<ModelSettingsView, 'settings'> {
+  settings: ModelOverrides
+  panel: ModelOverrides
+}
 
 export function updateModelGroups(before: ModelOverrides, changes: ModelSettingsUpdate): ModelOverrides {
   const after = { ...before }

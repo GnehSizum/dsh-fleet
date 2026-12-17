@@ -4,7 +4,7 @@ import { describeInvalidReport, parseFinalReport } from '../reports/parse.ts'
 import { failure, type AgentAdapter, type ProbeDetails, type ProbeSpec, type RunProbe, type RunHandle, type RunResult, type StartSpec } from './adapter.ts'
 import { failureFromStop } from './errors.ts'
 import { ProcessStop } from './process.ts'
-import type { ModelOptions } from '../model-settings.ts'
+import type { ModelOptions } from '../app/model-settings.ts'
 
 export class DsBindingError extends Error {
   constructor() {

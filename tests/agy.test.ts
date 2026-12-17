@@ -2,10 +2,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Judge, type ToolJudge, type ToolReviewer } from '../src/app/judge.ts'
+import { Judge, type ToolJudge } from '../src/app/judge.ts'
 import { Scheduler, type AdapterDefaults } from '../src/app/scheduler.ts'
 import { Config } from '../src/deployment.ts'
-import { failure, type AgentAdapter, type AgentEvent, type AgentKind, type RunResult } from '../src/executors/adapter.ts'
+import type { AgentKind } from '../src/contracts.ts'
+import { failure, type AgentAdapter, type AgentEvent, type RunResult } from '../src/executors/adapter.ts'
 import { AgyAdapter } from '../src/executors/agy.ts'
 import { TicketStore, type Ticket } from '../src/store/db.ts'
 import { tempDir } from './support.ts'
@@ -248,16 +249,17 @@ it.each([
   const toolCall = { toolCallId: 'grey', name: 'run_command', kind: 'execute', args: { CommandLine: command } }
   const reviewing = Promise.withResolvers<void>()
   const verdict = Promise.withResolvers<void>()
+  let calls = 0
   const stream = vi.fn<Context['llm']['stream']>(async function* () {
+    const verdictData = ++calls === 1 ? { decision: judgeDecision, reason: 'Reviewed' } : { decision, reason: 'L3 reviewed' }
     reviewing.resolve()
     await verdict.promise
-    yield { type: 'text-delta', index: 0, text: JSON.stringify({ decision: judgeDecision, reason: 'Reviewed' }) }
+    yield { type: 'text-delta', index: 0, text: JSON.stringify(verdictData) }
     yield { type: 'finish', reason: { kind: 'stop' } }
   })
   const llm = { resolveCallConfig: async (config: unknown) => config, stream }
   const ctx = { get: () => llm } as unknown as Context
   const judge = new Judge(ctx, Config({ stateDir: dir }).judge, store.appendAudit.bind(store))
-  const reviewer = { review: vi.fn<ToolReviewer['review']>().mockResolvedValue({ decision, reason: 'L3 reviewed' }) }
   let promptId: string | number | undefined
   const server = new MockAcpServer((frame, mock) => {
     if (frame.method === 'session/prompt') {
@@ -268,18 +270,17 @@ it.each([
     }
   })
   const target = ticket('grey-permission')
-  const pending = schedule(new AgyAdapter(store, () => server.transport, judge, reviewer)).enqueue(target)
+  const pending = schedule(new AgyAdapter(store, () => server.transport, judge)).enqueue(target)
   await reviewing.promise
   expect(server.frames.some(({ id }) => id === 'grey-req')).toBe(false)
   verdict.resolve()
   expect(await pending).toMatchObject({ ok: true, report })
-  expect(stream).toHaveBeenCalledOnce()
+  expect(stream).toHaveBeenCalledTimes(judgeDecision === 'escalate' ? 2 : 1)
   if (judgeDecision === 'escalate') {
-    expect(reviewer.review).toHaveBeenCalledExactlyOnceWith({
-      ticketId: target.id, tool: 'run_command', command, path: undefined, cwd: dir, signal: expect.any(AbortSignal), revision: 0,
-    }, dir, 'request_permission')
-  } else {
-    expect(reviewer.review).not.toHaveBeenCalled()
+    expect(stream.mock.calls[1][0].messages).toEqual(stream.mock.calls[0][0].messages)
+    const l3 = store.listAudit(target.id, 100).find(({ actor }) => actor === 'l3')!
+    expect(l3.action).toBe('request_permission')
+    expect(JSON.parse(l3.detail)).toMatchObject({ rule: 'l3', tier: 'L3', revision: 0, decision, tool: 'run_command' })
   }
   expect(server.frames.find(({ id }) => id === 'grey-req')?.result).toEqual({
     outcome: { outcome: 'selected', optionId: decision },
@@ -468,24 +469,16 @@ it.each(['L2', 'L3'] as const)('rejects a stale %s allow through ACP request_per
   const currentRevision = () => store.getVersionedSetting('fleet.judge').revision
   const judge: ToolJudge = {
     currentRevision,
-    async review() {
+    async review(_request, _worktree, _action, stage = 'L2') {
       const revision = currentRevision()
-      if (tier === 'L2') {
+      if (stage === tier) {
         waiting.resolve()
         await release.promise
       }
-      return { decision: tier === 'L2' ? 'allow' : 'escalate', reason: 'Reviewed', cached: false, revision }
+      return { decision: stage === tier ? 'allow' : 'escalate', reason: 'Reviewed', cached: false, revision }
     },
   }
-  const reviewer: ToolReviewer = {
-    async review(request) {
-      expect(request.revision).toBe(0)
-      waiting.resolve()
-      await release.promise
-      return { decision: 'allow', reason: 'Reviewed' }
-    },
-  }
-  const pending = schedule(new AgyAdapter(store, () => server.transport, judge, reviewer)).enqueue(target)
+  const pending = schedule(new AgyAdapter(store, () => server.transport, judge)).enqueue(target)
   await waiting.promise
   expect(executed).not.toHaveBeenCalled()
   store.updateVersionedSetting('fleet.judge', () => ({
@@ -564,7 +557,7 @@ it('denies nested orchestration tools at L0 and stops the turn on a tool notific
 
 it('fails closed when the Antigravity ACP capability guard is unavailable', async () => {
   const transport = vi.fn(() => { throw new Error('transport must not start') })
-  const adapter = new AgyAdapter(store, transport, undefined, undefined, {
+  const adapter = new AgyAdapter(store, transport, undefined, {
     ensure: async () => ({ ok: false, code: 'nested_guard_unavailable', message: 'ACP unavailable' }),
   })
   const result = await schedule(adapter).enqueue(ticket('agy-guard'))

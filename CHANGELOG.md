@@ -26,6 +26,8 @@
 
 ### Changed
 
+- L3 权限复核改由 Judge 直接发起无工具的单轮调用，停止创建、复用和归档专用 DSH 会话。旧配置继续使用 `judge.l3.enabled` 和 `judge.l3.timeoutMs`，路由从宿主默认会话模型改为继承生效的 L2 配置，可在 `judge.l3` 中单独指定 `provider` 和 `model`。复核失败或设置过期时拒绝执行。
+- 工具和 HTTP 共用输入校验。`fleet_answer` 在裁剪 ID 前检查 128 KiB 请求体上限，保留答案原文。客户端与宿主共用设置、额度和健康状态类型，默认十个工具及接口响应格式保持不变。
 - 自动 `codex` → `agy` 交接默认关闭。显式设置 `fallback.enabled: true` 可沿用原交接条件。旧配置字段、同执行器续跑和瞬态重试保持兼容。
 - 单票 Gate 0 默认通过 Linux Bubblewrap 只读、断网执行，隔离不可用即报错。宿主可为可信仓库显式选择 `verification.isolation: host`，结果标记为 `unisolated`。缓存和证据按隔离等级区分，旧记录不补标。团队集成始终隔离，Gate 1 生产验收规则不变。
 - M2.5-B 在全部五类变更的 Verifier 输入中省略通过项输出，公开测试用 `acceptanceCheckId` 引用相同的通过详情。保留未通过项诊断、完整取证和原有门禁。

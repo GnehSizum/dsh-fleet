@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { Changes } from '../changes.ts'
-import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
-import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
+import { maxBatchReadSize, type AgentKind } from '../contracts.ts'
+import type { DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { contextSchema, renderContext, type ContextPack } from '../app/context.ts'
 import type { HostTest, VerificationMode } from '../app/verification.ts'
 import type { ReviewPolicy, ReviewModels } from '../app/model-identity.ts'
@@ -12,12 +12,12 @@ import {
 } from '../app/review.ts'
 import { redact, redactDetail, redactedJson } from '../app/redact.ts'
 import type { FailureCategory } from '../executors/errors.ts'
-import type { DeliveryHealth } from '../health.ts'
-import type { RetryModel } from '../app/model-settings.ts'
+import type { DeliveryHealth } from '../app/health.ts'
+import type { ExecutionConfig, ModelOptions, RetryModel } from '../app/model-settings.ts'
 import type { ApprovalReceipt } from '../team/plan.ts'
 import type { PromptMetadata } from '../app/prompt.ts'
 import { reportSchema, type Report, type Usage } from '../reports/schema.ts'
-import { maxBatchReadSize, type AppendInputRequest, type CancelRequest, type ExpectedRun, type RetryRequest } from '../ticket-input.ts'
+import type { AnswerRequest, AppendInputRequest, CancelRequest, ExpectedRun, RetryRequest } from '../app/requests.ts'
 import { pathLeaseScopes, pathsConflict } from '../worktree/path-leases.ts'
 import { insertCost, summarizeCost, tokens, type CostEvent, type CostFilter, type TokenSummary } from './cost.ts'
 import { migrateDatabase } from './schema.ts'
@@ -128,12 +128,6 @@ export interface PendingAttention {
   attentionId: string
   question: string
   options?: string[]
-}
-
-export interface AnswerRequest {
-  attentionId: string
-  requestId: string
-  answer: string
 }
 
 export type AnswerResult =
@@ -1171,7 +1165,7 @@ export class TicketStore {
       ORDER BY attention.generation DESC LIMIT 1`).get(runId) as { question: string; answer: string } | undefined
   }
 
-  retryTicket(ticketId: string, request: RetryRequest & { overrides?: RetryModel },
+  retryTicket(ticketId: string, request: RetryRequest,
     validate?: (ticket: Ticket, overrides: RetryModel) => string | undefined): ContinuationResult {
     return this.write(() => this.continueTicket(ticketId, request, 'retry', undefined, request.overrides, validate))
   }

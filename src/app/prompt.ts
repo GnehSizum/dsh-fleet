@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { renderContext, type ContextPack } from './context.ts'
 import packageInfo from '../../package.json' with { type: 'json' }
 import type { TicketMode } from '../executors/adapter.ts'
-import { promptSections, type PromptSection, type PromptSettings } from '../prompt-settings.ts'
+import { promptSections, type PromptSection } from '../contracts.ts'
+import type { PromptSettings } from './prompt-settings.ts'
 
 export const defaultSections = {
   boundary: '只允许修改 {cwd}。不 push、不 merge、不安装全局依赖、不读取或输出凭据、不改任务无关文件。',

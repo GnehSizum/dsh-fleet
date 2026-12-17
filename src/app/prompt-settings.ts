@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { maxPromptSectionLength } from '../prompt-settings.ts'
+import { maxPromptSectionLength, type PromptSection } from '../contracts.ts'
 
 const text = z.string().max(maxPromptSectionLength)
 const override = z.strictObject({
@@ -16,3 +16,18 @@ export const promptResetSchema = z.strictObject({ expectedRevision: revision.opt
 export const promptUpdateSchema = promptResetSchema.extend({
   boundary: override.nullish(), verification: override.nullish(), teamNotes: text.nullish(),
 })
+
+export type PromptSettings = z.output<typeof savedPromptSchema>
+export type PromptOverride = z.output<typeof override>
+export type PromptSettingsUpdate = z.output<typeof promptUpdateSchema>
+
+export interface PromptSettingsView {
+  settings: PromptSettings
+  defaults: Record<PromptSection | 'teamNotes', string>
+  defaultVersions: Record<PromptSection, string>
+  from: 'settings' | 'defaults'
+}
+
+export type PromptSettingsConflict =
+  | { error: 'stale_base'; defaultVersion: string }
+  | { error: 'revision_conflict'; revision: number }

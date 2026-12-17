@@ -1,4 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { rm } from 'node:fs/promises'
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
@@ -9,10 +11,11 @@ import { fleetRoute } from '../src/app/http.ts'
 import { createModelCatalog } from '../src/app/model-catalog.ts'
 import { defaultSections, defaultVersions } from '../src/app/prompt.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
-import type { FleetHealth } from '../src/health.ts'
+import { attachTools } from '../src/app/tools.ts'
+import type { FleetHealth } from '../src/app/health.ts'
 import { Config } from '../src/index.ts'
-import type { JudgeSettings, JudgeSettingsView } from '../src/judge-settings.ts'
-import type { FleetQuota } from '../src/quota.ts'
+import type { JudgeSettings, JudgeSettingsView } from '../src/app/judge-settings.ts'
+import type { FleetQuota } from '../src/app/quota.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { tempDir } from './support.ts'
 
@@ -505,6 +508,45 @@ it('posts an answer, preserves the supplied text and maps stale and unknown atte
   expect((await call(url, { ...post, body: JSON.stringify({ answer: 'Yes' }) })).status).toBe(400)
   expect((await call(url)).status).toBe(404)
   expect(fleet.answer).toHaveBeenCalledTimes(3)
+})
+
+it('applies identical answer fields and UTF-8 body limits through HTTP and fleet_answer', async () => {
+  const { fleet, call } = fixture()
+  const tools = new Map<string, ToolDefinition>()
+  const agent = {
+    id: 'root', session: { header: { id: 'root' } },
+    ctx: { tools: { register(tool: ToolDefinition) {
+      tools.set(tool.name, tool)
+      return () => tools.delete(tool.name)
+    } } },
+  } as unknown as Agent
+  const detach = attachTools(agent, fleet as unknown as FleetRuntime)
+  try {
+    const ticketId = 'ticket-a'
+    const base = { attentionId: 'question', requestId: 'request', answer: ' 界\n' }
+    const result = { ticketId, attentionId: base.attentionId, requestId: base.requestId, generation: 2 }
+    fleet.answer.mockReturnValue({ status: 200, result })
+    const limit = base.answer + 'x'.repeat(128 * 1024 - Buffer.byteLength(JSON.stringify(base)))
+    const execution = { signal: new AbortController().signal } as ToolRunContext
+    async function submit(body: object, status: number) {
+      const http = await call(`${prefix}/${ticketId}/answer`, { method: 'POST', body: JSON.stringify(body) })
+      const tool = await tools.get('fleet_answer')!.execute({ ticketId, ...body }, execution)
+      expect(http.status).toBe(status)
+      expect(tool).toMatchObject({ status })
+    }
+    await submit({ ...base, attentionId: ' question ', requestId: ' request ' }, 200)
+    expect(fleet.answer.mock.calls).toEqual([[ticketId, base], [ticketId, base, agent]])
+    await submit({ ...base, answer: limit }, 200)
+    for (const invalid of [
+      { answer: limit + 'x' }, { answer: '  ' }, { requestId: '' }, { global: true },
+      { answer: limit, requestId: ' ' + base.requestId }, { answer: limit, attentionId: base.attentionId + ' ' },
+    ]) {
+      await submit({ ...base, ...invalid }, 400)
+    }
+    expect(fleet.answer).toHaveBeenCalledTimes(4)
+  } finally {
+    detach()
+  }
 })
 
 it('requires a same-origin POST with an explicit boolean to acknowledge one failed ticket', async () => {

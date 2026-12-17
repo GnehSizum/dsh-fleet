@@ -1,6 +1,27 @@
 import { execFile } from 'node:child_process'
 import { promisify, stripVTControlCharacters } from 'node:util'
-import { queueBacklogMs, type DeliveryHealth, type ExecutorHealth, type FleetHealth } from '../health.ts'
+import { queueBacklogMs, type AgentKind } from '../contracts.ts'
+
+export interface ExecutorHealth {
+  available: boolean
+  version?: string
+  reason?: 'not_found' | 'timeout' | 'probe_failed' | 'session_controller_missing'
+}
+
+export interface DeliveryHealth {
+  pendingDeliveries: number
+  stuckDeliveries: number
+  droppedDeliveries: number
+}
+
+export interface FleetHealth extends Partial<DeliveryHealth> {
+  status: 'ok' | 'degraded'
+  checkedAt: number
+  executors: Record<AgentKind, ExecutorHealth>
+  circuit: Record<AgentKind, { open: boolean; until?: number }>
+  queue: { queued: number; oldestWaitMs: number | null }
+  lastFailure?: { ticketId: string; title: string; summary: string; at: number }
+}
 
 const probeTimeoutMs = 2_000
 const probeCacheMs = 60_000

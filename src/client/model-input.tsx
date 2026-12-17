@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { maxModelLength, type CatalogModel } from '../model-settings.ts'
+import { maxModelLength, type CatalogModel } from '../contracts.ts'
 import { isComposing } from './control.ts'
 
 export function filterModelOptions(catalog: readonly CatalogModel[] | undefined, suggestions: readonly string[], query: string) {

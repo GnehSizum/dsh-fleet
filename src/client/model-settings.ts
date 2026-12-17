@@ -1,14 +1,13 @@
-import type { AgentKind } from '../executors/adapter.ts'
+import type { ExecutionConfig, ModelOptions, ModelSettingsUpdate, ModelSource, RetryModel } from '../app/model-settings.ts'
 import {
   catalogEfforts, executorKinds, maxModelLength, modelEffortConflict, reasoningEfforts,
-  type CatalogModel, type ExecutionConfig, type ModelOptions, type ModelSettingsUpdate,
-  type ModelSource, type ReasoningEffort,
-} from '../model-settings.ts'
+  type AgentKind, type CatalogModel, type ReasoningEffort,
+} from '../contracts.ts'
 
 export interface ModelDraft { model?: string; effort?: string }
 export interface ModelParent { model: string | null; effort?: string | null }
 
-export function retryPreview(inherited: ExecutionConfig, overrides: { model: string | null; effort?: ReasoningEffort | null }): ExecutionConfig {
+export function retryPreview(inherited: ExecutionConfig, overrides: RetryModel): ExecutionConfig {
   return {
     model: overrides.model ?? inherited.model, modelSource: overrides.model ? 'ticket' : inherited.modelSource,
     effort: overrides.effort ?? inherited.effort, effortSource: overrides.effort ? 'ticket' : inherited.effortSource,

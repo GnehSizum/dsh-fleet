@@ -2,14 +2,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { projectToolSchema, type PreToolDecision, type ToolDefinition, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { isJsonValue } from '@deepseek-ai/dsh-util-values'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { defaultVersions, planTemplateVersion, recoveryNote, reportContract, templateVersion } from '../src/app/prompt.ts'
-import { reviewerSessionId } from '../src/app/reviewer.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
-import type { CatalogSourceStatus, ModelCatalog } from '../src/model-settings.ts'
+import type { CatalogSourceStatus, ModelCatalog } from '../src/contracts.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
 import { attachTools } from '../src/app/tools.ts'
 import type { Subagents } from '../src/app/verifier.ts'
@@ -162,7 +161,6 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
   const cwd = join(dir, 'worktree')
   const worker = hostAgent(undefined, 'fleet-worker', cwd)
   const replacement = hostAgent(undefined, 'fleet-worker', cwd)
-  const review = hostAgent(undefined, reviewerSessionId, join(dir, 'review'))
   const headless = hostAgent(undefined, 'headless-child', cwd, 'subagent')
   const orphan = hostAgent(undefined, 'orphan')
   orphan.agent.session.header = undefined
@@ -172,7 +170,7 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
   const listeners = new Map<string, (payload: { agent: typeof worker.agent }) => void>()
   let close: (() => Promise<void>) | undefined
   const ctx = {
-    agents: { list: () => [worker.agent, review.agent, headless.agent, orphan.agent, nonDsWorker.agent, unbound.agent] },
+    agents: { list: () => [worker.agent, headless.agent, orphan.agent, nonDsWorker.agent, unbound.agent] },
     on: (name: string, handler: (payload: { agent: typeof worker.agent }) => void) => listeners.set(name, handler),
     effect: (setup: () => () => Promise<void>) => { close = setup() },
     logger,
@@ -188,9 +186,6 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
     await apply(ctx, Config({ stateDir: dir }))
     expect(worker.hooks.size).toBe(1)
     expect(worker.tools.size).toBe(0)
-    expect(review.hooks.size).toBe(1)
-    expect(review.agent.ctx.tools.restrict).toHaveBeenCalledExactlyOnceWith({ allow: [] })
-    expect(review.tools.size).toBe(0)
     expect(headless.tools.size).toBe(0)
     expect(orphan.tools.size).toBe(0)
     expect(nonDsWorker.tools.size).toBe(0)
@@ -233,20 +228,10 @@ it('applies judge changes to an attached DS worker, persists partial overrides a
       yield { type: 'finish', reason: { kind: 'stop' } }
     }),
   }
-  const messages: unknown[] = []
-  const reviewer = {
-    id: reviewerSessionId, status: 'idle',
-    ctx: { tools: { restrict() {} }, on() {} },
-    session: { header: { cwd: join(dir, 'review') }, deriveMessages: () => messages },
-    followup(message: Parameters<Agent['followup']>[0]) {
-      messages.push(message, { role: 'assistant', content: [{ type: 'text', text: '{"decision":"allow","reason":"Safe shell call"}' }] })
-    },
-    async whenIdle() {},
-  }
   const services = {
     llm,
-    sessionController: { resolveAgent: vi.fn(async () => ({ agent: reviewer })) },
-    workspaceRegistry: { archivedSessionIds: [], async archiveSession() {} },
+    sessionController: { create: vi.fn(), resolveAgent: vi.fn() },
+    workspaceRegistry: { archiveSession: vi.fn(), unarchiveSession: vi.fn() },
   }
   let close: (() => Promise<void>) | undefined
   const ctx = {
@@ -267,7 +252,8 @@ it('applies judge changes to an attached DS worker, persists partial overrides a
       store.close()
     }
 
-    const first = new FleetRuntime(ctx, Config({ stateDir: dir }))
+    const l3 = { provider: 'independent', model: 'second-model' }
+    const first = new FleetRuntime(ctx, Config({ stateDir: dir, judge: { l3 } }))
     first.mount()
     const { defaults } = first.judgeSettings()
     expect(first.judgeSettings()).toEqual({ settings: defaults, defaults, from: 'defaults' })
@@ -293,7 +279,12 @@ it('applies judge changes to an attached DS worker, persists partial overrides a
     expect(services.sessionController.resolveAgent).not.toHaveBeenCalled()
     first.updateJudgeSettings({ l3Enabled: true, l3TimeoutMs: 2_000 })
     await expect(call()).resolves.toEqual({ kind: 'allow' })
-    expect(services.sessionController.resolveAgent).toHaveBeenCalledExactlyOnceWith(reviewerSessionId)
+    expect(llm.resolveCallConfig).toHaveBeenLastCalledWith({ ...l3, maxTokens: 512 }, expect.any(AbortSignal))
+    expect(services.sessionController.create).not.toHaveBeenCalled()
+    expect(services.sessionController.resolveAgent).not.toHaveBeenCalled()
+    expect(services.workspaceRegistry.archiveSession).not.toHaveBeenCalled()
+    expect(services.workspaceRegistry.unarchiveSession).not.toHaveBeenCalled()
+    expect(await readdir(dir)).not.toContain('review')
     const routeAudit = first.detail('worker')!.audit
     expect(JSON.parse(routeAudit.find(({ actor }) => actor === 'judge')!.detail))
       .toMatchObject({ decision: 'escalate', error: 'unavailable' })
@@ -302,7 +293,7 @@ it('applies judge changes to an attached DS worker, persists partial overrides a
 
     await close?.()
     close = undefined
-    const reopened = new FleetRuntime(ctx, Config({ stateDir: dir, judge: { cacheTtlMs: 0 } }))
+    const reopened = new FleetRuntime(ctx, Config({ stateDir: dir, judge: { cacheTtlMs: 0, l3 } }))
     reopened.mount()
     const newDefaults = { ...defaults, cacheTtlMs: 0 }
     const reloaded = { ...saved, cacheTtlMs: 0 }
@@ -347,6 +338,9 @@ it('validates the required state directory and applies plugin defaults', () => {
       timeoutMs: 3_000, cacheTtlMs: 600_000, onUnavailable: 'deny', l3: { enabled: true, timeoutMs: 15_000 } },
     fallback: { enabled: false, from: 'codex', to: 'agy' },
   })
+  const legacy = Config({ stateDir: '/fleet', judge: { l3: { enabled: false, timeoutMs: 2500 } } })
+  expect(JSON.stringify(legacy.judge.l3)).toBe('{"enabled":false,"timeoutMs":2500}')
+  expect(JSON.stringify(Config({ stateDir: '/fleet' }).judge.l3)).toBe('{"enabled":true,"timeoutMs":15000}')
   expect(Config({ stateDir: '/fleet', maxConcurrent: 1, pools: { agy: 1 } })).toMatchObject({
     maxConcurrent: 1, pools: { codex: 2, agy: 1, ds: 2 },
   })
@@ -1413,35 +1407,21 @@ it.each(['L2', 'L3'] as const)('refuses to call DS next after settings change du
   const worker = hostAgent(undefined, 'fleet-worker', cwd)
   const waiting = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  const messages: unknown[] = []
-  const allow = '{"decision":"allow","reason":"Reviewed"}'
-  const reviewer = {
-    id: reviewerSessionId, status: 'idle',
-    ctx: { tools: { restrict() {} }, on() {} },
-    session: { header: { cwd: join(dir, 'review') }, deriveMessages: () => messages },
-    followup(message: Parameters<Agent['followup']>[0]) {
-      messages.push(message, { role: 'assistant', content: [{ type: 'text', text: allow }] })
-    },
-    async whenIdle() {
-      waiting.resolve()
-      await release.promise
-    },
-  }
+  let calls = 0
   const services = {
     llm: {
       resolveCallConfig: vi.fn<Context['llm']['resolveCallConfig']>(async config => config),
       stream: vi.fn<Context['llm']['stream']>(async function* () {
-        if (tier === 'L2') {
+        const stage = ++calls === 1 ? 'L2' : 'L3'
+        if (tier === stage) {
           waiting.resolve()
           await release.promise
         }
-        const text = tier === 'L2' ? allow : '{"decision":"escalate","reason":"Needs L3"}'
+        const text = tier === stage ? '{"decision":"allow","reason":"Reviewed"}' : '{"decision":"escalate","reason":"Needs L3"}'
         yield { type: 'text-delta', index: 0, text }
         yield { type: 'finish', reason: { kind: 'stop' } }
       }),
     },
-    sessionController: { resolveAgent: async () => ({ agent: reviewer }) },
-    workspaceRegistry: { archivedSessionIds: [], async archiveSession() {} },
   }
   const shutdown: (() => Promise<void>)[] = []
   function context(agents: unknown[]): Context {
@@ -1478,12 +1458,15 @@ it.each(['L2', 'L3'] as const)('refuses to call DS next after settings change du
     await expect(pending).resolves.toEqual({ kind: 'deny', reason: 'Judge settings changed during review' })
     expect(next).not.toHaveBeenCalled()
     await expect(call()).resolves.toEqual({ kind: 'deny', reason: 'Model judge disabled' })
-    expect(services.llm.stream).toHaveBeenCalledOnce()
+    expect(services.llm.stream).toHaveBeenCalledTimes(tier === 'L2' ? 1 : 2)
     expect(next).not.toHaveBeenCalled()
     const audit = execution.detail('worker')!.audit
     expect(audit).toContainEqual(expect.objectContaining({ actor: 'judge', revision: 'unknown' }))
-    expect(JSON.parse(audit.find(({ action }) => action === 'stale_verdict')!.detail)).toMatchObject({
-      revision: 0, currentRevision: 1, tier, reasonCode: 'stale_verdict',
+    const stale = audit.find(({ action }) => action === 'stale_verdict')!
+    const rule = tier === 'L2' ? 'judge' : 'l3'
+    expect(stale.actor).toBe(rule)
+    expect(JSON.parse(stale.detail)).toMatchObject({
+      rule, revision: 0, currentRevision: 1, tier, reasonCode: 'stale_verdict',
     })
     execution.updateJudgeSettings({ cacheTtlMs: 0 })
     expect(panel.judgeSettings().settings).toMatchObject({ enabled: false, cacheTtlMs: 0 })

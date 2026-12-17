@@ -11,27 +11,24 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSy
 import type { FleetControlUpdate } from '../app/control.ts'
 import type { ExternalRuns } from '../app/external-runs.ts'
 import type { ReviewSummary } from '../app/review.ts'
-import type { RetryModel } from '../app/model-settings.ts'
+import type { FleetHealth } from '../app/health.ts'
+import type { JudgeSettings, JudgeSettingsUpdate, JudgeSettingsView } from '../app/judge-settings.ts'
+import type {
+  ExecutionConfig, ModelOptions, ModelSettingsUpdate, ModelSettingsView, RetryModel, SessionModelSettingsUpdate, SessionModelSettingsView,
+} from '../app/model-settings.ts'
+import type { PromptSettingsUpdate, PromptSettingsView } from '../app/prompt-settings.ts'
+import type { FleetQuota } from '../app/quota.ts'
+import type { AnswerRequest, AppendInputRequest, RetryRequest } from '../app/requests.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 import type { TraceEvent } from '../app/trace.ts'
-import type { FleetHealth } from '../health.ts'
-import type { FleetQuota } from '../quota.ts'
-import type { AgentKind } from '../executors/adapter.ts'
 import {
-  judgeRouteNameMaxLength, judgeTimeLimits, unavailablePolicies,
-  type JudgeSettings, type JudgeSettingsUpdate, type JudgeSettingsView,
-} from '../judge-settings.ts'
-import { maxPromptSectionLength, promptSections, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
-import {
-  catalogEfforts, executorKinds, maxModelLength, type CatalogModel, type CatalogSourceStatus, type ExecutionConfig,
-  type ModelOptions, type ModelSettingsUpdate,
-  type ModelSettingsView, type SessionModelSettingsUpdate, type SessionModelSettingsView,
-} from '../model-settings.ts'
-import type { AnswerRequest, PendingAttention, TicketStage, TicketState } from '../store/db.ts'
-import { maxInputLength, type AppendInputRequest, type RetryRequest } from '../ticket-input.ts'
+  catalogEfforts, executorKinds, judgeRouteNameMaxLength, judgeTimeLimits, maxInputLength, maxModelLength,
+  maxPromptSectionLength, promptSections, unavailablePolicies, type AgentKind, type CatalogModel, type CatalogSourceStatus,
+} from '../contracts.ts'
+import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
 import {
   adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
-  initialTicketFilters, isComposing, kinds, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
+  initialTicketFilters, isComposing, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
   orderedFindings, pruneSelection, shouldSubmitAnswer, ticketError, ticketOutcome, togglePage, toggleTicket, type TicketAction,
   type LimitDraft, type PanelTab, type TicketFilters, type TicketFilterState,
 } from './control.ts'
@@ -378,7 +375,7 @@ type T = TranslateNS<typeof ns>
 type TicketList = ReturnType<FleetRuntime['status']>
 type TicketRow = TicketList['tickets'][number]
 type TicketDetailData = NonNullable<ReturnType<FleetRuntime['detail']>>
-type TicketActionBody = AnswerRequest | (RetryRequest & { overrides?: RetryModel }) | AppendInputRequest |
+type TicketActionBody = AnswerRequest | RetryRequest | AppendInputRequest |
   { reportId: string } | { runKey: string } | { acknowledged: boolean }
 type ControlView = ReturnType<FleetRuntime['control']>
 
@@ -498,7 +495,7 @@ function ErrorBanner({ t, onRetry }: { t: T; onRetry: () => void }) {
 function EmptyState({ icon, title, hint, children }: { icon: 'inbox' | 'agents'; title: string; hint?: string; children?: ReactNode }) {
   return <div className="fleet-empty">
     {icon === 'agents' ? <span className="fleet-empty-agents" aria-hidden="true">
-      {kinds.map((kind) => <AgentLogo key={kind} kind={kind} empty />)}
+      {executorKinds.map((kind) => <AgentLogo key={kind} kind={kind} empty />)}
     </span> : <span className="fleet-empty-icon"><Icon name={icon} /></span>}
     <strong>{title}</strong>
     {hint && <p>{hint}</p>}
@@ -530,7 +527,7 @@ function FirstTicket({ t, health, onSettings }: { t: T; health?: FleetHealth; on
     <p><code>{example}</code></p>
     <button type="button" onClick={() => void copyExample()}>{t('copyExample')}</button>
     <div role="status">{result && t(result)}</div>
-    {health && <p>{kinds.map(kind => `${agentLogos[kind].name} · ${t(health.executors[kind].available ? 'detected' : 'undetected')}`).join(' / ')}</p>}
+    {health && <p>{executorKinds.map(kind => `${agentLogos[kind].name} · ${t(health.executors[kind].available ? 'detected' : 'undetected')}`).join(' / ')}</p>}
     <p>{t('checkGit')}</p>
     <p>{t('checkExecutor')}</p>
     <p>{t('checkPath')}</p>
@@ -647,15 +644,15 @@ function DispatchLoad({ t, data: { load, pressure, limits } }: { t: T; data: Con
   const { reasons, backoff, remaining, circuit } = pressure
   const queue = [
     [t('queuePaused'), reasons.paused], [t('queueCatalog'), reasons.catalog], [t('queueGlobal'), reasons.global],
-    ...kinds.map(kind => [t('queuePool', { kind: agentLogos[kind].name }), reasons[kind]]), [t('queueDispatch'), reasons.dispatch],
+    ...executorKinds.map(kind => [t('queuePool', { kind: agentLogos[kind].name }), reasons[kind]]), [t('queueDispatch'), reasons.dispatch],
   ]
   return <div className="fleet-wrap">
     <p>{t('slots', { used: load.active, limit: limits.maxConcurrent, free: remaining })}
-      {' · '}{kinds.map(kind => `${agentLogos[kind].name} ${load.byKind[kind]}/${limits.pools[kind]}`).join(' · ')}</p>
+      {' · '}{executorKinds.map(kind => `${agentLogos[kind].name} ${load.byKind[kind]}/${limits.pools[kind]}`).join(' · ')}</p>
     <p>{t('queueCounts', { queued: load.queued, backoff: backoff.reduce((sum, item) => sum + item.count, 0) })}
       {queue.filter(([, count]) => count).map(([label, count]) => ` · ${label} ×${count}`)}
       {backoff.map(({ code, count }) => ` · ${t('transient')} ${statusLabel(code, t)} ×${count}`)}</p>
-    {kinds.map(kind => circuit[kind].open && <p key={kind}>{agentLogos[kind].name} · {t('healthCircuitUntil', {
+    {executorKinds.map(kind => circuit[kind].open && <p key={kind}>{agentLogos[kind].name} · {t('healthCircuitUntil', {
       until: new Date(circuit[kind].until!).toLocaleString(),
     })}</p>)}
     <p className="fleet-muted">{t('limitsHint')}</p>
@@ -2065,7 +2062,7 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
             <h1>{t('title')}</h1>
           </div>
           <div className="fleet-header-actions">
-            {load && <div className="fleet-load" title={kinds.map((kind) => `${agentLogos[kind].name} ${load.byKind[kind]}`).join(' · ')}>
+            {load && <div className="fleet-load" title={executorKinds.map((kind) => `${agentLogos[kind].name} ${load.byKind[kind]}`).join(' · ')}>
               <span>{t('running')} <b>{load.active}</b></span>
               <span>{t('queued')} <b>{load.queued}</b></span>
             </div>}
@@ -2126,7 +2123,7 @@ function Panel({ t, ticketTarget }: { t: T; ticketTarget?: { id: string } }) {
             <span>{t('filterKind')}</span>
             <select aria-label={t('filterKind')} value={filters.kind} onChange={(event) => changeFilters({ kind: event.currentTarget.value as TicketFilters['kind'] })}>
               <option value="all">{t('all')}</option>
-              {kinds.map((kind) => <option key={kind} value={kind}>{agentLogos[kind].name}</option>)}
+              {executorKinds.map((kind) => <option key={kind} value={kind}>{agentLogos[kind].name}</option>)}
             </select>
           </label>
           <label className="fleet-select">

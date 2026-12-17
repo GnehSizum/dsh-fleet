@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import { maxInputLength } from '../ticket-input.ts'
+import { maxInputLength } from '../contracts.ts'
 import type { ReviewModels } from './model-identity.ts'
 import { redact } from './redact.ts'
 
