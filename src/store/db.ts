@@ -5,7 +5,7 @@ import { Changes } from '../changes.ts'
 import type { AgentKind, DsTurn, ProbeDetails, RunProbe, TicketMode, WriteScope } from '../executors/adapter.ts'
 import type { ExecutionConfig, ModelOptions } from '../model-settings.ts'
 import { contextSchema, renderContext, type ContextPack } from '../app/context.ts'
-import type { HostTest } from '../app/verification.ts'
+import type { HostTest, VerificationMode } from '../app/verification.ts'
 import type { ReviewPolicy, ReviewModels } from '../app/model-identity.ts'
 import {
   checksHash, findingSignature, reviewSchema, reworkText, type AcceptanceCheck, type EvidenceBinding, type ReviewRequest, type ReviewSummary,
@@ -1280,6 +1280,16 @@ export class TicketStore {
     return this.verifiedTests(key, commandsHash)!
   }
 
+  // Report views show the last host measurement. A review can only refer to
+  // the exact evidence it accepted, even after the deployment policy changes.
+  verificationInfo(ticketId: string, reportId: string, digest?: string): VerificationMode | undefined {
+    return this.db.prepare(`SELECT json_extract(detail, '$.isolation') AS isolation,
+        json_extract(detail, '$.verificationLevel') AS verificationLevel
+      FROM audit WHERE ticket_id = ? AND actor = 'host' AND action = 'gate0' AND json_valid(detail)
+        AND json_extract(detail, '$.reportId') = ? AND (? IS NULL OR json_extract(detail, '$.evidenceDigest') = ?)
+      ORDER BY id DESC LIMIT 1`).get(ticketId, reportId, digest ?? null, digest ?? null) as VerificationMode | undefined
+  }
+
   private reviewSummary(json: string): ReviewSummary {
     const row = JSON.parse(json)
     return { ...row, ...reviewMetadata(row) }
@@ -1296,7 +1306,8 @@ export class TicketStore {
       }) | undefined
     if (!row) return null
     const findings: ReviewRequest['findings'] = JSON.parse(row.findings)
-    return { ...row, ...reviewMetadata(row), findings, findingsCount: findings.length }
+    return { ...row, ...reviewMetadata(row), ...this.verificationInfo(ticketId, row.reportId, row.evidenceDigest),
+      findings, findingsCount: findings.length }
   }
 
   // A manual review or a replay cannot stand in for a completed read-only verifier activation.
@@ -1366,7 +1377,8 @@ export class TicketStore {
       return { status: 409 as const, error: 'requestId 已被其他请求使用' }
     }
     const { generation, runId, reportId, evidenceDigest, reviewer, verdict, summary, findings, rework } = row
-    const metadata = reviewMetadata({ verdict, degraded: row.degraded, models: row.models })
+    const metadata = { ...reviewMetadata({ verdict, degraded: row.degraded, models: row.models }),
+      ...this.verificationInfo(ticketId, String(reportId), String(evidenceDigest)) }
     return { status: 200 as const, result: { ticketId, requestId, generation: Number(generation) + Number(rework), ...metadata },
       review: { generation, runId, reportId, evidenceDigest, reviewer, verdict, summary, ...metadata,
         findings: JSON.parse(String(findings)), rework: !!rework } }
@@ -1381,7 +1393,8 @@ export class TicketStore {
         row.reviewer !== redact(reviewer) || row.verdict !== request.verdict || row.summary !== request.summary ||
         row.findings !== JSON.stringify(request.findings) || !!row.rework !== !!request.rework) return { status: 409 }
     return { status: 200, result: { ticketId, requestId, generation: expectedGeneration + Number(row.rework),
-      ...reviewMetadata({ verdict: row.verdict, degraded: row.degraded, models: row.models }) } }
+      ...reviewMetadata({ verdict: row.verdict, degraded: row.degraded, models: row.models }),
+      ...this.verificationInfo(ticketId, expectedReportId, String(row.evidence_digest)) } }
   }
 
   recordReview(input: ReviewRequest, reviewer: string, binding: EvidenceBinding & { patchDigest: string; checksHash?: string }, snapshot: Ticket,
@@ -1438,7 +1451,8 @@ export class TicketStore {
       if (degradation) this.insertAudit(ticketId, 'host', 'review_degraded', JSON.stringify({
         requestId, runId: expectedRunId, ...degradation, ...policy.models,
       }))
-      return { ...result, result: { ...result.result, ...reviewMetadata({ verdict, degraded: !!degradation, models }) } }
+      return { ...result, result: { ...result.result, ...reviewMetadata({ verdict, degraded: !!degradation, models }),
+        ...this.verificationInfo(ticketId, expectedReportId, binding.evidenceDigest) } }
     })
   }
 

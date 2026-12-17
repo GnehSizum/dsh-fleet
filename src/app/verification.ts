@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
+import { open, readdir, readlink, realpath } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import type { DeploymentConfig } from '../deployment.ts'
 import { signalProcessGroup } from '../executors/process.ts'
@@ -10,7 +12,19 @@ import type { AcceptanceCheck } from './review.ts'
 
 type Settings = DeploymentConfig['verification']
 
-export interface HostTest {
+export interface VerificationMode {
+  isolation: NonNullable<Settings['isolation']>
+  verificationLevel: 'isolated' | 'unisolated'
+}
+
+export function verificationMode(isolation?: Settings['isolation']): VerificationMode {
+  return isolation === 'host'
+    ? { isolation, verificationLevel: 'unisolated' }
+    : { isolation: 'bwrap', verificationLevel: 'isolated' }
+}
+
+// Historical results lack an isolation attestation. Never infer one from current settings.
+export interface HostTest extends Partial<VerificationMode> {
   command: string
   status: 'completed' | 'timeout' | 'error' | 'rejected' | 'limit'
   exitCode: number | null
@@ -30,6 +44,7 @@ export function summarizeChecks(checks: AcceptanceCheck[], results: HostTest[]) 
     return {
       id, command, status, exitCode: test?.exitCode ?? null, expectedExitCode, duration: test?.durationMs ?? 0,
       output: test?.output ?? '', outputHash: test?.outputHash ?? null, truncated: test?.truncated ?? false,
+      ...(test?.isolation && verificationMode(test.isolation)),
     }
   })
   const rejected = acceptanceChecks.filter(check => check.status === 'rejected').length
@@ -43,9 +58,35 @@ export function allowedCommand(command: string, allowed: string[]) {
     allowed.some(entry => entry.trim().replace(/ +/g, ' ') === command.replace(/ +/g, ' '))
 }
 
-// Offline package-manager flags alone cannot confine repository scripts. Expose only
-// system tools, the host Node toolchain and the immutable, Git-free snapshot.
-function sandbox(cwd: string, argv: string[], mounts: DependencyMount[]) {
+// A linked worktree contains a .git file. Bind its siblings by fd so a path
+// swap cannot redirect bwrap to an unrelated host file. Recreate links inside
+// the namespace instead of following them on the host.
+async function worktreeMounts(cwd: string, mounts: DependencyMount[]) {
+  const root = await open(cwd, constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  const pinned = '/proc/self/fd/' + root.fd
+  const links: string[] = []
+  try {
+    if (await realpath(pinned) !== await realpath(cwd)) throw new Error('Worktree changed')
+    for (const entry of await readdir(pinned, { withFileTypes: true })) {
+      if (entry.name === '.git') continue
+      const path = join(pinned, entry.name)
+      if (entry.isSymbolicLink()) {
+        links.push('--symlink', await readlink(path), '/work/' + entry.name)
+        continue
+      }
+      if (!entry.isDirectory() && !entry.isFile()) throw new Error('Unsupported worktree entry')
+      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      mounts.push({ path: entry.name, handle })
+      const stat = await handle.stat()
+      if (!stat.isDirectory() && !stat.isFile()) throw new Error('Worktree entry changed')
+    }
+    return links
+  } finally {
+    await root.close()
+  }
+}
+
+function sandbox(cwd: string, argv: string[], mounts: DependencyMount[], links?: string[]) {
   const caches = ['TMPDIR', 'XDG_CACHE_HOME', 'npm_config_cache', 'YARN_CACHE_FOLDER', 'PIP_CACHE_DIR']
   const modules = join(dirname(process.execPath), '../lib/node_modules')
   return [
@@ -59,21 +100,18 @@ function sandbox(cwd: string, argv: string[], mounts: DependencyMount[]) {
     '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
     ...caches.flatMap(key => ['--dir', '/tmp/' + key, '--setenv', key, '/tmp/' + key]),
     '--setenv', 'HOME', '/tmp', '--setenv', 'PATH', '/tools:/usr/local/bin:/usr/bin:/bin',
-    '--ro-bind', cwd, '/work',
+    ...(links ? ['--tmpfs', '/work'] : ['--ro-bind', cwd, '/work']),
     ...mounts.flatMap(({ path }, i) => ['--ro-bind-fd', String(4 + i), '/work/' + path]),
+    ...(links ? [...links, '--remount-ro', '/work'] : []),
     '--chdir', '/work', '--', ...argv,
   ]
 }
 
 function execute(cwd: string, command: string, timeoutMs: number, limit: number, signal: AbortSignal,
-  isolated: boolean, mounts: DependencyMount[]): Promise<HostTest> {
-  if (isolated && process.platform !== 'linux') {
-    return Promise.resolve({ command, status: 'error', exitCode: null, durationMs: 0, outputHash: null, truncated: false,
-      output: 'Integration requires Linux and /usr/bin/bwrap' })
-  }
+  isolated: boolean, mounts: DependencyMount[], links?: string[]): Promise<HostTest> {
   const [file, ...args] = command.split(/ +/)
   const start = performance.now()
-  const child = spawn(isolated ? '/usr/bin/bwrap' : file, isolated ? sandbox(cwd, [file, ...args], mounts) : args, {
+  const child = spawn(isolated ? '/usr/bin/bwrap' : file, isolated ? sandbox(cwd, [file, ...args], mounts, links) : args, {
     cwd, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe', isolated ? 'pipe' : 'ignore', ...mounts.map(m => m.handle.fd)],
     env: {
       PATH: process.env.PATH?.split(delimiter).filter(path =>
@@ -130,18 +168,35 @@ export async function runVerification(cwd: string, commands: string[], config: S
   checkTree: (() => Promise<void>) | 'isolated', mounts: DependencyMount[] = []) {
   const results: HostTest[] = []
   if (!config.enabled) return results
+  // Team integration always receives a private snapshot and stays isolated
+  // even when a host explicitly opts ordinary ticket checks out.
+  const mode = verificationMode(checkTree === 'isolated' ? 'bwrap' : config.isolation)
+  const isolated = mode.isolation === 'bwrap'
   const deadline = performance.now() + totalTimeoutMs
   for (const command of commands) {
     signal.throwIfAborted()
     const remaining = Math.floor(deadline - performance.now())
     const limited = results.length >= Math.min(5, config.maxCommands) || remaining <= 0
     if (limited || !allowedCommand(command, config.allowedCommands)) {
-      results.push({ command: redact(command), status: limited ? 'limit' : 'rejected', exitCode: null,
+      results.push({ ...mode, command: redact(command), status: limited ? 'limit' : 'rejected', exitCode: null,
         durationMs: 0, output: '', outputHash: null, truncated: false })
       continue
     }
-    results.push(await execute(cwd, command, Math.min(config.timeoutMs, remaining), config.maxOutputBytes, signal,
-      checkTree === 'isolated', mounts))
+    const entries: DependencyMount[] = []
+    try {
+      if (isolated && process.platform !== 'linux') throw new Error('Unsupported platform')
+      const links = isolated && checkTree !== 'isolated' ? await worktreeMounts(cwd, entries) : undefined
+      signal.throwIfAborted()
+      const test = await execute(cwd, command, Math.min(config.timeoutMs, remaining), config.maxOutputBytes, signal,
+        isolated, links ? entries : mounts, links)
+      results.push({ ...test, ...mode })
+    } catch (error) {
+      if (!isolated || signal.aborted) throw error
+      results.push({ ...mode, command, status: 'error', exitCode: null, durationMs: 0, outputHash: null, truncated: false,
+        output: 'Linux /usr/bin/bwrap isolation or command startup failed' })
+    } finally {
+      await Promise.all(entries.map(({ handle }) => handle.close()))
+    }
     // Keep completed evidence on cancellation. The private read-only mount
     // cannot change between checks, unlike an ordinary ticket worktree.
     if (checkTree === 'isolated') {
@@ -156,7 +211,7 @@ export async function runVerification(cwd: string, commands: string[], config: S
 }
 
 export function summarizeVerification(enabled: boolean, hostVerifiedTests: HostTest[], worker: Report['tests'] = [],
-  antiCheatBlocked = false) {
+  antiCheatBlocked = false, isolation = hostVerifiedTests[0]?.isolation) {
   const executed = hostVerifiedTests.filter(test => test.status === 'completed' || test.status === 'timeout' || test.status === 'error')
   const skipped = !enabled ? 'disabled' : !executed.length ? 'no_commands' : null
   const normalize = (command: string) => command.trim().replace(/ +/g, ' ')
@@ -171,9 +226,11 @@ export function summarizeVerification(enabled: boolean, hostVerifiedTests: HostT
   const integrityMismatch = !skipped && missing.length > 0
   const failed = hostVerifiedTests.some(test => test.status === 'timeout' || test.status === 'error' ||
     (test.status === 'completed' && test.exitCode !== 0))
+  const mode = isolation && verificationMode(isolation)
   return {
-    hostVerifiedTests, integrityMismatch, unverifiedCommands, 
+    ...mode, hostVerifiedTests, integrityMismatch, unverifiedCommands,
     gate0: {
+      ...mode,
       status: antiCheatBlocked ? 'failed' : skipped ? 'skipped' : failed || integrityMismatch ? 'failed' : 'passed',
       reason: antiCheatBlocked ? 'anti_cheat_blocked' : skipped ?? (failed ? 'verification_failed' : integrityMismatch ? 'integrity_mismatch' : null),
       executed: executed.length, workerReported: worker.length,

@@ -152,7 +152,7 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 
 在会话顶栏打开「派工」，展开「本会话模型」即可编辑三个执行器的会话默认值。留空模型或将推理强度选为「继承」会使用面板默认值，面板也留空时沿用 Cordis 配置。点击「恢复默认」清除该会话的所有覆盖。保存后会显示每个字段的当前来源。面板和会话模型设置遇到修订号冲突时会在设置区提示，点击「加载最新值」会清除该组本地草稿并载入最新修订号，之后可继续保存或恢复默认。
 
-设置在该会话的下一次执行启动时生效，已经启动的轮次保留当时的执行配置。重试、追加说明和续跑沿用该票的单次覆盖。Codex 交接到 Antigravity 时，使用会话或面板为 Antigravity 设置的值，最后回退到 Cordis 配置。每轮的实际值和来源可在工单详情查看。
+设置在该会话的下一次执行启动时生效，已经启动的轮次保留当时的执行配置。重试、追加说明和续跑沿用该票的单次覆盖。显式开启自动交接后，Codex 交接到 Antigravity 时，使用会话或面板为 Antigravity 设置的值，最后回退到 Cordis 配置。每轮的实际值和来源可在工单详情查看。
 
 `GET /fleet/api/models` 返回 `{settings, defaults, effective, revision, suggestions, catalog, catalogStatus}`。`defaults` 来自 Cordis，`effective` 包含生效值和来源，`suggestions` 保留 `codex`、`agy`、`ds` 三组模型 ID 数组。`catalog` 按同样的来源分组，每项包含 `{id, name, efforts?}`。
 
@@ -175,10 +175,11 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `team.enabled` / `team.maxConcurrency` | 团队账本默认关闭。每个团队的执行并发上限为 1 或 2，默认 2。v1 的等待尝试仍占用名额，静态团队等待验收不占执行名额。单票调度上限保持不变。 |
 | `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
 | `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
+| `verification.isolation` | 单票 Gate 0 默认 `bwrap`，要求 Linux 和可用的 `/usr/bin/bwrap`。仅宿主可显式设为 `host`，详见[单票验证隔离](#单票验证隔离)。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
 | `review` | 默认启用，`agentPreset` 默认 `minimal`（只读），超时 180000 ms，`maxReworks` 默认 2。`requireCrossFamily` 默认 `true`，仅非生产调试可按[审查配置](docs/VERIFIER.md)显式降级。 |
 | `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`（仅告警）。 |
-| `fallback` | 默认启用 `codex` → `agy` 单次交接。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
+| `fallback` | 默认关闭。只有显式配置 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
 | `agy` | `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
@@ -188,6 +189,14 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 审查设置在 SQLite 中持久化，保存后用于后续裁决。「恢复默认」清除覆盖并使用 profile 配置。保存或恢复均增加 `fleet.judge` 修订号，同时记录变更前后的生效值。
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
+
+### 单票验证隔离
+
+`fleet_evidence` 与 `fleet_verify` 使用同一套宿主白名单。公开命令与追加的 `checks` 默认逐条在 Linux Bubblewrap 中执行。宿主需允许创建用户、网络和 PID 命名空间，`/usr/bin/bwrap` 需支持 `--json-status-fd`、`--ro-bind-fd` 和 `--remount-ro`。平台不支持、隔离建立失败或命令无法启动时，命令报 `error`，不会转到宿主机重跑。
+
+- **默认 `bwrap`** 将工作树内容只读挂到 `/work`，排除根目录的 `.git`，不挂载外部 Git 仓库。每条命令使用独立网络命名空间、精简环境和可写的 tmpfs `/tmp` 缓存。可使用系统工具和宿主 Node 工具链中的 Node、npm、pnpm。需要写入源码目录、读取外部依赖或查询 Git 的命令可能失败。
+- **显式 `host`** 仅供可信代码兼容使用。在宿主 profile 的插件 `config` 下设置 `verification: { isolation: host }`。命令直接使用宿主账号权限，可能联网或读写宿主文件。工单、工具参数和 Verifier 均不能切换模式。团队统一集成始终使用 Bubblewrap，依赖挂载规则不变。
+- **核验记录** 包含 `isolation` 和 `verificationLevel`，分别为 `bwrap` / `isolated` 或 `host` / `unisolated`。可在命令结果、证据、报告和 `gate0` 审计中核对。每条命令后复核工作树绑定与指纹。两种模式不共用验证结果或证据摘要，旧记录缺少隔离标记时须重新取证。Gate 1 仍独立检查模型家族和 `productionAccepted`。
 
 ### 团队账本与静态派发
 
@@ -282,11 +291,11 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 ## 预设兼容性
 
-`standard`、`ptc` 和 `minimal` 的 Web 根会话均可使用六个 Fleet 工具。DS worker 会自动选择未挂载 `tool-registry-ptc` 的原生工具预设（优先 `standard`）：Fleet 的 L0 检查在每次工具调用前执行，而任意 `run_code` 程序都能通过 Node API 绕过它，因此 worker 不能运行在 PTC 预设下。若 profile 没有原生预设，worker 仍按 PTC 受限模式运行，只能使用单次 SDK 调用形式的 `run_code`。`minimal` 关闭原生 `read`、`write` 和 `edit`，依赖这些能力的 DS worker 任务应使用 `standard`。真实验收记录见 [docs/PRESETS.md](docs/PRESETS.md) 与 [CHANGELOG](CHANGELOG.md)。
+`standard`、`ptc` 和 `minimal` 的 Web 根会话默认注册十个 Fleet 工具。DS worker 会自动选择未挂载 `tool-registry-ptc` 的原生工具预设（优先 `standard`）：Fleet 的 L0 检查在每次工具调用前执行，而任意 `run_code` 程序都能通过 Node API 绕过它，因此 worker 不能运行在 PTC 预设下。若 profile 没有原生预设，worker 仍按 PTC 受限模式运行，只能使用单次 SDK 调用形式的 `run_code`。`minimal` 关闭原生 `read`、`write` 和 `edit`，依赖这些能力的 DS worker 任务应使用 `standard`。真实验收记录见 [docs/PRESETS.md](docs/PRESETS.md) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 平台支持
 
-Linux 和 macOS 均受支持，构建目标为 Node.js 24。
+Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 Gate 0 和团队集成需要 Linux Bubblewrap。macOS 如需运行单票验证命令，须由宿主显式选择上述 `host` 模式。
 
 - 进程存活判定在 Linux 读取 `/proc/<pid>/stat`，在 macOS 读取内核启动时间加 `ps -o lstart=` 的起始时间标记。DSH 重启后仍能识别同一轮次的进程，进程消失或被复用时释放工单。
 - 可写的临时目录在 Linux 为 `/tmp`，在 macOS 同时接受 `/tmp` 与 `TMPDIR`。
@@ -365,7 +374,7 @@ rev2 样本 096（01/r1/C）的事件文件为空，会话目录为空，SQLite 
 
 ### M5 试点宿主执行器
 
-2026-12-17 宿主批准修订 DSH 重试遥测并新开 `M5-C2-v5`。沿用[冻结协议](evals/stage1/formal/M5-PILOT.md)的被测提交 `54c3ebe`、协议摘要 `48ebb050…` 和单批预算。v1 至 v4 原样保留，禁止续跑、覆盖或重新判分。
+2026-12-17 的 [M5-C2-v5 历史结果](evals/stage1/formal/M5-C2-RESULTS.md)只对应[冻结协议](evals/stage1/formal/M5-PILOT.md)的被测提交 `54c3ebe` 与协议摘要 `48ebb050…`。本次默认行为变更未纳入该批次。以下执行说明仅适用于冻结版本，v1 至 v5 均已封存，禁止续跑、覆盖或重新判分。
 
 Linux、可嵌套 bwrap、Node 24+、同一 Node 工具链下的 pnpm、DSH 和 Codex CLI、锁定依赖及 `pnpm build` 产物就绪后，在源码根目录运行以下**离线预检**。它断网使用空凭据，核实三组构建、隔离、空根会话的创建与续用、工具执行前拦截、单票阻塞等待及临时审批，输出 `singleWait: true`、`modelCalls: 0`。
 

@@ -70,6 +70,8 @@ export const Config = Schema.object({
   }).default({}),
   verification: Schema.object({
     enabled: Schema.boolean().default(true),
+    // Resolve the default at execution time to preserve frozen deployment hashes.
+    isolation: Schema.union(['bwrap', 'host'] as const),
     allowedCommands: Schema.array(Schema.string().min(1)).default(allowedCommands),
     timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(300_000),
     maxOutputBytes: Schema.natural().min(1).default(65_536),
@@ -81,7 +83,7 @@ export const Config = Schema.object({
     pauseOnLowQuota: Schema.boolean().default(false),
   }).default({}),
   fallback: Schema.object({
-    enabled: Schema.boolean().default(true),
+    enabled: Schema.boolean().default(false),
     from: Schema.union(['codex'] as const).default('codex'),
     to: Schema.union(['agy'] as const).default('agy'),
   }).default({}),

@@ -58,8 +58,9 @@ export function verifierPayload(evidence: Evidence) {
     files, patch, truncated, scope, gate0, integrityMismatch, unverifiedCommands, antiCheat, checksSummary,
     acceptanceChecks, hostVerifiedTests, report, tests, audit, snapshotVersion } = evidence
   const { state, summary } = report
+  const mode = gate0.isolation && { isolation: gate0.isolation, verificationLevel: gate0.verificationLevel }
   return {
-    ticketId, generation, runId, reportId, head, baseCommit, evidenceDigest, builder, brief,
+    ticketId, generation, runId, reportId, head, baseCommit, evidenceDigest, builder, brief, ...mode,
     context: context && compactContext(context), files, patch, truncated, scopeTier: scopeTier(files), scope, gate0,
     integrityMismatch, unverifiedCommands, antiCheat, checksSummary,
     acceptanceChecks: acceptanceChecks.map(({ output, ...check }) => check.status === 'passed' ? check : { ...check, output }),
@@ -69,9 +70,9 @@ export function verifierPayload(evidence: Evidence) {
       const shared = acceptanceChecks.find(check => check.status === 'passed' && check.command === test.command &&
         check.exitCode === test.exitCode && check.duration === test.durationMs &&
         check.outputHash === test.outputHash && check.truncated === test.truncated)
-      return shared ? { acceptanceCheckId: shared.id, status: test.status, exitCode: test.exitCode } : test
+      return shared ? { acceptanceCheckId: shared.id, status: test.status, exitCode: test.exitCode, ...mode } : test
     }),
-    report: { state, summary, ...('plan' in report && { plan: report.plan }), ...('truncated' in report && { truncated: report.truncated }) },
+    report: { state, summary, ...mode, ...('plan' in report && { plan: report.plan }), ...('truncated' in report && { truncated: report.truncated }) },
     tests, audit, snapshotVersion,
   }
 }

@@ -136,16 +136,18 @@ verification:
 - 默认每条 5 分钟、输出 64 KiB。整批执行预算 10 分钟。`maxCommands` 可设为 1 到 5，按列表顺序计数。超限项标记 `limit`，不在白名单或语法不符的项标记 `rejected`，均不执行。每条执行后复核工单和工作树，测试改动补丁会使本次取证返回 409。
 - `tests` 仍为 worker 自报。`hostVerifiedTests` 逐条返回命令、状态、实际退出码、耗时（毫秒）、脱敏输出摘要、截断标记和按接收顺序对 stdout、stderr 原始字节计算的 SHA-256。未产生退出码时为 `null`。超时为 `timeout`，无法启动为 `error`。
 - `gate0` 汇总状态、原因、实际执行数和自报数。未提供命令或禁用时明确返回 `skipped` 和 `no_commands` 或 `disabled`，不据此判定测试通过。启用且提供命令时，只有“宿主实际执行、但 worker 未报告或退出码不同”的命令会置 `integrityMismatch: true`，包括 worker 未报测试、宿主实际运行的情况。worker 额外自报、宿主未执行的命令列入 `unverifiedCommands`，视为未验证而非失败；宿主执行的全部测试通过时 Gate 0 仍可 `passed`。其余宿主测试失败/超时/错误返回 `failed`。
-- 宿主使用精简环境，不继承代理和认证环境变量，设置 CI、npm 离线等标志。**没有操作系统级网络或文件隔离。** 仓库脚本、依赖和测试本身可运行任意代码，可能联网或读写宿主可访问的文件。只在可信仓库和隔离的低权限环境中启用，无法信任待测代码时请设 `enabled: false`。
+- `verification.isolation` 省略时按 `bwrap` 执行。Linux Bubblewrap 只读挂载工作树内容，排除根目录的 `.git`，禁用外部网络，临时缓存位于独立 tmpfs。隔离不可用时返回 `error`。只有宿主可显式配置 `host`，此时仍精简环境，但脚本可能联网或读写宿主文件。平台要求见[单票验证隔离](../README.md#单票验证隔离)。
+- 命令结果、证据、报告和 `gate0` 审计同时标明 `isolation` 与 `verificationLevel`。缓存和证据摘要区分 `bwrap` / `isolated` 和 `host` / `unisolated`。旧缓存缺少标记时保留原记录，主动取证重新执行。
 
 ### 工单完成后附加可执行验收
 
 根会话或 Challenger 在 worker 完成后提供 `checks`，由根会话在调用 `fleet_evidence` 或 `fleet_verify` 时传入。不要放进 `fleet_delegate`、Context Pack 或 worker 提示。worker 自报的命令不能替代验收。Verifier 只读取宿主的 `acceptanceChecks`，没有执行权限。
 
-例如，部署方预先准备好可信的边界测试程序，程序从当前工作树加载待测实现。配置时把公开命令和验收命令都列入完整白名单。
+以下示例需要宿主的 `/opt/fleet-checks`，仅适用于可信仓库和显式 `host` 模式。默认隔离下请使用隔离环境内可访问的命令。公开命令和验收命令都须列入白名单。
 
 ```yaml
 verification:
+  isolation: host
   allowedCommands:
     - pnpm test
     - node /opt/fleet-checks/intervals.cjs

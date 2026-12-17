@@ -1004,13 +1004,13 @@ it('exhausts Codex retries before handing off and settles an Antigravity failure
   }
 })
 
-it('leaves a Codex failure unchanged when fallback is disabled', async () => {
+it.each([undefined, false])('keeps eligible provider failures on Codex with fallback.enabled=%s', async enabled => {
   const codex = new FakeAdapter()
   const agy = new FakeAdapter('agy')
-  scheduler = schedule(codex, 1, 5_000, agy, { ...fallback, enabled: false })
+  scheduler = schedule(codex, 1, 5_000, agy, Config({ stateDir: dir, fallback: enabled === undefined ? undefined : { enabled } }).fallback)
   const result = scheduler.enqueue(ticket('disabled'))
   await vi.waitFor(() => expect(codex.order).toEqual(['disabled']))
-  const error = failure('codex_error', 'Codex exited')
+  const error = failure('provider_unavailable', 'Provider unavailable', 'provider')
   codex.pending.get('disabled')?.(error)
   expect(await result).toEqual(error)
   expect(store.getTicket('disabled')).toMatchObject({ kind: 'codex', state: 'failed', fallbackFrom: undefined })

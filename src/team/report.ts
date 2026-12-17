@@ -55,6 +55,8 @@ export function teamReport(team: Team, store: TicketStore) {
         : store.latestReview(ticket.id, run?.runId))
       const review = latest && latest.runId === run?.runId && latest.generation === run.generation &&
         latest.reportId === reportId ? latest : null
+      const evidenceDigest = review?.evidenceDigest ?? attempt.evidenceDigest
+      const verification = ticketId && reportId && evidenceDigest && store.verificationInfo(ticketId, reportId, evidenceDigest)
       const cost = ticket && run && run.ticketId === ticket.id ? store.costSummary(ticket.id, { runId: run.runId }) : null
       const known = run && ticket && cost ? knownUsage(store, ticket.id, run.runId, cost.events) : null
       const late = isTerminal(team.state) && known !== null ? Math.max(0, known - (attempt.tokens ?? 0)) : 0
@@ -75,7 +77,7 @@ export function teamReport(team: Team, store: TicketStore) {
         review: review && { reviewer: review.reviewer, verdict: review.verdict, createdAt: review.createdAt,
           reportId, runId: review.runId, generation: review.generation, degraded: review.degraded },
         reviewVerdict: review?.verdict ?? attempt.reviewVerdict,
-        evidenceDigest: review?.evidenceDigest ?? attempt.evidenceDigest,
+        evidenceDigest, ...verification,
         productionAccepted: team.verificationPolicy?.requireVerifier ? attempt.productionAccepted : review?.productionAccepted ?? attempt.productionAccepted,
         cost: costs(cost?.events ?? [], cost ? 0 : 1),
       }
@@ -94,6 +96,7 @@ export function teamReport(team: Team, store: TicketStore) {
       upstream: last?.upstream ?? failure?.upstream ?? null, baselineConflicts: task.baselineConflicts ?? null,
       head: tree?.head ?? null, files: tree?.files ?? null, diffstat: tree?.diffstat ?? null,
       reportId: last?.reportId ?? null, review: last?.review ?? null, reviewVerdict: last?.reviewVerdict ?? null,
+      ...(last?.isolation && { isolation: last.isolation, verificationLevel: last.verificationLevel }),
       evidenceDigest: last?.evidenceDigest ?? null, productionAccepted: last?.productionAccepted ?? null,
       elapsedMs: durations.length ? durations.reduce((a, b) => a + b) : null, missingDurations: attempts.length - durations.length,
       attempts, cost: costs(taskEvents, missingAttempts),

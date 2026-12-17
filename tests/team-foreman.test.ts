@@ -1068,6 +1068,7 @@ it.each(['path_conflict', 'drift', 'hidden'])('refuses to dispatch a join after 
 })
 
 it.each([true, false])('mounts only declared dependencies read-only and isolates writable caches (declared=%s)', async declared => {
+  verification.isolation = 'host' // A ticket override must never disable integration isolation.
   await writeFile(join(repo, '.gitignore'), 'node_modules/\n')
   await writeFile(join(repo, 'check.cjs'), `
     const fs = require('node:fs')
@@ -1382,11 +1383,14 @@ it('waits for Gate 0 across restart, frees the only slot and never runs a verifi
   await close()
   await mount()
   expect(await report()).toMatchObject({ tasks: [{ waitReason: 'gate0' }, { waitReason: 'gate0' }] })
+  verification.isolation = 'host'
   for (const key of ['a', 'b']) {
     expect(await call('fleet_evidence', { ticketId: current(key).id })).toMatchObject({ gate0: { status: 'passed' } })
   }
   const team = await settled('succeeded')
   expect(team.tasks[0].attempts[0]).toMatchObject({ gate0Passed: true, evidenceDigest: expect.any(String) })
+  const mode = { isolation: 'host', verificationLevel: 'unisolated' }
+  expect(await report()).toMatchObject({ tasks: [{ ...mode, attempts: [mode] }, mode] })
   expect(runVerifier).not.toHaveBeenCalled()
   expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(2)
 })

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { contextSchema, renderContext } from '../src/app/context.ts'
@@ -48,6 +49,88 @@ it('defaults old deployments to exact test commands and refuses shell syntax eve
     expect(allowedCommand(command, [command]), command).toBe(false)
   }
   expect(() => Config({ stateDir: '/fleet', verification: { maxCommands: 6 } })).toThrow()
+  expect(defaults).not.toHaveProperty('isolation')
+  // @ts-expect-error Reject unknown isolation modes in deployment profiles.
+  expect(() => Config({ stateDir: '/fleet', verification: { isolation: 'auto' } })).toThrow()
+})
+
+it.skipIf(!existsSync('/usr/bin/bwrap'))('isolates each ticket command from Git, host paths, environment and network', async () => {
+  const cwd = await tempDir('gate0')
+  const command = 'node verify.cjs'
+  const checkTree = vi.fn(async () => {})
+  vi.stubEnv('FLEET_HOST_MARKER', 'host')
+  try {
+    const network = await readlink('/proc/self/ns/net')
+    await writeFile(join(cwd, '.git'), 'gitdir: /unreachable')
+    await mkdir(join(cwd, 'src'))
+    await writeFile(join(cwd, 'src/file'), 'original')
+    await symlink('src/file', join(cwd, 'alias'))
+    await symlink(cwd, join(cwd, 'outside'))
+    await writeFile(join(cwd, 'verify.cjs'), `
+      const fs = require('node:fs')
+      const assert = require('node:assert/strict')
+      assert.equal(process.cwd(), '/work')
+      assert.equal(process.env.HOME, '/tmp')
+      assert.equal(process.env.FLEET_HOST_MARKER, undefined)
+      assert.equal(process.execPath, '/tools/node')
+      assert.notEqual(fs.readlinkSync('/proc/self/ns/net'), ${JSON.stringify(network)})
+      assert.ok(Object.values(require('node:os').networkInterfaces()).flat().every(n => n.internal))
+      // UDP connect asks the kernel for a route without sending a datagram.
+      const socket = require('node:dgram').createSocket('udp4')
+      socket.connect(9, '192.0.2.1', error => {
+        socket.close()
+        assert.equal(error?.code, 'ENETUNREACH')
+      })
+      assert.equal(fs.existsSync('.git'), false)
+      assert.equal(fs.existsSync('outside/verify.cjs'), false)
+      assert.equal(fs.readFileSync('alias', 'utf8'), 'original')
+      for (const path of ['new', 'src/new', 'src/file', 'alias', 'verify.cjs']) {
+        assert.throws(() => fs.writeFileSync(path, 'change'), { code: 'EROFS' })
+      }
+      for (const name of ['TMPDIR', 'XDG_CACHE_HOME', 'npm_config_cache', 'YARN_CACHE_FOLDER', 'PIP_CACHE_DIR']) {
+        assert.ok(process.env[name].startsWith('/tmp/'))
+        fs.writeFileSync(process.env[name] + '/cache', 'ok', { flag: 'wx' })
+      }
+    `)
+    for (const settings of [defaults, Config({ stateDir: cwd, verification: { isolation: 'bwrap' } }).verification]) {
+      const tests = await runVerification(cwd, [command, command], { ...settings, allowedCommands: [command] },
+        AbortSignal.timeout(5000), checkTree)
+      for (const result of tests) expect(result, result.output).toMatchObject({
+        status: 'completed', exitCode: 0, isolation: 'bwrap', verificationLevel: 'isolated',
+      })
+    }
+    expect(checkTree).toHaveBeenCalledTimes(4)
+    expect(await readFile(join(cwd, 'src/file'), 'utf8')).toBe('original')
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+it('fails closed off Linux, even when the same command works on an explicitly configured host', async () => {
+  const cwd = await tempDir('gate0-unavailable')
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  const command = 'node verify.cjs'
+  const settings = { ...defaults, allowedCommands: [command] }
+  const signal = AbortSignal.timeout(5000)
+  try {
+    await writeFile(join(cwd, 'verify.cjs'), "require('node:fs').writeFileSync('ran', 'yes')")
+    Object.defineProperty(process, 'platform', { value: 'darwin' })
+    const tests = await runVerification(cwd, [command], settings, signal, async () => {})
+    expect(tests).toMatchObject([{ isolation: 'bwrap', status: 'error', exitCode: null, output: expect.stringContaining('bwrap') }])
+    expect(summarizeVerification(true, tests).gate0.status).toBe('failed')
+    expect(existsSync(join(cwd, 'ran'))).toBe(false)
+    const host = { ...settings, isolation: 'host' as const }
+    expect(await runVerification(cwd, [command], host, signal, 'isolated')).toMatchObject([{ isolation: 'bwrap', status: 'error' }])
+    expect(existsSync(join(cwd, 'ran'))).toBe(false)
+    expect(await runVerification(cwd, [command], host, signal, async () => {})).toMatchObject([
+      { isolation: 'host', verificationLevel: 'unisolated', status: 'completed', exitCode: 0 },
+    ])
+    expect(await readFile(join(cwd, 'ran'), 'utf8')).toBe('yes')
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+    await rm(cwd, { recursive: true, force: true })
+  }
 })
 
 it('executes argv offline with bounded redacted output, real exit status, command limit and timeout', async () => {

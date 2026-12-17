@@ -345,7 +345,7 @@ it('validates the required state directory and applies plugin defaults', () => {
     ds: { provider: 'deepseek-account', reasoningEffort: 'high' },
     judge: { enabled: true, provider: 'deepseek-account', model: 'deepseek-flash',
       timeoutMs: 3_000, cacheTtlMs: 600_000, onUnavailable: 'deny', l3: { enabled: true, timeoutMs: 15_000 } },
-    fallback: { enabled: true, from: 'codex', to: 'agy' },
+    fallback: { enabled: false, from: 'codex', to: 'agy' },
   })
   expect(Config({ stateDir: '/fleet', maxConcurrent: 1, pools: { agy: 1 } })).toMatchObject({
     maxConcurrent: 1, pools: { codex: 2, agy: 1, ds: 2 },
@@ -358,6 +358,10 @@ it('validates the required state directory and applies plugin defaults', () => {
   })
   expect(Config({ stateDir: '/fleet', fallback: { enabled: false } }).fallback).toEqual({
     enabled: false, from: 'codex', to: 'agy',
+  })
+  expect(Config({ stateDir: '/fleet', fallback: { from: 'codex', to: 'agy' } }).fallback.enabled).toBe(false)
+  expect(Config({ stateDir: '/fleet', fallback: { enabled: true } }).fallback).toEqual({
+    enabled: true, from: 'codex', to: 'agy',
   })
   // @ts-expect-error Profile files can contain values outside the typed config.
   expect(() => Config({ stateDir: '/fleet', ds: { reasoningEffort: 'minimal' } })).toThrow()
@@ -431,7 +435,7 @@ it('preserves the dispatched read-only ceiling after restart and refuses Antigra
     expect(start).not.toHaveBeenCalled()
     await shutdown()
 
-    const reopened = new FleetRuntime(ctx, Config({ stateDir }))
+    const reopened = new FleetRuntime(ctx, Config({ stateDir, fallback: { enabled: true } }))
     reopened.mount()
     reopened.control({ pools: { codex: 1 }, paused: false })
     await vi.waitFor(() => expect(reopened.detail('saved')?.ticket.state).toBe('failed'))
@@ -1021,7 +1025,7 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
       });
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
-    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, fallback: { enabled: true, from: 'codex', to: 'agy' } }))
     runtime.mount()
     runtime.updateModelSettings({ agy: { model: 'panel-agy' } })
     const { ticketId } = await root.call('fleet_delegate', {
@@ -1547,7 +1551,7 @@ it('stops a drifted handoff before changing executor and checks the branch again
   const agy = vi.spyOn(AgyAdapter.prototype, 'start')
   try {
     const repo = await makeRepo(stateDir)
-    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, fallback: { enabled: true } }))
     runtime.mount()
     const { ticketId } = runtime.delegate({ kind: 'codex', repo, brief: 'check branch' }, new AbortController().signal, 'root')
     await vi.waitFor(() => expect(runtime.detail(ticketId)?.report?.summary).toContain('切回'))
@@ -1682,7 +1686,7 @@ it('freezes audit, reuses verified results across restarts and rejects stale, mi
   const path = join(stateDir, 'fleet.sqlite')
   const store = new TicketStore(path)
   const command = 'node check.cjs'
-  const config = Config({ stateDir, deliver: { enabled: false }, verification: { allowedCommands: [command] } })
+  const config = Config({ stateDir, deliver: { enabled: false }, verification: { isolation: 'host', allowedCommands: [command] } })
   let close: (() => Promise<void>) | undefined
   function open() {
     const runtime = new FleetRuntime({
@@ -1752,6 +1756,8 @@ it('freezes audit, reuses verified results across restarts and rejects stale, mi
     expect(await readFile(join(dir, 'calls'), 'utf8')).toBe('11')
     await writeFile(join(dir, 'check.cjs'), "require('node:fs').writeFileSync('changed', 'x')")
     expect(await runtime.evidence(ticketId)).toMatchObject({ status: 409, error: expect.stringContaining('内容变化') })
+    expect(store.listAudit(ticketId, 1)[0]).toMatchObject({ actor: 'host', action: 'gate0_host_requested',
+      detail: expect.stringContaining('"verificationLevel":"unisolated"') })
   } finally {
     await close?.()
     store.close()
@@ -1822,6 +1828,79 @@ async function verifierFixture(review = {}, verification = {}) {
     services, startActivation, dispose, childModel, emit }
 }
 
+it('binds isolation to Gate 0, cached evidence, reports and independent verifier receipts', async () => {
+  const { config, runtime, root, ticketId, store, verify, startActivation, file } = await verifierFixture()
+  const checks = [{ id: 'public', command: 'node check.cjs', expectedExitCode: 0 }]
+  const bwrap = { isolation: 'bwrap', verificationLevel: 'isolated' }
+  const host = { isolation: 'host', verificationLevel: 'unisolated' }
+  for (const tool of ['fleet_evidence', 'fleet_verify']) {
+    await expect(root.call(tool, { ticketId, isolation: 'host' })).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+  }
+  await writeFile(file, "console.log(require('node:fs').existsSync('.git') ? 'host' : 'isolated')")
+  const collect = async (execute = true) => {
+    const result = await runtime.evidence(ticketId, undefined, undefined, undefined, execute, checks)
+    if (result.status !== 200) throw new Error(result.error)
+    return result
+  }
+  const first = await collect()
+  expect(first).toMatchObject({ ...bwrap, gate0: { ...bwrap, status: 'passed' }, report: bwrap,
+    hostVerifiedTests: [{ ...bwrap, output: 'isolated\n' }], acceptanceChecks: [bwrap] })
+  config.verification.isolation = 'bwrap'
+  expect(await collect(false)).toEqual(first)
+
+  using db = new DatabaseSync(join(config.stateDir, 'fleet.sqlite'))
+  // Simulate a persisted pre-isolation result under the frozen lookup hash.
+  db.exec("UPDATE verification_results SET tests = json_remove(tests, '$[0].isolation', '$[0].verificationLevel')")
+  await expect(collect(false)).rejects.toThrow('缺少')
+  expect(await collect()).toMatchObject({ gate0: { ...bwrap, status: 'passed' } })
+  expect(db.prepare('SELECT count(*) AS n FROM verification_results').get()?.n).toBe(2)
+  expect(store.costSummary(ticketId)!.events.at(-1)?.cacheHit).toBe(false)
+
+  config.verification.isolation = 'host'
+  await expect(collect(false)).rejects.toThrow('缺少')
+  const second = await collect()
+  expect(second).toMatchObject({ ...host, gate0: { ...host, status: 'passed' }, report: host,
+    hostVerifiedTests: [{ ...host, output: 'host\n' }], acceptanceChecks: [host] })
+  expect(second.evidenceDigest).not.toBe(first.evidenceDigest)
+  expect(await collect(false)).toEqual(second)
+  expect(db.prepare('SELECT count(*) AS n FROM verification_results').get()?.n).toBe(3)
+  const audit = store.listAudit(ticketId, 20).find(row => row.action === 'gate0')!
+  expect(JSON.parse(audit.detail)).toMatchObject({ ...host, evidenceDigest: second.evidenceDigest })
+  expect(await root.call('fleet_collect', { ticketId })).toMatchObject(host)
+  const args = { requestId: 'host-review', checks }
+  const result = await verify(args)
+  expect(result).toMatchObject({ status: 200, result: host, review: { ...host, productionAccepted: true } })
+  expect(await verify(args)).toEqual(result)
+  const prompt = startActivation.mock.calls[0][0].prompt[0]
+  if (prompt.type !== 'text') throw new Error('missing input')
+  expect(JSON.parse(prompt.text.split('\n\n').at(-1)!)).toMatchObject({ ...host, gate0: host, report: host,
+    acceptanceChecks: [host], hostVerifiedTests: [host] })
+  config.verification.isolation = 'bwrap'
+  expect(await verify(args)).toMatchObject({ status: 409 })
+  expect(startActivation).toHaveBeenCalledOnce()
+  expect(runtime.detail(ticketId)).toMatchObject({ report: host, review: host })
+  expect(await collect()).toMatchObject({ ...bwrap })
+  expect(runtime.detail(ticketId)).toMatchObject({ report: bwrap, review: host })
+}, 30_000)
+
+it('rejects changes outside the read-only mount before caching ticket verification', async () => {
+  const { runtime, ticketId, file, config } = await verifierFixture()
+  const read = WorktreeManager.prototype.evidence
+  const evidence = vi.spyOn(WorktreeManager.prototype, 'evidence')
+    .mockImplementationOnce(read)
+    .mockImplementationOnce(async function (this: WorktreeManager, ...args) {
+      await writeFile(file, '// changed by another process')
+      return read.apply(this, args)
+    })
+  try {
+    expect(await runtime.evidence(ticketId)).toMatchObject({ status: 409, error: expect.stringContaining('内容变化') })
+    using db = new DatabaseSync(join(config.stateDir, 'fleet.sqlite'))
+    expect(db.prepare('SELECT count(*) AS n FROM verification_results').get()?.n).toBe(0)
+  } finally {
+    evidence.mockRestore()
+  }
+})
+
 it('binds the actual headless verifier request across disposal and D rework', async () => {
   const command = 'node check.cjs candidate'
   const { verify, startActivation, children, childModel, root, emit, file, reply, ready, store, ticketId } =
@@ -1889,7 +1968,7 @@ it('validates acceptance checks on both tools without starting a verifier', asyn
 it('runs each argv once, binds the latest checks to review and keeps hidden tests separate from Gate 0', async () => {
   const command = 'node check.cjs boundary'
   const { config, root, ticketId, file, runId, store } = await verifierFixture({}, {
-    allowedCommands: ['node check.cjs', command], maxOutputBytes: 8,
+    isolation: 'host', allowedCommands: ['node check.cjs', command], maxOutputBytes: 8,
   })
   const calls = join(config.stateDir, 'calls')
   await writeFile(file, [
@@ -2263,7 +2342,8 @@ it('atomically audits non-production overrides and preserves their status on rep
 }, 30_000)
 
 it('attributes only active verifier steps, memoizes host work and rejects stale verify and review receipts', async () => {
-  const { config, runtime, store, startActivation, verify, file, emit, ticketId, runId, root } = await verifierFixture()
+  const { config, runtime, store, startActivation, verify, file, emit, ticketId, runId, root } =
+    await verifierFixture({}, { isolation: 'host' })
   const calls = join(config.stateDir, 'calls')
   await writeFile(file, `require('node:fs').appendFileSync(${JSON.stringify(calls)}, 'x')`)
   const activate = startActivation.getMockImplementation()!

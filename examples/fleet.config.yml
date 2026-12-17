@@ -11,8 +11,10 @@
     maxDurationMs: 1800000   # total duration limit for a run
     idleTimeoutMs: 600000    # warn at 5m, stop at 10m without effective progress
     baseRef: HEAD
+    verification:
+      isolation: bwrap
     fallback:
-      enabled: true
+      enabled: false  # Set true to opt into a single Codex to Antigravity handoff.
       from: codex
       to: agy
     deliver:
