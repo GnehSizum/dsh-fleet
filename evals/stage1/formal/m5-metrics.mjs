@@ -148,10 +148,20 @@ function breakdown(row) {
   const lower = known([rootKnown, ...billable.map(i => i.knownTokens)])
   const reported = number(row.tokens)
   const reportedKnown = number(row.knownTokens) ?? reported
+  // Reconcile the measured subtotal before masking incomplete root or
+  // verifier costs. A reservation must never contribute to this sum.
+  const unmeteredAttempts = number(row.unmeteredAttempts)
+  const rootAttempts = number(root?.unmeteredAttempts)
+  const incompleteRoot = root?.meteringComplete === false || rootAttempts > 0 ||
+    unmeteredAttempts > 0 && rootAttempts === null
+  const incompleteVerifier = unmeteredAttempts > (rootAttempts ?? 0)
   const mismatch = (rootTokens !== null && rootKnown !== rootTokens) ||
     (reported !== null && attributed !== null && attributed !== reported) ||
-    (reportedKnown !== null && lower !== null && reportedKnown !== lower)
-  const tokens = mismatch || row.tokens === null || row.state === 'running' ? null : attributed
+    (reportedKnown !== null && lower !== null && reportedKnown !== lower) ||
+    (unmeteredAttempts > 0 && row.state === 'finished' &&
+      (reported !== null || attributed === null || attributed !== reportedKnown))
+  const tokens = mismatch || row.tokens === null || row.state === 'running' || row.meteringComplete === false ||
+    incompleteRoot || incompleteVerifier ? null : attributed
   const knownTokens = reportedKnown === null ? lower : Math.max(reportedKnown, lower ?? 0)
   const bound = sum(items.filter(i => i.rework).map(i => i.n))
   const ambiguous = !kinds.size && sum(items.filter(i => i.stage === 'builder').map(i => i.n)) > 1
@@ -160,7 +170,8 @@ function breakdown(row) {
   const boundRetries = sum(items.filter(i => i.retry).map(i => i.n))
   const retries = number(row.retry) ?? (missing ? null : boundRetries)
   const retryUnbound = retries !== boundRetries
-  return { items, rootTokens, rootKnown, missing, mismatch, tokens, knownTokens, reworks, unbound, retries, retryUnbound }
+  return { items, rootTokens: incompleteRoot ? null : rootTokens, rootKnown, incompleteVerifier, unmeteredAttempts,
+    missing, mismatch, tokens, knownTokens, reworks, unbound, retries, retryUnbound }
 }
 
 function outcome(row) {
@@ -235,17 +246,24 @@ function groupMetrics(group, rows) {
   const builder = stageTotal(items.filter(i => worker.includes(i.stage)))
   const root = { tokens: complete(rows.map(r => r.rootTokens)), knownTokens: known(rows.map(r => r.rootKnown)) }
   const review = stageTotal(items.filter(i => ['evidence', 'verifier', 'review'].includes(i.stage)))
+  const byStage = Object.fromEntries(stages.map(stage => [stage, stageTotal(items.filter(i => i.stage === stage))]))
+  if (rows.some(r => r.incompleteVerifier)) {
+    byStage.verifier.tokens = null
+    review.tokens = null
+  }
   const overhead = shares({ tokens: complete([root.tokens, review.tokens]), knownTokens: known([root.knownTokens, review.knownTokens]) })
   const unbound = gaps || rows.some(r => r.unbound)
   const retryUnbound = gaps || rows.some(r => r.retryUnbound)
   return {
     runs: rows.length, success, failure: subset('failure').length, missing: subset('missing').length,
     successRate: success / rows.length, ...total,
+    ...pilotBatch.order.includes(group) && { meteringComplete: total.tokens !== null,
+      unmeteredAttempts: complete(rows.map(r => r.unmeteredAttempts)) },
     perSuccess: Object.fromEntries(Object.entries(total).map(([k, v]) => [k, ratio(v, success)])),
     failedRuns: totals(subset('failure')), unscoredRuns: totals(subset('missing')),
     missingTokens: count(rows, r => r.tokens === null), missingElapsedMs: count(rows, r => r.elapsedMs === null),
     missingRoot: count(rows, r => r.rootTokens === null), missingStages: gaps, mismatches: count(rows, r => r.mismatch),
-    root, stages: Object.fromEntries(stages.map(stage => [stage, stageTotal(items.filter(i => i.stage === stage))])),
+    root, stages: byStage,
     builder: shares(builder), overhead,
     reworks: complete(rows.map(r => r.reworks)), reworkedRuns: rows.some(r => r.reworks === null) ? null : count(rows, r => r.reworks > 0),
     retries: complete(rows.map(r => r.retries)), retry: shares(stageTotal(items.filter(i => i.retry), retryUnbound)),
@@ -260,7 +278,8 @@ function groupMetrics(group, rows) {
 
 function comparison({ serial, dual }, rows) {
   if (!serial || !dual) return null
-  const view = ({ elapsedMs, tokens, knownTokens, successRate, team }) => ({ elapsedMs, tokens, knownTokens, successRate, ...team })
+  const view = ({ elapsedMs, tokens, knownTokens, meteringComplete, unmeteredAttempts, successRate, team }) =>
+    ({ elapsedMs, tokens, knownTokens, meteringComplete, unmeteredAttempts, successRate, ...team })
   const keys = group => rows.filter(r => r.group === group).map(r => r.pair).sort()
   const paired = keys('serial').every(Boolean) && isDeepStrictEqual(keys('serial'), keys('dual'))
   return { serial: view(serial), dual: view(dual), paired,
@@ -336,6 +355,10 @@ export function summary(report) {
     lines.push(`${id} 成功/失败/缺测 ${g.success}/${g.failure}/${g.missing}（成功率 ${percent(g.successRate)}）` +
       ` | 合计 ${lower(g.tokens, g.knownTokens)} token，${lower(g.elapsedMs, g.knownElapsedMs)} ms | 每成功 ${per}` +
       ` | 编排审查 ${percent(g.overhead.share)}，重试返工 ${percent(g.retryOrRework.share)} | 用量缺测 ${g.missingTokens}`)
+    if (g.meteringComplete !== undefined) {
+      const cost = g.meteringComplete ? '成本计量完整' : '成本计量不完整，完整成本不可判定（≥ 表示已知下限）'
+      lines.push(`  ${cost}，未计量 DSH 失败尝试 ${value(g.unmeteredAttempts)} 次`)
+    }
     if (g.team) {
       const t = g.team
       lines.push(`  峰值 ${value(t.peakConcurrency)}，串行回退 ${value(t.serialFallbacks)}，集成 ${value(t.integrationMs, ' ms')}，` +

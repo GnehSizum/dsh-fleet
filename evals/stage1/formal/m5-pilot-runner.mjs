@@ -19,6 +19,18 @@ const save = (path, value) => writeFileSync(path, typeof value === 'string' ? va
   { flag: 'wx', mode: 0o600, flush: true })
 const charge = row => row.tokens ?? Math.max(row.knownTokens ?? 0, pilot.perRun.tokens)
 
+function canContinue(row) {
+  if (row.state !== 'finished' || row.stopReason || row.deviations.length || row.success === null ||
+      row.elapsedMs == null || row.elapsedMs >= pilot.perRun.elapsedMs ||
+      row.knownTokens === null || row.knownTokens >= pilot.perRun.tokens) return false
+  if (row.tokens !== null) return row.tokens === row.knownTokens
+  if (!row.success || row.meteringComplete !== false || !(row.unmeteredAttempts > 0) ||
+      row.missingTelemetry || row.pendingVerifiers || row.root.model !== pilot.root.model ||
+      row.root.effort !== pilot.root.effort) return false
+  const group = metrics([row]).groups[row.group]
+  return group.success === 1 && !group.mismatches && !group.missingStages
+}
+
 function secure(path, file = false) {
   const stat = lstatSync(path)
   assert.ok(realpathSync(path) === path && stat.uid === process.geteuid() &&
@@ -67,9 +79,7 @@ export function reserve(out, group) {
   }
   const { previousTokens, batchStartedAt, rows } = readBatch(out)
   assert.equal(rows.length + 1, seq)
-  assert.ok(rows.every(row => row.state === 'finished' && !row.stopReason && !row.deviations.length &&
-    row.tokens !== null && row.tokens === row.knownTokens && row.success !== null &&
-    row.tokens < pilot.perRun.tokens && row.elapsedMs != null && row.elapsedMs < pilot.perRun.elapsedMs))
+  assert.ok(rows.every(canContinue))
   const slot = { seq, group, batchId: pilot.batchId, batchStartedAt, previousTokens, task: 'fixture', rep: 'r1',
     protocolHash: protocolHash() }
   assert.equal(budget(slot), null)
@@ -103,8 +113,10 @@ export function report(out) {
   if (!eligible) comparison.speedup = null
   result.concurrentComparison = !!eligible
   result.budgetDebited = rows.reduce((sum, r) => sum + charge(r), 0)
+  result.budgetRemaining = { batchTokens: pilot.batch.tokens - result.budgetDebited }
   result.stops = rows.map(row => ({ group: row.group, stopReason: row.stopReason, deviations: row.deviations,
-    lateUsage: row.lateUsage, budgetRemaining: row.budgetRemaining }))
+    lateUsage: row.lateUsage, budgetDebited: charge(row), budgetRemaining: row.budgetRemaining ?? {
+      slotTokens: pilot.perRun.tokens - charge(row), batchTokens: pilot.batch.tokens - row.previousTokens - charge(row) } }))
   const dir = mkdtempSync(join(out, 'report-'))
   save(join(dir, 'metrics.json'), result)
   const table = ['| 组 | Builder token | 编排审查 token | 重试返工 token | 失败 token | 未评分 token |',
@@ -113,10 +125,11 @@ export function report(out) {
       ...[g.builder, g.overhead, g.retryOrRework, g.failedRuns, g.unscoredRuns].map(item =>
         item.tokens ?? (item.knownTokens == null ? '未知' : '≥' + item.knownTokens))].join(' | ') + ' |')]
   save(join(dir, 'metrics.md'), ['# M5 试点', summary(result).replaceAll('\n', '  \n'), table.join('\n'),
-    '双并发/串行 token 比 ' + (comparison.tokenRatioDualSerial ?? '未知'),
+    '双并发/串行 token 比 ' + (comparison.tokenRatioDualSerial ?? '不可判定'),
     eligible ? '只描述本次配对。' : '缺少成功配对或双并发未达到峰值 2，不能判定加速。',
     '保留旧 D/C 1.5× 对照，门禁暂缓。宿主裁决待定。', '',
-    ...rows.map(r => `- ${r.group} 停止原因 ${r.stopReason ?? '无'}，协议偏差 ${r.deviations.join('、') || '无'}，预算扣除 ${r.budgetDebited}`),
+    `预算累计扣除（含预留）${result.budgetDebited} token，批次剩余 ${result.budgetRemaining.batchTokens} token。`,
+    ...result.stops.map(r => `- ${r.group} 停止原因 ${r.stopReason ?? '无'}，协议偏差 ${r.deviations.join('、') || '无'}，预算扣除 ${r.budgetDebited}`),
     ''].join('\n\n'))
   return { dir, ...result }
 }
@@ -260,7 +273,7 @@ export async function supervise(row, host, launch, audit, protocol, meter) {
     if (!row.stopReason && (row.process.code !== 0 || !meter.final)) stop('root_failed')
     if (!row.stopReason && (!guarded || !protocol.complete())) deviation('incomplete_protocol')
     if (!row.stopReason && !row.root.model) deviation('missing_root_model')
-    if (!row.stopReason && row.tokens === null) stop('missing_telemetry')
+    if (!row.stopReason && row.missingTelemetry) stop('missing_telemetry')
   } finally {
     clearTimeout(timer)
     clearInterval(interval)
@@ -298,9 +311,14 @@ export async function sample(slot, host) {
     if (!row.stopReason) {
       const passed = await audit.passed(detail, protocol)
       const measured = metrics([row]).groups[slot.group]
-      assert.equal(measured.tokens, row.tokens)
-      assert.equal(measured.mismatches, 0)
-      if (host.interrupted?.()) {
+      if (measured.tokens !== row.tokens || measured.knownTokens !== row.knownTokens ||
+          measured.mismatches || measured.missingStages) {
+        row.tokens = null
+        row.knownTokens = measured.knownTokens
+        row.meteringComplete = false
+        row.missingTelemetry = true
+        row.stopReason = 'missing_telemetry'
+      } else if (host.interrupted?.()) {
         row.humanIntervention = true
         row.stopReason = 'interrupted'
       } else {
@@ -365,7 +383,8 @@ export async function main(args) {
     const row = await sample(slot, host)
     publish(out, row)
     return { seq: row.seq, group: row.group, state: row.state, success: row.success, stopReason: row.stopReason,
-      tokens: row.tokens, knownTokens: row.knownTokens, budgetRemaining: row.budgetRemaining }
+      tokens: row.tokens, knownTokens: row.knownTokens, unmeteredAttempts: row.unmeteredAttempts,
+      meteringComplete: row.meteringComplete, budgetDebited: row.budgetDebited, budgetRemaining: row.budgetRemaining }
   } finally {
     process.off('SIGTERM', interrupt)
     process.off('SIGINT', interrupt)

@@ -365,7 +365,7 @@ rev2 样本 096（01/r1/C）的事件文件为空，会话目录为空，SQLite 
 
 ### M5 试点宿主执行器
 
-2026-12-17 宿主批准修订 single 等待机制并新开 `M5-C2-v2`，沿用[冻结协议](evals/stage1/formal/M5-PILOT.md)的单批预算 3,600,000 token / 3 小时。`M5-C2-v1` 因 single 密集轮询超限中断，保留原记录、禁止重跑，已用 1,222,411 token 另列对账。
+2026-12-17 宿主批准修订 DSH 重试遥测并新开 `M5-C2-v5`。沿用[冻结协议](evals/stage1/formal/M5-PILOT.md)的被测提交 `54c3ebe`、协议摘要 `48ebb050…` 和单批预算。v1 至 v4 原样保留，禁止续跑、覆盖或重新判分。
 
 Linux、可嵌套 bwrap、Node 24+、同一 Node 工具链下的 pnpm、DSH 和 Codex CLI、锁定依赖及 `pnpm build` 产物就绪后，在源码根目录运行以下**离线预检**。它断网使用空凭据，核实三组构建、隔离、空根会话的创建与续用、工具执行前拦截、单票阻塞等待及临时审批，输出 `singleWait: true`、`modelCalls: 0`。
 
@@ -377,11 +377,15 @@ node --import ./tests/support/register-ts.mjs "$runner" --preflight
 **以下每条 `--slot` 都会启动真实模型。** 宿主先单独留存绑定摘要、版本、账户、范围和预算的批次签字。执行器不核验外部签字。首次使用仓库外全新的私有目录，每次只选对应一行，检查结果后按顺序继续。每位独立建库和 profile，只读挂载本机 DSH 和 Codex 登录文件。团队审批绑定刚创建的 sessionId 和部署哈希，沿用 `fleet_wait`。单票关闭团队，仅用 `bash` 执行 `node m25-wait.mjs <ticketId>` 等待。
 
 ```sh
-out="$HOME/.local/state/dsh-fleet-evals/M5-C2-v2"
+out="$HOME/.local/state/dsh-fleet-evals/M5-C2-v5"
 node --import ./tests/support/register-ts.mjs "$runner" --slot single --out "$out"
 node --import ./tests/support/register-ts.mjs "$runner" --slot serial --out "$out"
 node --import ./tests/support/register-ts.mjs "$runner" --slot dual --out "$out"
 node --import ./tests/support/register-ts.mjs "$runner" --report --out "$out"
 ```
 
-每位上限 45 分钟和 120 万 token，整批含间隔共 3 小时和 360 万 token。迟报可越线。停止时向 runner 发送 SIGTERM，等待落盘。退出 2 表示中断，1 表示拒绝或异常，0 只表示流程完成。中断或缺测暂停批次，缺用量至少预留整位额度。已占位目录禁止重跑，强杀后保留预约和现场。逐位结果在 `results/001.json` 至 `003.json`，原始会话、审批、DB 与证据留在私有批次目录。仅分享 `--report` 每次新建的聚合 JSON 和 Markdown。双并发峰值未达 2 时不判定加速。旧门禁、团队默认关闭与 Agy 禁用约束不变。
+每位上限 45 分钟和 120 万 token，整批含间隔共 3 小时和 360 万 token。迟报可越线。停止时向 runner 发送 SIGTERM，等待落盘。退出 2 表示中断，1 表示拒绝或异常，0 只表示流程完成。已占位目录禁止重跑，强杀后保留预约和现场。
+
+**质量与成本分别判定。** 仅 DSH 丢弃的 `assistant/attempt` 缺 usage 且其余计量、身份、协议与验收全部通过时，可记录 `state=finished`、`success=true`。此时 `unmeteredAttempts>0`、`meteringComplete=false`、`tokens=null`，`knownTokens` 仅为下限。预算按 120 万与已知下限的较大值预留，未触线且预算允许时可继续下一位。已有 usage 的重试照常计费。已提交的 `assistant/message` 缺 usage、步骤缺测或用量无法核对仍以 `missing_telemetry` 中断并暂停批次。
+
+逐位结果在 `results/001.json` 至 `003.json`，原始会话、审批、DB 与证据留在私有批次目录。仅分享 `--report` 每次新建的聚合 JSON 和 Markdown。报告中 ≥ 表示已知下限，计量不完整时无法判定完整 token 成本或相关比值。双并发峰值未达 2 时不判定加速。旧 1.5× 门禁、团队默认关闭与 Agy 禁用约束不变。

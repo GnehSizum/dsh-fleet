@@ -73,7 +73,7 @@ export function apply(ctx) {
       send({ type, sessionId: session.id, turn: data.turn, step: data.step })
     } else if (online && (type === 'assistant/message' || type === 'assistant/attempt')) {
       const usage = data.usage ?? data.stream?.findLast(x => x.chunk?.type === 'usage')?.chunk.usage
-      send({ type: 'attempt', sessionId: session.id, seq, usage })
+      send({ type: 'attempt', sessionId: session.id, seq, source: type, committed: type === 'assistant/message', usage })
     }
   })
   async function start() {

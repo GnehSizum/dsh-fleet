@@ -16,9 +16,12 @@ import { metrics } from '../evals/stage1/formal/m5-metrics.mjs'
 import { contractProbe, deployment, materialize, pilot, plan, recordSchema } from '../evals/stage1/formal/m5-pilot.mjs'
 import { Audit, receipt } from '../evals/stage1/formal/m5-pilot-audit.mjs'
 import { bindApproval } from '../evals/stage1/formal/m5-pilot-host.mjs'
+import { apply } from '../evals/stage1/formal/m5-pilot-hook.mjs'
 import { Meter, budget } from '../evals/stage1/formal/m5-pilot-meter.mjs'
 import { Protocol, prompt, singleWait } from '../evals/stage1/formal/m5-pilot-protocol.mjs'
 import { main, publish, report, reserve, sample, supervise } from '../evals/stage1/formal/m5-pilot-runner.mjs'
+
+vi.mock('@deepseek-ai/dsh-headless', () => ({ inject: [] }))
 
 const dirs = []
 async function scratch() {
@@ -174,6 +177,97 @@ it('ends on non-ready terminal states and rejects missing, unbound or failed wai
   }
 })
 
+const discarded = { type: 'attempt', seq: 1, source: 'assistant/attempt', committed: false }
+const committed = { type: 'attempt', seq: 2, source: 'assistant/message', committed: true }
+const step = (sessionId, attempts) => [
+  { type: 'model', ...selection }, { type: 'step/start', turn: 1, step: 1 },
+  ...attempts, { type: 'step/end', turn: 1, step: 1 },
+].map(event => ({ ...event, sessionId }))
+
+it('labels the original session events in the hook, retaining streamed retry usage', () => {
+  // Hold startup before the guard or headless driver can run.
+  let receive
+  const ctx = {
+    get: key => key === 'loader' ? { await: () => new Promise(() => {}) } : { sessionId: 'root' },
+    on(name, fn) { if (name === 'session/event') receive = fn },
+  }
+  const events = []
+  vi.stubEnv('M5_PHASE', 'run')
+  const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(line => events.push(JSON.parse(line)))
+  try {
+    apply(ctx)
+    const usage = { totalTokens: 7 }
+    receive({ id: 'root' }, { type: 'assistant/attempt', seq: 1, data: { stream: [] } })
+    receive({ id: 'root' }, { type: 'assistant/message', seq: 2, data: {} })
+    receive({ id: 'root' }, { type: 'assistant/attempt', seq: 3, data: {
+      stream: [{ type: 'chunk', chunk: { type: 'usage', usage } }] } })
+    receive({ id: 'root' }, { type: 'assistant/message', seq: 4, data: { usage } })
+    expect(events).toEqual([discarded, committed, { ...discarded, seq: 3, usage }, { ...committed, seq: 4, usage }]
+      .map(event => ({ ...event, sessionId: 'root' })))
+  } finally {
+    stdout.mockRestore()
+    vi.unstubAllEnvs()
+  }
+})
+
+it('counts discarded attempts once across root and verifier without inventing usage', () => {
+  const meter = new Meter('root')
+  const id = 'fleet-verifier-' + randomUUID()
+  const message = { ...committed, usage: { totalTokens: 7 } }
+  for (const event of [
+    { type: 'session', sessionId: 'root' },
+    ...step('root', [discarded, discarded, message]),
+    { type: 'status', phase: 'step_end', turn: 1, step: 1 },
+    ...step(id, [discarded, message]), { type: 'final' },
+  ]) meter.consume(event)
+  const events = [{ runId: 'r', eventId: 'r', stage: 'builder', totalTokens: 3 }]
+  expect(meter.account([{ events }])).toMatchObject({ unmeteredAttempts: 2, pendingVerifiers: 1,
+    missingTelemetry: true, knownTokens: 17, meteringComplete: false, tokens: null })
+  events.push({ runId: 'r', eventId: id, stage: 'verifier', totalTokens: 7 })
+  expect(meter.account([{ events }])).toMatchObject({ unmeteredAttempts: 2, missingTelemetry: false,
+    knownTokens: 17, meteringComplete: false, tokens: null, pendingVerifiers: 0,
+    root: { totalTokens: 7, knownTokens: 7, unmeteredAttempts: 1, meteringComplete: false } })
+  expect(meter.verifiers.get(id).summary()).toMatchObject({ totalTokens: 7, unmeteredAttempts: 1, meteringComplete: false })
+  events[1].totalTokens++
+  expect(meter.account([{ events }])).toMatchObject({ missingTelemetry: true, tokens: null })
+  expect(() => meter.consume({ ...discarded, usage: { totalTokens: 1 } })).toThrow()
+})
+
+it('bills a measured discarded attempt once alongside the committed message', () => {
+  const meter = new Meter('root')
+  const retry = { ...discarded, usage: { totalTokens: 4 } }
+  for (const event of [
+    { type: 'session', sessionId: 'root' },
+    ...step('root', [retry, retry, { ...committed, usage: { totalTokens: 7 } }]),
+    { type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { totalTokens: 11 } }, { type: 'final' },
+  ]) meter.consume(event)
+  expect(meter.account([{ events: [{ runId: 'r', eventId: 'r', stage: 'builder', totalTokens: 3 }] }]))
+    .toMatchObject({ tokens: 14, knownTokens: 14, meteringComplete: true, unmeteredAttempts: 0,
+      root: { totalTokens: 11, meteringComplete: true } })
+})
+
+it('keeps verifier-only gaps out of the complete cost while preserving measured root and quality', () => {
+  const row = contractProbe('single')
+  const id = 'fleet-verifier-' + randomUUID()
+  row.costs[0].events[1].eventId = id
+  const meter = new Meter('root')
+  const message = { ...committed, usage: { totalTokens: 1 } }
+  for (const event of [
+    { type: 'session', sessionId: 'root' }, ...step('root', [message]),
+    ...step(id, [discarded, message]), { type: 'final' },
+  ]) meter.consume(event)
+  Object.assign(row, meter.account(row.costs))
+  expect(metrics([recordSchema.parse(row)]).groups.single).toMatchObject({
+    success: 1, meteringComplete: false, tokens: null, knownTokens: 3, unmeteredAttempts: 1,
+    root: { tokens: 1 }, stages: { verifier: { tokens: null, knownTokens: 1 } },
+    overhead: { tokens: null, knownTokens: 2, share: null }, mismatches: 0,
+  })
+  for (const change of [{ tokens: 3 }, { meteringComplete: true }, { unmeteredAttempts: 0 },
+    { unmeteredAttempts: -1 }, { knownTokens: null }, { missingTelemetry: true }]) {
+    expect(recordSchema.safeParse({ ...row, ...change }).success).toBe(false)
+  }
+})
+
 it('deduplicates projection, attempts, pending verifier, notification and partial cost', () => {
   const meter = new Meter('root')
   meter.consume({ type: 'session', sessionId: 'root' })
@@ -241,6 +335,103 @@ it('reports a measured paired speedup only with two successful teams at the requ
 const frame = event => 'console.log(' + JSON.stringify(JSON.stringify(event)) + ')\n'
 const hook = (type, host) => frame({ type, sessionId: host.sessionId, nonce: randomUUID() })
 const launch = (dir, code) => () => ({ file: process.execPath, args: ['-e', code], cwd: dir, env: {} })
+
+it.each([
+  ['committed message', [committed]],
+  ['unmarked event', [{ type: 'attempt', seq: 2 }]],
+  ['conflicting markers', [discarded, { ...committed, committed: false, usage: { totalTokens: 2 } }]],
+  ['discarded attempt without a message', [discarded]],
+  ['mixed retry and missing message', [discarded, committed]],
+  ['partial attempt', [{ ...discarded, usage: { inputTokens: 1 } }, { ...committed, usage: { totalTokens: 1 } }]],
+])('stops for missing_telemetry on %s even with a step projection', async (_, attempts) => {
+  const host = await fixture(await scratch(), 'single')
+  const { dir, sessionId } = host
+  const row = { startedAt: Date.now(), batchStartedAt: Date.now(), previousTokens: 0, deviations: [] }
+  const code = hook('guard', host) + [
+    { type: 'session', sessionId }, ...step(sessionId, attempts),
+    { type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { totalTokens: 2 } }, { type: 'final' },
+  ].map(frame).join('')
+  const audit = { costs: [{ events: [{ stage: 'builder', eventId: 'r', runId: 'r', totalTokens: 3 }] }], poll() {} }
+  await supervise(row, host, launch(dir, code)(), audit, { complete: () => true }, new Meter(sessionId))
+  expect(row).toMatchObject({ stopReason: 'missing_telemetry', missingTelemetry: true, meteringComplete: false,
+    tokens: null, knownTokens: 5, root: { totalTokens: null } })
+})
+
+it('publishes serial quality with a lower bound, reserves the full slot and admits dual after a legacy single', async () => {
+  const out = await scratch()
+  const single = { ...contractProbe('single'), ...reserve(out, 'single').slot, deviations: [], budgetDebited: 3 }
+  for (const item of [single, single.root]) {
+    delete item.unmeteredAttempts
+    delete item.meteringComplete
+  }
+  publish(out, single)
+  const { slot, dir } = reserve(out, 'serial')
+  const host = await fixture(dir, 'serial')
+  new TicketStore(join(host.stateDir, 'fleet.sqlite')).close()
+  const { costs, tickets, team } = contractProbe('serial')
+  const message = { ...committed, usage: { totalTokens: 1 } }
+  const frames = [{ type: 'session', sessionId: host.sessionId }, ...step(host.sessionId, [discarded, message]),
+    { type: 'status', phase: 'step_end', turn: 1, step: 1 }]
+  for (const cost of costs) {
+    const id = 'fleet-verifier-' + randomUUID()
+    cost.events[1].eventId = id
+    frames.push(...step(id, [message]))
+  }
+  host.launch = launch(dir, hook('guard', host) + [...frames, { type: 'final' }].map(frame).join(''))
+  // Supply the audited fixture while exercising real supervision, metering,
+  // finalization, seals and batch admission. The Fleet audit is tested below.
+  vi.spyOn(Protocol.prototype, 'complete').mockReturnValue(true)
+  vi.spyOn(Audit.prototype, 'poll').mockImplementation(function () { this.costs = costs })
+  vi.spyOn(Audit.prototype, 'export').mockReturnValue({ costs, tickets, team })
+  vi.spyOn(Audit.prototype, 'passed').mockResolvedValue(true)
+  const row = await sample(slot, host)
+  expect(row).toMatchObject({ state: 'finished', success: true, stopReason: null, unmeteredAttempts: 1,
+    meteringComplete: false, tokens: null, knownTokens: 5, budgetDebited: 1_200_000,
+    budgetRemaining: { slotTokens: 0, batchTokens: 2_399_997 } })
+  publish(out, row)
+  const dual = reserve(out, 'dual').slot
+  expect(dual.previousTokens).toBe(1_200_003)
+  publish(out, { ...contractProbe('dual'), ...dual, deviations: [], budgetDebited: 5 })
+  const result = await main(['--report', '--out', out])
+  expect(result).toMatchObject({ budgetDebited: 1_200_008, budgetRemaining: { batchTokens: 2_399_992 },
+    groups: { single: { meteringComplete: true, tokens: 3, unmeteredAttempts: null },
+      serial: { success: 1, missing: 0, unmeteredAttempts: 1, meteringComplete: false, tokens: null,
+        knownTokens: 5, perSuccess: { tokens: null, knownTokens: 5 }, root: { tokens: null, knownTokens: 1 },
+        overhead: { tokens: null, knownTokens: 3 }, builder: { tokens: 2 } } },
+    serialVsDual: { tokenRatioDualSerial: null, paired: true } })
+  expect(result.stops[1]).toMatchObject({ stopReason: null, budgetRemaining: { batchTokens: 2_399_997 } })
+  const md = readFileSync(join(result.dir, 'metrics.md'), 'utf8')
+  expect(md).toContain('合计 ≥5 token')
+  expect(md).toContain('成本计量不完整')
+  expect(md).toContain('未计量 DSH 失败尝试 1 次')
+  expect(md).toContain('双并发/串行 token 比 不可判定')
+})
+
+it.each(['legacy gap', 'missing gate', 'missing model', 'failed quality', 'other gap', 'over limit'])(
+  'does not resume a batch on a lower bound with %s', async reason => {
+    const out = await scratch()
+    const row = { ...contractProbe('single'), ...reserve(out, 'single').slot, deviations: [],
+      tokens: null, meteringComplete: false, unmeteredAttempts: 1, budgetDebited: 1_200_000 }
+    row.root.unmeteredAttempts = 1
+    row.root.meteringComplete = false
+    if (reason === 'legacy gap') {
+      for (const item of [row, row.root]) {
+        delete item.unmeteredAttempts
+        delete item.meteringComplete
+      }
+    }
+    if (reason === 'missing gate') row.tickets[0].runs[0].gate0Passed = null
+    if (reason === 'missing model') row.root.model = null
+    if (reason === 'failed quality') row.success = false
+    if (reason === 'other gap') row.costs[0].events[0].partialUsage = true
+    if (reason === 'over limit') {
+      row.root.totalTokens = row.root.knownTokens = 1_200_001
+      row.knownTokens = row.budgetDebited = 1_200_003
+    }
+    publish(out, row)
+    expect(report(out).budgetDebited).toBe(row.budgetDebited)
+    expect(() => reserve(out, 'serial')).toThrow()
+  })
 
 it.each(['single', 'serial'])('holds a rapid second %s wait without delaying a budget stop', async group => {
   const host = await fixture(await scratch(), group)

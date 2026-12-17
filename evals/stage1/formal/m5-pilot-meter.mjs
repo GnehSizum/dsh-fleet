@@ -53,7 +53,13 @@ class Session {
     else if (type === 'step/end') this.row(turn, step).closed = true
     else if (type === 'attempt') {
       assert.ok(this.current && Number.isSafeInteger(seq))
-      const entry = usage(event.usage, true)
+      // Only a positively identified discarded attempt may lack a sample.
+      // Keep its seq for deduplication, including on conflicting replays.
+      const discarded = event.source === 'assistant/attempt' && event.committed === false
+      const committed = event.source === 'assistant/message' && event.committed === true
+      const legacy = event.source === undefined && event.committed === undefined
+      const sample = discarded && event.usage == null ? null : usage(event.usage, true)
+      const entry = { discarded, committed, legacy, sample }
       if (this.current.attempts.has(seq)) assert.deepEqual(this.current.attempts.get(seq), entry)
       this.current.attempts.set(seq, entry)
     } else if (type === 'status' && ['step_start', 'step_end'].includes(phase)) {
@@ -69,18 +75,27 @@ class Session {
 
   summary() {
     const rows = [...this.steps.values()].map(({ attempts, closed, projection }) => {
-      const values = [...attempts.values()]
+      const entries = [...attempts.values()]
+      const values = entries.map(e => e.sample).filter(v => v !== null)
       const known = max(projection?.known, sum(values.map(v => v.known)))
-      const total = values.length ? complete(values.map(v => v.total)) : projection?.total
+      // Headless omits step_end usage after an unmetered retry. Require a
+      // committed sample in that step, even if a projection is available.
+      const identified = entries.every(e => e.legacy) ||
+        entries.every(e => e.discarded || e.committed) && entries.some(e => e.committed)
+      const total = entries.length ? complete(values.map(v => v.total)) : projection?.total
       const conflict = projection?.total != null && total !== projection.total
       const field = key => closed ? projection?.[key] ?? complete(values.map(v => v[key])) : null
-      return { known, inputTokens: field('inputTokens'), outputTokens: field('outputTokens'),
-        total: closed && !conflict && total === known ? total : null }
+      return { known, unmeteredAttempts: entries.length - values.length,
+        inputTokens: field('inputTokens'), outputTokens: field('outputTokens'),
+        total: closed && identified && !conflict && total === known ? total : null }
     })
+    const unmeteredAttempts = rows.reduce((n, row) => n + row.unmeteredAttempts, 0)
+    const totalTokens = complete(rows.map(row => row.total))
     return { model: this.model?.model ?? null, provider: this.model?.provider ?? null,
       effort: this.model?.reasoningEffort ?? null, steps: rows.length,
       inputTokens: complete(rows.map(row => row.inputTokens)), outputTokens: complete(rows.map(row => row.outputTokens)),
-      totalTokens: complete(rows.map(row => row.total)), knownTokens: sum(rows.map(row => row.known)) }
+      totalTokens, knownTokens: sum(rows.map(row => row.known)), unmeteredAttempts,
+      meteringComplete: totalTokens !== null && !unmeteredAttempts }
   }
 }
 
@@ -121,7 +136,13 @@ export class Meter {
     const root = { ...this.root.summary(), sessionId: this.id, invalid: this.invalid, final: this.final }
     const known = [root.knownTokens]
     const exact = [root.totalTokens]
-    const pending = new Map(this.verifiers)
+    const pending = new Map()
+    let unmeteredAttempts = root.unmeteredAttempts
+    for (const [id, verifier] of this.verifiers) {
+      const session = verifier.summary()
+      pending.set(id, session)
+      unmeteredAttempts += session.unmeteredAttempts
+    }
     const events = new Map()
     let builders = 0
     const notices = []
@@ -142,7 +163,7 @@ export class Meter {
         if (['evidence', 'review'].includes(e.stage) && lower === null) continue
         if (['builder', 'retry'].includes(e.stage)) builders++
         if (e.stage === 'verifier') {
-          const session = pending.get(e.eventId)?.summary()
+          const session = pending.get(e.eventId)
           pending.delete(e.eventId)
           lower = max(lower, session?.knownTokens ?? null)
           if (!session?.model || total !== session.totalTokens) total = null
@@ -151,11 +172,13 @@ export class Meter {
         exact.push(total)
       }
     }
-    for (const session of pending.values()) known.push(session.summary().knownTokens)
+    for (const session of pending.values()) known.push(session.knownTokens)
     const notificationTokensInRoot = sum(notices)
     known[0] = max(known[0], notificationTokensInRoot)
-    const tokens = builders && this.open && this.final && root.model && !this.invalid && !pending.size &&
+    const measured = builders && this.open && this.final && root.model && !this.invalid && !pending.size &&
       known[0] === root.totalTokens ? complete(exact) : null
-    return { root, tokens, knownTokens: sum(known), notificationTokensInRoot, pendingVerifiers: pending.size }
+    const tokens = unmeteredAttempts ? null : measured
+    return { root, tokens, knownTokens: sum(known), unmeteredAttempts, meteringComplete: tokens !== null,
+      missingTelemetry: measured === null, notificationTokensInRoot, pendingVerifiers: pending.size }
   }
 }

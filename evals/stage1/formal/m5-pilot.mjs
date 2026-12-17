@@ -120,7 +120,9 @@ export function materialize(project) {
 // Schema for the normalized runner export, not a replacement approval or a
 // second ledger. Null is an observation gap; omitted fields are schema drift.
 const n = z.int().nonnegative()
-const usage = z.object({ totalTokens: n.nullable(), knownTokens: n.nullable() })
+// Pre-v5 records have neither field. Do not synthesize retry counts for them.
+const metering = { unmeteredAttempts: n.optional(), meteringComplete: z.boolean().optional() }
+const usage = z.object({ totalTokens: n.nullable(), knownTokens: n.nullable(), ...metering })
 const attempt = z.object({
   runId: z.string(), generation: n, gate0Passed: z.boolean().nullable(), productionAccepted: z.boolean().nullable(),
   evidenceDigest: z.string().nullable(), reviewVerdict: z.string().nullable(), crossFamily: z.boolean().nullable(),
@@ -136,6 +138,7 @@ export const recordSchema = z.object({
   batchId: z.literal(pilot.batchId), seq: n, task: z.literal('fixture'), rep: z.literal('r1'), group: z.enum(pilot.order),
   state: z.enum(['finished', 'interrupted']), success: z.boolean().nullable(), stopReason: z.string().nullable(),
   elapsedMs: n.nullable(), tokens: n.nullable(), knownTokens: n.nullable(), retry: n, reworks: n,
+  ...metering, missingTelemetry: z.boolean().optional(),
   root: usage.extend({ model: z.string().nullable(), effort: z.string().nullable(), final: z.boolean() }),
   costs: z.array(z.object({ ticketId: z.string(), stages: z.object({ builder: z.object({ count: n, unknownUsage: n,
     durationMs: n, totalTokens: n.nullable() }) }).loose(), events: z.array(z.object({
@@ -144,6 +147,19 @@ export const recordSchema = z.object({
   tickets: z.array(z.object({ runs: z.array(attempt) })), team: team.nullable(),
 }).refine(r => pilot.order[r.seq - 1] === r.group && (r.group === 'single' ? !r.team :
   r.team?.maxConcurrency === (r.group === 'serial' ? 1 : 2)), 'Invalid pilot slot')
+  .refine(r => {
+    const { root, unmeteredAttempts, meteringComplete, tokens, knownTokens } = r
+    if (unmeteredAttempts === undefined && meteringComplete === undefined) {
+      return root.unmeteredAttempts === undefined && root.meteringComplete === undefined
+    }
+    if (unmeteredAttempts === undefined || meteringComplete !== (tokens !== null)) return false
+    if (root.unmeteredAttempts !== undefined || root.meteringComplete !== undefined) {
+      if (root.unmeteredAttempts === undefined || root.unmeteredAttempts > unmeteredAttempts ||
+          root.meteringComplete !== (root.totalTokens !== null && root.unmeteredAttempts === 0)) return false
+    }
+    if (meteringComplete) return unmeteredAttempts === 0 && tokens === knownTokens && !r.missingTelemetry
+    return r.state !== 'finished' || unmeteredAttempts > 0 && knownTokens !== null && !r.missingTelemetry
+  }, 'Inconsistent pilot metering')
 
 // This probe has invented counts and IDs, is never persisted, and must not
 // appear in the trial report. Exercise both ingestion and the output fields.
@@ -156,7 +172,9 @@ export function contractProbe(group) {
   return {
     batchId: pilot.batchId, seq: pilot.order.indexOf(group) + 1, task: 'fixture', rep: 'r1', group,
     state: 'finished', success: true, stopReason: null, elapsedMs: 10, tokens, knownTokens: tokens, retry: 0, reworks: 0,
-    root: { totalTokens: 1, knownTokens: 1, model: reviewer.model, effort: reviewer.effort, final: true },
+    unmeteredAttempts: 0, meteringComplete: true,
+    root: { totalTokens: 1, knownTokens: 1, model: reviewer.model, effort: reviewer.effort, final: true,
+      unmeteredAttempts: 0, meteringComplete: true },
     costs: keys.map(runId => ({ ticketId: runId,
       stages: { builder: { count: 1, unknownUsage: 0, durationMs: 1, totalTokens: 1 } },
       events: ['builder', 'verifier'].map(stage => ({ runId, eventId: stage, stage, totalTokens: 1, durationMs: 1, failed: false })),
