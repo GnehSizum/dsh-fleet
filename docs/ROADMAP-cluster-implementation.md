@@ -120,9 +120,9 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
 - 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
-### 插件精简 P0（进行中，2026-12-17 三方评审）
+### 插件精简 P0（已完成，2026-12-17，提交 `6fdbf5f`）
 
-三方共识与 P0–P3 计划见 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](reviews/AGY-2026-12-17-SIMPLIFY.md)（Codex 工单 `#f0eca0bf`）。P0 当前范围：自动 `codex → agy` fallback 默认关闭/显式 opt-in；M6 讨论室独立为 `dsh-discussion-room` 或独立脚本；单票 Gate 0 对齐 Linux Bubblewrap 只读隔离（不可用默认拒绝，显式 host 回退标记验证等级）；冻结新核心功能并清理文档/兼容基线。
+三方共识与 P0–P3 计划见 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](reviews/AGY-2026-12-17-SIMPLIFY.md)（Codex 工单 `#f0eca0bf`）。P0 已落地：自动 `codex → agy` fallback 默认关闭/显式 opt-in；M6 讨论室独立为 `dsh-discussion-room` 或独立脚本；单票 Gate 0 默认对齐 Linux Bubblewrap 只读隔离（隔离失败拒绝，显式 `host` 回退标记 `unisolated` 并绑定缓存/证据/报告/审计）；README/VERIFIER/示例与兼容基线更新。合并后 `pnpm check` 1127 passed，4 skipped。P1 下一步：团队单存储、去除重复逻辑/遗留账本等。
 
 ### M7｜Gate 3、治理与维护债（按需启动）
 

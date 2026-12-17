@@ -254,7 +254,7 @@ Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acc
 
 **本轮不做**：Gate 2 Risk Tier/Critic/Challenger、Gate 3 Integration Worktree/Success Auditor、Best-of-N、模型委员会、完整 Quota Governor、`fleet_evidence_file`、厂商受控嵌套、DSH 上游外部任务成员、自动合并或推送。
 
-**M5–M7 后续计划（2026-12-17）**：三方复盘结论与分阶段计划见 [M5-M7-PLAN](M5-M7-PLAN.md) 与 [Agy 独立评审](reviews/AGY-2026-12-17.md)；M5-A、M5-B、M5-C1 已完成；M5-C2 小规模真实试点已执行 v5（三组质量通过、双并发峰值 2/提速 1.8559×，团队成本因 DSH 重试失败尝试无 usage 计量不完整），结果见 [M5-C2-RESULTS](evals/stage1/formal/M5-C2-RESULTS.md)；M6（安全与运维闭环；讨论室按精简评审改为独立插件/脚本 [dsh-discussion-room](M6-DISCUSSION-ROOM.md)，不进入 dsh-fleet 核心）与插件精简计划 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md)（P0 进行中）并行推进，按指标启动 M7（Gate 3 等）。
+**M5–M7 后续计划（2026-12-17）**：三方复盘结论与分阶段计划见 [M5-M7-PLAN](M5-M7-PLAN.md) 与 [Agy 独立评审](reviews/AGY-2026-12-17.md)；M5-A、M5-B、M5-C1 已完成；M5-C2 小规模真实试点已执行 v5（三组质量通过、双并发峰值 2/提速 1.8559×，团队成本因 DSH 重试失败尝试无 usage 计量不完整），结果见 [M5-C2-RESULTS](evals/stage1/formal/M5-C2-RESULTS.md)；M6（安全与运维闭环；讨论室按精简评审改为独立插件/脚本 [dsh-discussion-room](M6-DISCUSSION-ROOM.md)，不进入 dsh-fleet 核心）与插件精简计划 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md)（P0 已完成 `6fdbf5f`，P1 进行中）并行推进，按指标启动 M7（Gate 3 等）。
 
 ## 11. 明确不要做
 
