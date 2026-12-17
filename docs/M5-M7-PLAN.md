@@ -1,0 +1,42 @@
+# M5–M7 后续开发计划（2026-12-17 三方架构复盘）
+
+参与讨论：DeepSeek 主循环、Codex 工单 `#c03389eb`（plan 报告）、Agy 工单 `#401605b2`（独立评审，全文见 [reviews/AGY-2026-12-17.md](reviews/AGY-2026-12-17.md)）。
+
+## 当前基线判断
+
+- 单票 DEP 与 Gate 0/1 验收闭环较扎实；M1、M2 核心、M2.5 工程化、M3、M4 功能试点均已落地，M4 默认关闭。
+- M2.5 原 No-Go 与 1.5× 口径保留；真实成本门禁由宿主暂缓，不能把团队离线验证当作生产验收。
+- 原始 `1+1+N+3 Gates` 尚未全部实现：Gate 2/3 未建设；N 侧完整专家路由/Liaison/受控嵌套未建设。
+
+## 三方共同确认的关键缺口
+
+1. **DAG 依赖不传递代码状态**：下游任务 worktree 仍从主仓基线切出，看不到上游 task 的修改。
+2. **集成快照实用性不足**：仅 Git 受跟踪文件 + Bubblewrap 只读 `/work`，无 `node_modules`/缓存依赖，刚性拒跑 symlink/submodule，且仅支持 Linux bwrap。
+3. **静态团队绕过 Gate 1**：任务 `ready` 直接映射 `succeeded`，未强制 Verifier/返工；单票瞬态故障/小缺陷会导致整队失败止损。
+4. **宿主审批缺少代码级凭证**：`approval` 只是文本字段，根会话可自行填写；需宿主预批准文件/凭证或面板/CLI 确认并绑定 `planDigest`。
+5. **预算终态疑点**：末票首次上报超额用量时可能与 `succeeded` 并存，需复现并统一状态/停止原因；根会话遥测 `missing_root_model` 缺测待修。
+6. **安全/运维不对称**：单票 Gate 0 宿主测试在宿主裸跑而 M4 集成已用 Bubblewrap；默认 `codex→agy` fallback 仍可落到无 OS 文件沙箱的 Agy；SQLite/ledger 双存储崩溃可能阻断普通单票队列；冻结路径/残留写锁缺少受审计的 inspect/unfreeze/unlock 工具；无团队 HTTP API/只读 UI。
+7. **M2.5 指标口径问题**：rev2 中 C 为 1 代次 0/24、D 约 2 代次+Verifier 为 24/24，D/C≤1.5× 对强制返工题集数学上几乎不可达；不应盲目重跑 96 次。
+
+## 路线（按优先级）
+
+### M5｜团队工程可用性与质量/成本闭环
+
+- **M5-A 依赖传递与集成环境实用化**：下游任务获得上游已通过代码的受控基线提交；多依赖组合按拓扑应用并对冲突 fail-closed；最终集成快照按拓扑应用各任务相对各自 base 的变更；支持计划声明的只读依赖层（如 `node_modules`）与可写临时缓存；放宽未变更的安全基线 symlink/子模块；无自动 merge/push。
+- **M5-B Gate 1 衔接、审批与预算一致性**：计划 `verificationPolicy`/`requireVerifier`、预算内有限重试/返工；宿主不可伪造审批凭证；预算终态与延迟用量竞态修复；缺测/告警与双存储故障隔离。
+- **M5-C 成本口径校准与小规模实测**：修复根会话遥测缺测；保留旧 1.5× 记录，新增单位成功成本/编排审查开销占比；取得宿主批准后执行小规模真实单票 + 串行/双并发团队试点。
+
+### M6｜安全对齐、运维闭环与最小可观测性
+
+- 单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 显式 opt-in。
+- 团队恢复异常与普通队列隔离；评估/执行 ledger 迁入 SQLite 或保留文件时的崩溃一致性方案；提供受审计 inspect/unfreeze/unlock、终态 worktree/branch 清理。
+- `/fleet/api/teams*` 与极简只读团队视图（状态、DAG、预算、冻结、集成、取消/审批），单票详情显示 teamId。
+
+### M7｜Gate 3、治理与维护债（M5/M6 指标达标后按需启动）
+
+- 在受控 Integration Worktree 上建设 Gate 3 Success Auditor 与人工交付摘要（仍不自动 merge/push）。
+- `fleet_evidence_file` 分页取证、绿/黄/红配额水位、多语言反作弊扩展；拆解过大的 runtime/scheduler/db/client 文件。
+
+## 明确暂不做
+
+- 直接按旧口径重跑 96 次成本评测、先上 Gate 2 独立 Critic/Challenger、先烧重型 UI、默认启用团队或扩大并发 >2、LLM 动态拆票、受控厂商嵌套、自动 merge/commit/push、L4 人工逐工具弹窗。

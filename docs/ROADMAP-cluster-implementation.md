@@ -1,6 +1,6 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-17 三方架构复盘更新 M5–M7 计划），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。M5 进行中。
 > 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
 > 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](EVAL-stage1.md)。
@@ -104,6 +104,23 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 退出条件：未批准任务/路径/执行器、循环依赖、并发超限、单票及总预算耗尽、失败止损、取消级联均按预期处理；串行与合规双并发对照通过，完整 diff、构建、全量测试及端到端成本报告齐全。
 
 实现进度：**M4-A 已完成**（提交 `09c908f`）——新增仅 `team.enabled=true` 注册的 `fleet_team_start` 静态审批计划（`approval`、固定任务/DAG/路径/执行器/模型/预算、`planDigest` 冻结校验，拒绝 Agy、修改/追加、循环依赖与越界路径）；确定性 Foreman 按依赖顺序派发，仅满足 M2 隔离条件的两个独立任务可双并发、冲突时串行回退并审计；任务/团队预算耗尽、失败、阻塞、取消、越界、冻结路径、绑定异常均失败止损并级联取消、确认停止后释放租约；团队工单禁用自动重试/降级与普通续跑/恢复重写，重启不重派已预留尝试。**M4-B 已完成**（提交 `774b6a1`）——静态计划可冻结集成检查，全部任务成功后基于共同 baseCommit 构建隔离组合快照，在 Bubblewrap 只读离线环境运行宿主白名单检查并记录结果；路径/基准/指纹/共享配置冲突 fail-closed；新增 `fleet_team_report` 汇总任务/尝试/差异/审查引用/成本缺测/并发峰值/串行回退/集成明细；离线同计划串行与双并发对照峰值分别为 1 与 2、组合快照集成均通过。合并后 `pnpm check` 979 项通过（4 项跳过）；真实模型端到端成本复测因宿主暂缓成本门禁未执行，详见 [M4-PILOT-REPORT](M4-PILOT-REPORT.md)。M4 功能架构范围完成；默认关闭、并发上限 2、Agy 禁用，不默认启用或扩大并发；Gate 3 Success Auditor/自动合并/推送不在本轮范围。
+
+### M5｜团队工程可用性与质量/成本闭环（进行中）
+
+完整三方复盘与 M5–M7 计划见 [M5-M7-PLAN](M5-M7-PLAN.md)、[Agy 独立评审](reviews/AGY-2026-12-17.md) 与 Codex plan 报告（工单 `#c03389eb`）。
+
+- **M5-A（当前）**：下游任务以包含上游已通过变更的受控基线提交创建 worktree，多依赖按拓扑组合、冲突 fail-closed、不自动 merge/push；集成快照按拓扑应用各任务相对各自 base 的变更；支持计划声明的只读依赖层（如 `node_modules`）与可写临时缓存；放宽未变更的安全基线 symlink/子模块；仅 Linux Bubblewrap，缺失/不可用仍 fail-closed。
+- **M5-B**：计划 `verificationPolicy`/`requireVerifier`，任务仅在对应 Gate 通过后成功；预算内有限重试/返工；宿主不可伪造审批凭证；预算终态竞态与遥测缺测修复；团队恢复故障不阻断普通单票队列。
+- **M5-C**：保留旧 1.5× 记录，新增单位成功成本/编排+审查开销占比；取得宿主批准后小规模真实单票 + 串行/双并发团队试点，输出质量/成本/并发报告。
+
+### M6｜安全对齐、运维闭环与最小可观测性
+
+- 单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 改显式 opt-in。
+- 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
+
+### M7｜Gate 3、治理与维护债（按需启动）
+
+- 受控 Integration Worktree 上的 Gate 3 Success Auditor 与人工交付包（仍不自动 merge/push）；`fleet_evidence_file` 分页、配额水位、多语言反作弊、核心代码拆分。
 
 ## 2. 本轮不做
 

@@ -1,6 +1,6 @@
 # dsh-fleet 集群协作架构设计：1 + 1 + N + 3 Gates
 
-> 状态：架构基线，Stage 0 已冻结（2026-12-13）；进度口径更新于 2026-12-16，基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2；M1、M2、M2.5、M3、M4 已实现；M2.5 原 No-Go 记录保留，宿主决定暂缓成本门禁、功能优先推进 M3/M4 并已按设计完成架构功能（默认关闭、并发上限 2、Agy 禁用；真实成本复测未执行，不默认启用）。
+> 状态：架构基线，Stage 0 已冻结（2026-12-13）；进度口径更新于 2026-12-17，基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2；M1、M2、M2.5、M3、M4 已实现，三方架构复盘后进入 M5→M6→M7 计划；M2.5 原 No-Go 记录保留，宿主决定暂缓成本门禁、功能优先（默认关闭、并发上限 2、Agy 禁用；真实成本复测未执行，不默认启用）。
 > 参与讨论：DeepSeek 主循环（本文综合）、Codex 工单 `2d582e66…`、Agy 工单 `09ba89a3…`。
 > 本文定义架构与原则；当前实施路线、完成度和退出条件统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
 >
@@ -253,6 +253,8 @@ Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acc
 **已完成基线**：Stage 0 文档冻结；P0 Context Pack / evidence / review；P0.5 的 Gate 0 可信测试、可执行 checks、Gate 1 独立 Verifier 与返工护栏；固定 8×4×3 评测及 P2 readiness。
 
 **本轮不做**：Gate 2 Risk Tier/Critic/Challenger、Gate 3 Integration Worktree/Success Auditor、Best-of-N、模型委员会、完整 Quota Governor、`fleet_evidence_file`、厂商受控嵌套、DSH 上游外部任务成员、自动合并或推送。
+
+**M5–M7 后续计划（2026-12-17）**：三方复盘结论与分阶段计划见 [M5-M7-PLAN](M5-M7-PLAN.md) 与 [Agy 独立评审](reviews/AGY-2026-12-17.md)；当前优先 M5-A（依赖传递与集成环境实用化），随后 M5-B（Gate 1/审批/预算一致性）、M6（安全与运维闭环）、按指标启动 M7（Gate 3 等）。
 
 ## 11. 明确不要做
 
