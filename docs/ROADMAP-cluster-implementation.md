@@ -114,11 +114,15 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - **M5-C1（已完成，提交 `6f1fd56`）**：新增 `m5-metrics.mjs` 与 `M5-METRICS.md`，保留旧 1.5×/No-Go 历史并定义新口径：质量/失败/缺测、单位成功成本（成功数为 0 时 null）、Builder 与编排审查 overhead/重试返工/失败消耗份额、团队并发峰值/串行回退/集成指标；只读重算 rev2（D 成功 24/24，每成功 296,816.375 token、213,159.92 ms，overhead 33.15%，返工 42.30%；缺测与不可判定项保留）。新增 `m5-pilot.mjs` 与 `M5-PILOT.md` 冻结三组小试点（single/serial/dual，固定夹具、模型、预算、验收与记录字段），离线预检通过且 `modelCalls:0`；真实试点未执行，待宿主逐项确认被测提交/模型/预算/隔离/审批并留痕。
 - **M5-C2（已执行 M5-C2-v5，结果见 [M5-C2-RESULTS](evals/stage1/formal/M5-C2-RESULTS.md)）**：三组质量均成功（Gate0+跨家族 Verifier+productionAccepted；团队集成 passed、无冲突），serial/dual 墙钟 143,197/77,157 ms（双并发峰值 2、提速 1.8559×、串行回退 0）；single 成本完整 120,034 token，serial/dual 因 DSH root 内部重试失败尝试无 usage 按修订口径记 `unmeteredAttempts=1`/`meteringComplete=false`/`tokens=null`，仅为已知下限 ≥292,201/≥283,635 token，token 比不可判定；批次预算扣除 2,520,034/3,600,000，无停止/协议偏差。旧 1.5× 与 No-Go 保留，未默认启用；后续需解决 DSH 失败尝试遥测后再做成本评估。
 
-### M6｜安全对齐、运维闭环与最小可观测性
+### M6｜安全对齐、运维闭环与最小可观测性（2026-12-17 起按三方精简评审纳入 P0–P3 收敛）
 
 - 单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 改显式 opt-in。
 - 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
-- 可选多模型讨论室 `fleet_room`（默认关闭）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
+- 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
+
+### 插件精简 P0（进行中，2026-12-17 三方评审）
+
+三方共识与 P0–P3 计划见 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](reviews/AGY-2026-12-17-SIMPLIFY.md)（Codex 工单 `#f0eca0bf`）。P0 当前范围：自动 `codex → agy` fallback 默认关闭/显式 opt-in；M6 讨论室独立为 `dsh-discussion-room` 或独立脚本；单票 Gate 0 对齐 Linux Bubblewrap 只读隔离（不可用默认拒绝，显式 host 回退标记验证等级）；冻结新核心功能并清理文档/兼容基线。
 
 ### M7｜Gate 3、治理与维护债（按需启动）
 

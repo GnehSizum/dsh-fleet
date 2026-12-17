@@ -1,0 +1,39 @@
+# dsh-fleet 插件精简计划（2026-12-17 三方评审）
+
+参与讨论：DeepSeek 主循环、Codex 工单 `#f0eca0bf`（plan 报告）、Agy 工单 `#f5af3eef`（完整评审见 [reviews/AGY-2026-12-17-SIMPLIFY.md](reviews/AGY-2026-12-17-SIMPLIFY.md)）。本文件只记录讨论结论与分阶段建议，P0 实施进度另行更新。
+
+## 共识
+
+- dsh-fleet 核心 DEP 价值明确，安全执行/隔离/验收闭环（ADR-0002、worktree/租约/进程退出、Gate 0/1 跨家族验证、证据绑定、成本诚实、默认关闭、无自动合并/推送）不能为精简牺牲。
+- 当前约 18.7k 行 `src/` 中，客户端约 5.2k、默认关闭团队约 2.7k；冗余来自职责混居、重复状态源和外围宿主功能，而不是核心执行能力。
+- 静态团队 M3–M5 不推倒重来，但应收口存储、移除 v1 遗留、作为可选模块隔离；控制台保留最小收件箱/详情，完整管理台另拆可选插件。
+- M6 多模型讨论室改为独立插件/脚本 `dsh-discussion-room`，不进入 dsh-fleet 核心；只复用受限调用/身份/计量/取消能力，不共享调度、租约或审批。
+- `evals/` 固定资产保留，但从主插件日常热路径逐步解耦；文档收敛，历史阶段归档。
+
+## P0（进行中）：止血与边界冻结
+
+- 自动 `codex → agy` fallback 默认改为关闭/显式 opt-in，保留旧配置兼容，后续评估移除自动跨执行器交接。
+- M6 讨论室明确独立为 `dsh-discussion-room` 或独立脚本，不加入 dsh-fleet 核心工具/配置矩阵。
+- 单票 Gate 0 复用 Linux Bubblewrap 只读隔离（隔离不可用默认拒绝；兼容宿主机执行须显式配置并标记验证等级），与团队集成隔离对齐。
+- 冻结新核心功能，清理文档口径/兼容基线（工具数量、M5 状态、重复历史声明）。
+
+## P1：收敛存储与重复逻辑
+
+- 团队状态迁入 SQLite 单库事务（或先冻结 v1/明确单一写入方，长期维护则迁移）；移除 `ledger.json` 主写、`.writer.lock`、`bindings.json` 双写及 v1 遗留写入 API。
+- 统一单票/团队证据绑定、范围/反作弊、用量下限与工具/HTTP 输入契约；删除根目录重复 shim/类型，拆分 `runtime.ts`/`scheduler.ts`/`db.ts` 但保持事务边界。
+- 澄清 L2 Judge / L3 Reviewer / Gate 1 Verifier 职责：删除 L3 专用 DSH 会话 glue，折叠为 Judge 可选路由；Verifier 独立保留。
+
+## P2：控制台瘦身与宿主关注点归位
+
+- 3 套工单视图合并为核心收件箱 + 轻量会话入口；保留报告/diff/审查、blocked 回答、取消/恢复/健康。
+- 额度、模型目录、Prompt 编辑器、外部进程扫描、标签栏 DOM 补丁逐步迁往 DSH 宿主或可选 `fleet-console`；迁移前先确认宿主 API 与无 Web 兼容。
+
+## P3：模块化与仓库解耦
+
+- 可选 `dsh-fleet-team`、`dsh-discussion-room`、Agy 可选适配器；核心只保留 DEP。
+- `evals/` 与 `tests/eval-*` 迁独立 workspace/按需运行；docs 收敛为架构、验证、路线、运维四类活文档，历史归档。
+
+## 明确反对
+
+- 不删除 Gate 0/1、DS 执行器、ResultDeliveryQueue、TraceStore、固定评测资产或 M3–M5 静态团队代码；
+- 不把 DEP 核心拆成 5+ 微插件、不引 ORM 重写 SQLite、不回退默认工具/数据库/HTTP 契约。

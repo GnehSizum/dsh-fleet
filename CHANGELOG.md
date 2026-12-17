@@ -51,6 +51,7 @@
 - M5-C1 成本口径与试点预检：保留旧 1.5×/No-Go 记录，新增单位成功成本/编排审查 overhead/失败与重试返工指标；冻结 single/serial/dual 三组小试点并离线预检通过，真实运行待宿主签字。
 - M5-C2 真实试点 v5：三组质量成功、双并发峰值 2、墙钟提速 1.8559×；single 计量完整，serial/dual 因 DSH 内部重试无 usage 按修订口径记录未计量尝试与成本下限；旧 1.5×/No-Go 保留，未默认启用。
 - 2026-12-17 宿主将可选的只读多模型讨论室 `fleet_room` 加入 M6 计划：宿主主持的多轮共享 transcript、DS/Codex/Agy 受控互见讨论、人类插话/终止、预算与模型审计，默认关闭且不授予执行权限；规格见 [M6-DISCUSSION-ROOM](docs/M6-DISCUSSION-ROOM.md)。
+- 2026-12-17 三方插件精简评审：记录 [SIMPLIFICATION-PLAN](docs/SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](docs/reviews/AGY-2026-12-17-SIMPLIFY.md)；讨论室改为独立 `dsh-discussion-room`/脚本（不进入核心），进入 P0（默认关闭自动 codex→agy fallback、单票 Gate 0 Bubblewrap 隔离、文档口径收敛）。
 - 宿主决议成本门禁暂缓、功能优先：保留原 No-Go 与 1.5× 口径，进入 M3/M4 架构实现（新功能默认关闭、M4 并发上限 2、Agy 禁用、成本归因保留）。
 - M3-A 团队状态基础：新增默认关闭的 `team` 配置（`maxConcurrency` 硬上限 2）、七状态状态机与合法转换、`(teamId, taskKey)` 与唯一 `requestId` 1:N 重试历史/成本汇总、单写者单文件原子 ledger（锁、临时文件/fsync/rename/目录 fsync、残余恢复、损坏拒绝）；保持旧单票接口与工具兼容。
 - M2.5-B 更新 [R3 离线字节测量](evals/stage1/formal/M25-COST.md)，冻结 [8×4×3 真实配对复测方案](evals/stage1/formal/M25-REMEASURE.md)。未启动真实复测，宿主 No-Go 决议不变。
