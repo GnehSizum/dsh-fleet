@@ -350,7 +350,7 @@ checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词。
 
 所有变更类型的 Verifier 输入都省略通过项的输出原文，同一命令的相同通过结果只发一份详情。未通过项保留诊断，`fleet_evidence` 和宿主门禁不变。离线字节测量与原门槛见 [M25-COST](evals/stage1/formal/M25-COST.md)。[rev2 真实复测](evals/stage1/formal/M25-REV2-RESULTS.md)维持 No-Go，1.5× 门禁暂缓。
 
-[M5 离线指标](evals/stage1/formal/M5-METRICS.md)按最终成功次数分摊全组成本，分列执行、编排审查、返工与缺测。用 `node evals/stage1/formal/m5-metrics.mjs --summary <批次目录>` 查看摘要。仅有旧 status 时保留原对照。[单票与串行、双并发团队试点](evals/stage1/formal/M5-PILOT.md)只提供离线预检，真实运行、模型、预算和门禁调整均须宿主另批。
+[M5 离线指标](evals/stage1/formal/M5-METRICS.md)按最终成功次数分摊全组成本，分列执行、编排审查、返工与缺测。用 `node evals/stage1/formal/m5-metrics.mjs --summary <批次目录>` 查看摘要。仅有旧 status 时保留原对照。
 
 M2.5 观测器收到根会话事件后才打开评测 SQLite。启动失败、无会话、根进程中断分别查看 `launch_failed` / `root_start_failed`、`no_root_session`、`root_failed`。正常结束后最多再等约 1 秒补读匹配的会话日志。模型取实际 `request/header`，用量优先取 `step_end`，只用已结束且计量完整的日志步骤补缺。仍缺测则记录 `missing_root_model` 或 `missing_root_usage`，未知值保持 `null`。观测异常可查 `diagnostic` 的阶段和错误码。
 
@@ -362,3 +362,24 @@ rev2 样本 096（01/r1/C）的事件文件为空，会话目录为空，SQLite 
 
 - 实现报告的 `state` 为 `ready`、`waiting`、`blocked`、`failed` 或 `dropped`。`tests` 只列实际执行的 `{command, exitCode}`，无测试填 `null`。
 - 规划报告的 `state` 为 `ready`、`blocked` 或 `failed`。`plan` 包含 `goal`、`steps`、`files`、`risks` 和 `verification`，其中 `verification` 是拟执行的验收方法。
+
+### M5 试点宿主执行器
+
+[冻结协议](evals/stage1/formal/M5-PILOT.md)仍待宿主签字。Linux、可嵌套 bwrap、Node 24+、同一 Node 工具链下的 pnpm、DSH 和 Codex CLI、锁定依赖及 `pnpm build` 产物就绪后，在源码根目录运行以下**离线预检**。它断网使用空凭据，核实三组构建、隔离、空根会话的创建与续用、工具执行前拦截及临时审批，输出 `modelCalls: 0`。
+
+```sh
+runner=evals/stage1/formal/m5-pilot-runner.mjs
+node --import ./tests/support/register-ts.mjs "$runner" --preflight
+```
+
+**以下每条 `--slot` 都会启动真实模型。** 宿主先单独留存绑定摘要、版本、账户、范围和预算的批次签字。执行器不核验外部签字。首次使用仓库外全新的私有目录，每次只选对应一行，检查结果后按顺序继续。每位独立建库和 profile，只读挂载本机 DSH 和 Codex 登录文件。团队审批绑定刚创建的 sessionId 和部署哈希，单票关闭团队，用 `fleet_status` 等待。
+
+```sh
+out="$HOME/.local/state/dsh-fleet-evals/M5-C2-v1"
+node --import ./tests/support/register-ts.mjs "$runner" --slot single --out "$out"
+node --import ./tests/support/register-ts.mjs "$runner" --slot serial --out "$out"
+node --import ./tests/support/register-ts.mjs "$runner" --slot dual --out "$out"
+node --import ./tests/support/register-ts.mjs "$runner" --report --out "$out"
+```
+
+每位上限 45 分钟和 120 万 token，整批含间隔共 3 小时和 360 万 token。迟报可越线。停止时向 runner 发送 SIGTERM，等待落盘。退出 2 表示中断，1 表示拒绝或异常，0 只表示流程完成。中断或缺测暂停批次，缺用量至少预留整位额度。已占位目录禁止重跑，强杀后保留预约和现场。逐位结果在 `results/001.json` 至 `003.json`，原始会话、审批、DB 与证据留在私有批次目录。仅分享 `--report` 每次新建的聚合 JSON 和 Markdown。双并发峰值未达 2 时不判定加速。旧门禁、团队默认关闭与 Agy 禁用约束不变。
