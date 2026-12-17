@@ -118,6 +118,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 - 单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 改显式 opt-in。
 - 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
+- 可选多模型讨论室 `fleet_room`（默认关闭）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
 ### M7｜Gate 3、治理与维护债（按需启动）
 
@@ -128,6 +129,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - Gate 2 Risk Tier / Critic / Challenger；Gate 3 Integration Worktree / Success Auditor；
 - Best-of-N、模型委员会、完整 Quota Governor、`fleet_evidence_file`；
 - 厂商受控嵌套、DSH 上游外部任务成员；
+- 无界自由 agent 群聊、让讨论室直接执行代码/派工或自动修改计划（M6 讨论室仅受控只读建议）；
 - 自动合并或推送、通用多 worktree/容器隔离、动态拆票、超过双并发的调度、数据库或分布式编排。
 
 ## 3. 已完成基线（Stage 0 / Stage 1）

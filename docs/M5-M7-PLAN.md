@@ -31,6 +31,7 @@
 - 单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 显式 opt-in。
 - 团队恢复异常与普通队列隔离；评估/执行 ledger 迁入 SQLite 或保留文件时的崩溃一致性方案；提供受审计 inspect/unfreeze/unlock、终态 worktree/branch 清理。
 - `/fleet/api/teams*` 与极简只读团队视图（状态、DAG、预算、冻结、集成、取消/审批），单票详情显示 teamId。
+- **多模型讨论室（`fleet_room`，2026-12-17 加入 M6，默认关闭）**：宿主确定性主持人维护共享只读 transcript，按固定轮次调用 DS/Codex/Agy 并注入前轮发言形成多轮互见讨论；支持人类插话/终止、轮次与 token/墙钟硬上限、模型/身份/费用审计；Agy 保持单次受控 ACP、禁 Swarm/Teamwork，讨论室无仓库写权限、无 Fleet 派工/审批/合并权限；结论仅作建议，需宿主另行审批才能转为静态计划。详细规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
 ### M7｜Gate 3、治理与维护债（M5/M6 指标达标后按需启动）
 
