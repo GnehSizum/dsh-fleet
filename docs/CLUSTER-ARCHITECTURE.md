@@ -254,7 +254,7 @@ Gate 0 宿主可信测试与独立 Verifier 已在 0.27.0 落地，可执行 acc
 
 **本轮不做**：Gate 2 Risk Tier/Critic/Challenger、Gate 3 Integration Worktree/Success Auditor、Best-of-N、模型委员会、完整 Quota Governor、`fleet_evidence_file`、厂商受控嵌套、DSH 上游外部任务成员、自动合并或推送。
 
-**M5–M7 后续计划（2026-12-17）**：三方复盘结论与分阶段计划见 [M5-M7-PLAN](M5-M7-PLAN.md) 与 [Agy 独立评审](reviews/AGY-2026-12-17.md)；当前优先 M5-A（依赖传递与集成环境实用化），随后 M5-B（Gate 1/审批/预算一致性）、M6（安全与运维闭环）、按指标启动 M7（Gate 3 等）。
+**M5–M7 后续计划（2026-12-17）**：三方复盘结论与分阶段计划见 [M5-M7-PLAN](M5-M7-PLAN.md) 与 [Agy 独立评审](reviews/AGY-2026-12-17.md)；M5-A（依赖传递与集成环境实用化）已完成，随后 M5-B（Gate 1/审批/预算一致性）、M6（安全与运维闭环）、按指标启动 M7（Gate 3 等）。
 
 ## 11. 明确不要做
 
