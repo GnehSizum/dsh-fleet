@@ -348,7 +348,9 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 
 checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词。任一 check 失败或未执行都不能 `passed`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
 
-所有变更类型的 Verifier 输入都省略通过项的输出原文，同一命令的相同通过结果只发一份详情。未通过项保留诊断，`fleet_evidence` 和宿主门禁不变。离线字节测量见 [M25-COST](evals/stage1/formal/M25-COST.md)，真实配对[复测方案](evals/stage1/formal/M25-REMEASURE.md)待宿主批准。
+所有变更类型的 Verifier 输入都省略通过项的输出原文，同一命令的相同通过结果只发一份详情。未通过项保留诊断，`fleet_evidence` 和宿主门禁不变。离线字节测量与原门槛见 [M25-COST](evals/stage1/formal/M25-COST.md)。[rev2 真实复测](evals/stage1/formal/M25-REV2-RESULTS.md)维持 No-Go，1.5× 门禁暂缓。
+
+[M5 离线指标](evals/stage1/formal/M5-METRICS.md)按最终成功次数分摊全组成本，分列执行、编排审查、返工与缺测。用 `node evals/stage1/formal/m5-metrics.mjs --summary <批次目录>` 查看摘要。仅有旧 status 时保留原对照。[单票与串行、双并发团队试点](evals/stage1/formal/M5-PILOT.md)只提供离线预检，真实运行、模型、预算和门禁调整均须宿主另批。
 
 M2.5 观测器收到根会话事件后才打开评测 SQLite。启动失败、无会话、根进程中断分别查看 `launch_failed` / `root_start_failed`、`no_root_session`、`root_failed`。正常结束后最多再等约 1 秒补读匹配的会话日志。模型取实际 `request/header`，用量优先取 `step_end`，只用已结束且计量完整的日志步骤补缺。仍缺测则记录 `missing_root_model` 或 `missing_root_usage`，未知值保持 `null`。观测异常可查 `diagnostic` 的阶段和错误码。
 
