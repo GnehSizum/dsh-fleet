@@ -186,6 +186,9 @@ export class Audit {
   }
 
   after(call, value) {
+    // The helper may have seen pending just before the worker finished. Bind
+    // verification to a fresh read on the supervisor's isolated read-only DB.
+    if (call.tool === 'bash') return this.store.getTicket(call.ticketId)
     if (call.tool === 'fleet_team_start') receipt(this.db, this.host.frozen)
     if (call.tool !== 'fleet_verify') return
     const { runId, ticketId } = call

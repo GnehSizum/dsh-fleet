@@ -365,17 +365,19 @@ rev2 样本 096（01/r1/C）的事件文件为空，会话目录为空，SQLite 
 
 ### M5 试点宿主执行器
 
-[冻结协议](evals/stage1/formal/M5-PILOT.md)仍待宿主签字。Linux、可嵌套 bwrap、Node 24+、同一 Node 工具链下的 pnpm、DSH 和 Codex CLI、锁定依赖及 `pnpm build` 产物就绪后，在源码根目录运行以下**离线预检**。它断网使用空凭据，核实三组构建、隔离、空根会话的创建与续用、工具执行前拦截及临时审批，输出 `modelCalls: 0`。
+2026-12-17 宿主批准修订 single 等待机制并新开 `M5-C2-v2`，沿用[冻结协议](evals/stage1/formal/M5-PILOT.md)的单批预算 3,600,000 token / 3 小时。`M5-C2-v1` 因 single 密集轮询超限中断，保留原记录、禁止重跑，已用 1,222,411 token 另列对账。
+
+Linux、可嵌套 bwrap、Node 24+、同一 Node 工具链下的 pnpm、DSH 和 Codex CLI、锁定依赖及 `pnpm build` 产物就绪后，在源码根目录运行以下**离线预检**。它断网使用空凭据，核实三组构建、隔离、空根会话的创建与续用、工具执行前拦截、单票阻塞等待及临时审批，输出 `singleWait: true`、`modelCalls: 0`。
 
 ```sh
 runner=evals/stage1/formal/m5-pilot-runner.mjs
 node --import ./tests/support/register-ts.mjs "$runner" --preflight
 ```
 
-**以下每条 `--slot` 都会启动真实模型。** 宿主先单独留存绑定摘要、版本、账户、范围和预算的批次签字。执行器不核验外部签字。首次使用仓库外全新的私有目录，每次只选对应一行，检查结果后按顺序继续。每位独立建库和 profile，只读挂载本机 DSH 和 Codex 登录文件。团队审批绑定刚创建的 sessionId 和部署哈希，单票关闭团队，用 `fleet_status` 等待。
+**以下每条 `--slot` 都会启动真实模型。** 宿主先单独留存绑定摘要、版本、账户、范围和预算的批次签字。执行器不核验外部签字。首次使用仓库外全新的私有目录，每次只选对应一行，检查结果后按顺序继续。每位独立建库和 profile，只读挂载本机 DSH 和 Codex 登录文件。团队审批绑定刚创建的 sessionId 和部署哈希，沿用 `fleet_wait`。单票关闭团队，仅用 `bash` 执行 `node m25-wait.mjs <ticketId>` 等待。
 
 ```sh
-out="$HOME/.local/state/dsh-fleet-evals/M5-C2-v1"
+out="$HOME/.local/state/dsh-fleet-evals/M5-C2-v2"
 node --import ./tests/support/register-ts.mjs "$runner" --slot single --out "$out"
 node --import ./tests/support/register-ts.mjs "$runner" --slot serial --out "$out"
 node --import ./tests/support/register-ts.mjs "$runner" --slot dual --out "$out"

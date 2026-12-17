@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { setImmediate } from 'node:timers/promises'
+import { setImmediate, setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { redactedJson } from '../../../src/app/redact.ts'
 import { directory, readJson, repo, sha } from './m25-environment.mjs'
@@ -128,11 +128,14 @@ function killGroup(child, signal) {
 
 export async function supervise(row, host, launch, audit, protocol, meter) {
   let child, force, guarded, closed, atStop
+  let lastWait
+  const waitAbort = new AbortController()
   const log = join(host.dir, 'events.jsonl')
   save(log, '')
   const stop = reason => {
     if (row.stopReason) return
     row.stopReason = reason
+    waitAbort.abort()
     row.stoppedAt = Date.now()
     atStop = row.knownTokens
     if (!closed && child) {
@@ -184,6 +187,15 @@ export async function supervise(row, host, launch, audit, protocol, meter) {
         assert.ok(guarded && meter.open && meter.root.model && event.sessionId === host.sessionId)
         if (type === 'before') {
           const call = protocol.before(event)
+          // Both wait tools normally block. Space consecutive calls even if
+          // a stale snapshot returns immediately, within the hook's 30s limit.
+          if (call.tool === 'bash' || call.tool === 'fleet_wait') {
+            const remaining = lastWait == null ? 0 : lastWait + 10_000 - performance.now()
+            if (remaining > 0) {
+              await delay(remaining, undefined, { signal: waitAbort.signal })
+            }
+            lastWait = performance.now()
+          } else lastWait = undefined
           await audit.before(call)
         } else {
           if (event.value?.status >= 400 && !(protocol.pending?.tool === 'fleet_wait' &&
@@ -193,8 +205,8 @@ export async function supervise(row, host, launch, audit, protocol, meter) {
               'team_start_rejected'].includes(code)) return deviation(code)
             return stop(/^[a-z_]{1,48}$/.test(code ?? '') ? code : 'fleet_error')
           }
-          audit.after(protocol.pending, event.value)
-          protocol.after(event)
+          const ticket = audit.after(protocol.pending, event.value)
+          protocol.after(event, ticket)
         }
       } else {
         assert.ok(guarded)
@@ -206,7 +218,9 @@ export async function supervise(row, host, launch, audit, protocol, meter) {
         appendFileSync(log, JSON.stringify({ type, at: Date.now(), tool: event.tool, knownTokens: row.knownTokens }) + '\n')
         save(join(host.permits, nonce), '')
       }
-    } catch { deviation('tool_protocol') }
+    } catch (error) {
+      if (error.name !== 'AbortError' || !waitAbort.signal.aborted) deviation('tool_protocol')
+    }
   }
   try {
     if (host.interrupted?.()) interrupt()
@@ -223,6 +237,7 @@ export async function supervise(row, host, launch, audit, protocol, meter) {
       child.once('close', (code, signal) => resolve({ code, signal }))
     })
     closed = true
+    waitAbort.abort()
     killGroup(child, 'SIGKILL')
     await Promise.all(active)
     poll()
@@ -310,11 +325,11 @@ export async function main(args) {
     try {
       let versions
       for (const group of pilot.order) {
-        const host = await prepare(directory(join(tmp, group)), group)
+        const host = await prepare(directory(join(tmp, group)), group, undefined, true)
         versions ??= host.versions
         assert.deepEqual(host.versions, versions)
       }
-      return { ...result, versions, sessionResume: true, preExecute: true, credentials: 'placeholder' }
+      return { ...result, versions, sessionResume: true, preExecute: true, singleWait: true, credentials: 'placeholder' }
     } finally { rmSync(tmp, { recursive: true, force: true }) }
   }
   assert.equal(tokens.length, 2)

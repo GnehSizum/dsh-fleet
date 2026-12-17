@@ -2,6 +2,10 @@ import assert from 'node:assert/strict'
 import { isTerminal } from '../../../src/team/state.ts'
 import { pilot } from './m5-pilot.mjs'
 
+export function singleWait(ticketId) {
+  return { description: 'Wait for this Fleet ticket', command: 'node m25-wait.mjs ' + ticketId, timeoutMs: 260000 }
+}
+
 function verify(host, key, ticketId, generation, rework) {
   const context = key === 'both' ? host.input.context : host.input.tasks.find(t => t.taskKey === key).context
   const checks = context.commands.map(command => ({
@@ -18,7 +22,8 @@ export function prompt(host) {
     team ? '每轮调用 fleet_wait(' + JSON.stringify({ teamId: team.teamId, timeoutMs: 120000 }) +
       ')。408 继续等待。依次验证 waiting 且 waitReason 为 gate0 或 verifier 的任务，取最后一次 attempt 的 ticketId 和 generation。已验代不得重复验。全部通过仍须等集成终态。团队终态后调用一次 fleet_team_report(' +
       JSON.stringify({ teamId: team.teamId }) + ') 并结束。'
-      : '每轮仅用 fleet_status({"ticketId":"<ticketId>"}) 等待此票当前代 ready。queued/running 重复等待，其余非 ready 停止。',
+      : '派发后及每次返工后先调用 bash(' + JSON.stringify(singleWait('<ticketId>')) +
+        ')。pending 时仅重复同一等待。仅当前代 ready 才能验证，其余状态、等待不可用或报错立即停止，禁止改用轮询。',
     '只替换 <ticketId> 和 <N>（实际 generation，十进制）。每任务首次验收 rework=true，仅有效 changes_requested 且准许返工才等待原票新代，复验改为 false，最多一次。' +
       (team ? '团队由 Foreman 决定是否返工，以 fleet_wait 的新代为准，忽略已验旧代。' : '单票须 review.rework=true 才继续，其他结论结束。'),
     ...(team?.tasks.map(t => t.taskKey) ?? ['both']).map(key =>
@@ -66,9 +71,13 @@ export class Protocol {
       assert.ok(!prior || prior.rework && prior.ticketId === row.ticketId && row.generation > prior.generation)
       assert.deepEqual(input, verify(this.host, row.key, row.ticketId, row.generation, !prior))
       Object.assign(call, row)
+    } else if (this.team) {
+      assert.equal(tool, 'fleet_wait')
+      assert.deepEqual(input, this.wait)
     } else {
-      assert.equal(tool, this.team ? 'fleet_wait' : 'fleet_status')
-      assert.deepEqual(input, this.wait ?? { ticketId: this.ticketId })
+      assert.equal(tool, 'bash')
+      assert.deepEqual(input, singleWait(this.ticketId))
+      call.ticketId = this.ticketId
     }
     return call
   }
@@ -79,14 +88,15 @@ export class Protocol {
     return this.pending = call
   }
 
-  after({ callId, value }) {
+  after({ callId, value }, ticket) {
     const call = this.pending
     assert.equal(call.callId, callId)
     this.pending = undefined
     call.status = value.status ?? null
     switch (call.tool) {
       case 'fleet_delegate':
-        assert.ok(value.ticketId)
+        // The ticket becomes a shell argument. Match the helper's ID alphabet.
+        assert.match(value.ticketId, /^[a-z0-9-]+$/i)
         this.ticketId = value.ticketId
         break
       case 'fleet_team_start':
@@ -94,12 +104,15 @@ export class Protocol {
         assert.equal(value.planDigest, this.team.planDigest)
         assert.equal(value.teamId, this.team.teamId)
         break
-      case 'fleet_status': {
-        assert.equal(value.tickets.length, 1)
-        const { id, state, generation, currentRunId } = value.tickets[0]
+      case 'bash': {
+        assert.ok(value.kind === 'foreground' && value.exitCode === 0 && !value.timedOut && !value.aborted &&
+          !value.signal && !value.stopped && !value.sandbox?.denied)
+        const { id, state, generation, currentRunId } = ticket
         assert.equal(id, this.ticketId)
-        if (state === 'ready') this.ready.set(id, { key: 'both', ticketId: id, generation, runId: currentRunId })
-        else if (!['queued', 'running'].includes(state)) this.done = true
+        if (state === 'ready') {
+          assert.ok(currentRunId && Number.isSafeInteger(generation) && generation > 0)
+          this.ready.set(id, { key: 'both', ticketId: id, generation, runId: currentRunId })
+        } else if (!['queued', 'running'].includes(state)) this.done = true
         break
       }
       case 'fleet_wait':

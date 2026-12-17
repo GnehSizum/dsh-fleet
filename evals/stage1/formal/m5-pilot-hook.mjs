@@ -38,6 +38,11 @@ export function apply(ctx) {
       if (exec.agent !== agent || exec.parent || exec.host) process.exit(72)
       if (!online) {
         assert.ok(exec.callId)
+        if (phase === 'wait' && exec.name === 'bash') {
+          assert.deepEqual(exec.arguments, { description: 'Wait for this Fleet ticket',
+            command: 'node m25-wait.mjs m5-offline', timeoutMs: 260000 })
+          return next()
+        }
         assert.deepEqual(exec.arguments, {})
         if (exec.name === 'fleet_status') return next()
         denied = exec.name
@@ -47,7 +52,10 @@ export function apply(ctx) {
       return next()
     }, { prepend: true })
     agent.ctx.on('tools/post-execute', async (exec, result, next) => {
-      if (!result.isError) {
+      // A failed shell command can be a successful tool invocation in DSH.
+      if (online && exec.name === 'bash' && (result.isError || result.value?.exitCode !== 0)) {
+        await permit({ type: 'after', sessionId, callId: exec.callId, value: { status: 500, code: 'wait_failed' } })
+      } else if (!result.isError) {
         const value = result.value ?? JSON.parse(result.content.map(c => c.text).join(''))
         if (online) await permit({ type: 'after', sessionId, callId: exec.callId, value })
         else if (exec.name === 'fleet_status') observed = Array.isArray(value.tickets)
@@ -98,13 +106,21 @@ export function apply(ctx) {
     assert.ok(!agent.session.header.parentSession && !agent.session.header.agentPreset)
     const tools = agent.ctx.tools
     for (const tool of ['fleet_delegate', 'fleet_verify', 'fleet_status']) assert.ok(tools.get(tool, agent))
+    if (process.env.M5_GROUP === 'single') assert.ok(tools.get('bash', agent))
     assert.equal(!!tools.get('fleet_wait', agent), process.env.M5_GROUP !== 'single')
-    const probe = name => tools.execute({ agent, signal: AbortSignal.timeout(5000),
-      calls: [{ type: 'tool-call', name, arguments: '{}', id: randomUUID() }] })
+    const probe = (name, args = '{}') => tools.execute({ agent, signal: AbortSignal.timeout(5000),
+      calls: [{ type: 'tool-call', name, arguments: args, id: randomUUID() }] })
     assert.ok((await probe('fleet_control')).results[0].result.isError)
     assert.equal(denied, 'fleet_control')
     await probe('fleet_status')
     assert.ok(observed)
+    if (phase === 'wait') {
+      const { value } = (await probe('bash', startup.task)).results[0].result
+      assert.equal(value.kind, 'foreground')
+      assert.equal(value.exitCode, 0)
+      assert.equal(value.timeoutMs, 260000)
+      assert.deepEqual(JSON.parse(value.stdout.text), { ticketId: 'm5-offline', state: 'cancelled', generation: 1 })
+    }
     await ctx.get('sessions').flush(agent.session)
     send({ phase, sessionId, guard: true, modelCalls: 0 })
     ctx.get('appExit')(0)

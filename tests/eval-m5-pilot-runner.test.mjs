@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, expect, it, vi } from 'vitest'
 import { tempDir } from './support.ts'
@@ -10,13 +11,14 @@ import { CodexAdapter } from '../src/executors/codex.ts'
 import { approvedPlan } from '../src/team/approval.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { selection } from '../evals/stage1/formal/m25-environment.mjs'
+import { waitForTicket } from '../evals/stage1/formal/m25-wait.mjs'
 import { metrics } from '../evals/stage1/formal/m5-metrics.mjs'
 import { contractProbe, deployment, materialize, pilot, plan, recordSchema } from '../evals/stage1/formal/m5-pilot.mjs'
 import { Audit, receipt } from '../evals/stage1/formal/m5-pilot-audit.mjs'
 import { bindApproval } from '../evals/stage1/formal/m5-pilot-host.mjs'
 import { Meter, budget } from '../evals/stage1/formal/m5-pilot-meter.mjs'
-import { Protocol } from '../evals/stage1/formal/m5-pilot-protocol.mjs'
-import { main, publish, report, reserve, sample } from '../evals/stage1/formal/m5-pilot-runner.mjs'
+import { Protocol, prompt, singleWait } from '../evals/stage1/formal/m5-pilot-protocol.mjs'
+import { main, publish, report, reserve, sample, supervise } from '../evals/stage1/formal/m5-pilot-runner.mjs'
 
 const dirs = []
 async function scratch() {
@@ -55,11 +57,21 @@ it('pins file, session, expiry and deployment before admitting a team', async ()
   await expect(host.verify()).rejects.toThrow(/Unapproved/)
 })
 
-it('rejects out of order calls, extra args, duplicate dispatch and verification without a fresh wait', () => {
+const waited = { kind: 'foreground', exitCode: 0, timeoutMs: 260000, timedOut: false, aborted: false }
+
+it('allows only the exact blocking wait between dispatch, verification and rework', () => {
   const input = plan('single', '/fixture')
-  const p = new Protocol({ input, group: 'single' })
+  const host = { input, group: 'single' }
+  const p = new Protocol(host)
+  const args = { description: 'Wait for this Fleet ticket', command: 'node m25-wait.mjs <ticketId>', timeoutMs: 260000 }
+  expect(prompt(host)).toContain('bash(' + JSON.stringify(args) + ')')
+  expect(prompt(host)).toContain('pending')
+  expect(prompt(host)).not.toMatch(/fleet_status|fleet_wait/)
   const first = { tool: 'fleet_delegate', input, callId: '1' }
   expect(() => p.before({ ...first, input: { ...input, kind: 'agy' } })).toThrow()
+  const unsafe = new Protocol(host)
+  unsafe.before(first)
+  expect(() => unsafe.after({ callId: '1', value: { ticketId: 'id; touch file' } })).toThrow()
   p.before(first)
   const ticketId = 'id'
   p.after({ callId: '1', value: { ticketId } })
@@ -68,17 +80,98 @@ it('rejects out of order calls, extra args, duplicate dispatch and verification 
   for (const call of [{ ...first, callId: '2' }, verify, { tool: 'fleet_status', input: { ticketId, global: true }, callId: '2' }]) {
     expect(() => p.before(call)).toThrow()
   }
-  const status = { tool: 'fleet_status', callId: '2', input: { ticketId } }
-  p.before(status)
-  const ready = { tickets: [{ id: ticketId, state: 'ready', generation: 1, currentRunId: 'a' }] }
-  p.after({ callId: '2', value: ready })
+  const wait = { tool: 'bash', callId: '2', input: { ...args, command: 'node m25-wait.mjs id' } }
+  for (const edit of [{ command: 'node m25-wait.mjs other' }, { command: wait.input.command + ' && touch file' },
+    { description: 'wait' }, { timeoutMs: 1 }, { run_in_background: false }, { workdir: '/' }, { sandbox_permissions: 'all' }]) {
+    expect(() => p.before({ ...wait, input: { ...wait.input, ...edit } })).toThrow()
+  }
+  p.projection(wait)
+  p.before(wait)
+  expect(() => p.before({ ...wait, callId: 'parallel' })).toThrow()
+  const ready = { id: ticketId, state: 'ready', generation: 1, currentRunId: 'a' }
+  p.after({ callId: '2', value: waited }, ready)
+  expect(() => p.before({ ...wait, callId: 'again' })).toThrow()
   expect(() => p.before({ ...verify, input: { ...verify.input, checks: [] } })).toThrow()
   p.before(verify)
   p.after({ callId: '3', value: { status: 200,
     review: { generation: 1, runId: 'a', verdict: 'changes_requested', rework: true } } })
-  p.before({ ...status, callId: '4' })
-  p.after({ callId: '4', value: ready })
+  expect(() => p.before(wait)).toThrow()
+  p.before({ ...wait, callId: '4' })
+  p.after({ callId: '4', value: waited }, ready)
   expect(() => p.before({ ...verify, callId: '5' })).toThrow()
+})
+
+it.each(pilot.order)('rejects status polling before execution in %s and preserves team timeouts', group => {
+  const input = plan(group, '/fixture')
+  const frozen = group === 'single' ? undefined : { ...input, planDigest: 'digest' }
+  const host = { group, input, frozen }
+  const p = new Protocol(host)
+  p.before({ tool: frozen ? 'fleet_team_start' : 'fleet_delegate', input, callId: '1' })
+  p.after({ callId: '1', value: frozen ? { ...frozen, status: 200 } : { ticketId: 'id' } })
+  const status = { tool: 'fleet_status', input: { ticketId: 'id' }, callId: 'poll' }
+  expect(() => p.projection(status)).toThrow()
+  expect(() => p.before(status)).toThrow()
+  if (!frozen) return
+  const wait = { tool: 'fleet_wait', input: { teamId: frozen.teamId, timeoutMs: 120000 } }
+  expect(prompt(host)).toContain('fleet_wait(' + JSON.stringify(wait.input) + ')')
+  expect(prompt(host)).not.toMatch(/bash|m25-wait/)
+  expect(() => p.before({ tool: 'bash', input: singleWait('id'), callId: '2' })).toThrow()
+  for (const callId of ['2', '3']) {
+    p.before({ ...wait, callId })
+    p.after({ callId, value: { status: 408, code: 'wait_timeout' } })
+  }
+})
+
+it('follows the current isolated ticket across pending, restart and ready independently of stdout', async () => {
+  const host = await fixture(await scratch(), 'single')
+  const file = join(host.stateDir, 'fleet.sqlite')
+  const store = new TicketStore(file)
+  store.createTicket({ ...host.input, id: 'id', title: '', cwd: '', branch: '', initiatorSession: host.sessionId })
+  store.close()
+  const writer = new DatabaseSync(file)
+  const audit = new Audit(host, new Meter(host.sessionId))
+  const p = new Protocol(host)
+  const wait = () => {
+    const call = p.before({ tool: 'bash', input: singleWait('id'), callId: randomUUID() })
+    p.after({ callId: call.callId, value: { ...waited, stdout: { text: '{"pending":true}' } } }, audit.after(call, waited))
+  }
+  try {
+    p.before({ tool: 'fleet_delegate', input: host.input, callId: '1' })
+    p.after({ callId: '1', value: { ticketId: 'id' } })
+    expect(await waitForTicket(host.stateDir, 'id', 1, 0)).toMatchObject({ pending: true, state: 'queued' })
+    wait()
+    writer.exec("UPDATE tickets SET state='running', generation=1, current_run_id='old'")
+    wait()
+    expect(p.ready.size).toBe(0)
+    writer.exec("UPDATE tickets SET state='ready', generation=2, current_run_id='new'")
+    wait()
+    expect(p.ready.get('id')).toEqual({ key: 'both', ticketId: 'id', generation: 2, runId: 'new' })
+  } finally {
+    writer.close()
+    audit.db.close()
+  }
+})
+
+it('ends on non-ready terminal states and rejects missing, unbound or failed waits', () => {
+  const host = { group: 'single', input: plan('single', '/fixture') }
+  const wait = (value, ticket) => {
+    const p = new Protocol(host)
+    p.before({ tool: 'fleet_delegate', input: host.input, callId: '1' })
+    p.after({ callId: '1', value: { ticketId: 'id' } })
+    p.before({ tool: 'bash', input: singleWait('id'), callId: '2' })
+    p.after({ callId: '2', value }, ticket)
+    return p
+  }
+  for (const state of ['failed', 'cancelled', 'timed_out', 'blocked', 'waiting']) {
+    expect(wait(waited, { id: 'id', state }).done).toBe(true)
+  }
+  const ready = { id: 'id', state: 'ready', generation: 1, currentRunId: 'run' }
+  for (const ticket of [undefined, { ...ready, id: 'other' }, { ...ready, currentRunId: null }]) {
+    expect(() => wait(waited, ticket)).toThrow()
+  }
+  for (const error of [{ exitCode: 1 }, { timedOut: true }, { aborted: true }, { kind: 'promoted' }]) {
+    expect(() => wait({ ...waited, ...error }, ready)).toThrow()
+  }
 })
 
 it('deduplicates projection, attempts, pending verifier, notification and partial cost', () => {
@@ -148,6 +241,34 @@ it('reports a measured paired speedup only with two successful teams at the requ
 const frame = event => 'console.log(' + JSON.stringify(JSON.stringify(event)) + ')\n'
 const hook = (type, host) => frame({ type, sessionId: host.sessionId, nonce: randomUUID() })
 const launch = (dir, code) => () => ({ file: process.execPath, args: ['-e', code], cwd: dir, env: {} })
+
+it.each(['single', 'serial'])('holds a rapid second %s wait without delaying a budget stop', async group => {
+  const host = await fixture(await scratch(), group)
+  const { dir, sessionId, permits, frozen } = host
+  const meter = new Meter(sessionId)
+  const protocol = new Protocol(host)
+  const audit = { costs: [], poll() {}, before() {}, after: () => ({ id: 'id', state: 'running' }) }
+  const row = { startedAt: Date.now(), batchStartedAt: Date.now(), previousTokens: 0, deviations: [] }
+  const start = frozen ? 'fleet_team_start' : 'fleet_delegate'
+  const started = frozen ? { status: 200, teamId: frozen.teamId, planDigest: frozen.planDigest } : { ticketId: 'id' }
+  const wait = frozen ? { tool: 'fleet_wait', input: protocol.wait } : { tool: 'bash', input: singleWait('id') }
+  const first = randomUUID(), second = randomUUID()
+  const code = [
+    hook('guard', host), frame({ type: 'session', sessionId }), frame({ type: 'model', ...selection }),
+    frame({ type: 'before', sessionId, nonce: randomUUID(), tool: start, input: host.input, callId: '1' }),
+    frame({ type: 'after', sessionId, nonce: randomUUID(), value: started, callId: '1' }),
+    frame({ type: 'before', sessionId, nonce: first, ...wait, callId: '2' }),
+    frame({ type: 'after', sessionId, nonce: randomUUID(), callId: '2',
+      value: frozen ? { status: 408, code: 'wait_timeout' } : waited }),
+    frame({ type: 'before', sessionId, nonce: second, ...wait, callId: '3' }),
+    'setTimeout(() => {', frame({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { totalTokens: 1222411 } }), '}, 100)',
+  ].join('\n')
+  await supervise(row, host, launch(dir, code)(), audit, protocol, meter)
+  expect(row).toMatchObject({ stopReason: 'slot_tokens', knownTokens: 1222411, deviations: [] })
+  expect(protocol.pending.callId).toBe('3')
+  expect(existsSync(join(permits, first))).toBe(true)
+  expect(existsSync(join(permits, second))).toBe(false)
+})
 
 it.each(['slot_tokens', 'slot_elapsed', 'protocol_violation'])('interrupts a process group for %s and preserves late usage', async reason => {
   const out = await scratch()
@@ -259,10 +380,11 @@ it.each(pilot.order)('binds %s evidence through the actual Fleet tools and read-
     protocol.projection(request)
     const call = protocol.before(request)
     await audit.before(call)
-    const value = await tools.get(tool).execute(input, { signal: AbortSignal.timeout(8000) })
+    const value = tool === 'bash'
+      ? { ...waited, stdout: { text: JSON.stringify(await waitForTicket(host.stateDir, call.ticketId, 1, 500)) } }
+      : await tools.get(tool).execute(input, { signal: AbortSignal.timeout(8000) })
     audit.poll()
-    audit.after(call, value)
-    protocol.after({ ...request, value })
+    protocol.after({ ...request, value }, audit.after(call, value))
     return value
   }
   try {
@@ -283,10 +405,7 @@ it.each(pilot.order)('binds %s evidence through the actual Fleet tools and read-
           requestId: [pilot.batchId, group, key, 'g' + generation, 'verify'].join('-') })
         expect(result.review.productionAccepted).toBe(result.review.verdict === 'passed')
       } else if (teamId) await call('fleet_wait', { teamId, timeoutMs: 120000 })
-      else {
-        await delay(50)
-        await call('fleet_status', { ticketId: first.ticketId })
-      }
+      else await call('bash', singleWait(first.ticketId))
     }
     expect(protocol.complete()).toBe(true)
     meter.consume({ type: 'final' })

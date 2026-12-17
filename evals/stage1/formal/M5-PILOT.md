@@ -1,6 +1,8 @@
-# M5 小规模试点冻结草案
+# M5 小规模试点冻结协议
 
-**未执行真实试点。** `M5-pilot-v1` 仅冻结待审方案。被测提交、模型与档位、预算、质量要求、隔离条件和是否启动真实运行均待宿主确认。旧 M25 授权不延用。团队默认关闭，试点之外不改任何配置；不启用 Agy、动态拆票、嵌套、合并或推送。任何成本门禁调整须另行签字并附[原口径及新指标](M5-METRICS.md)。
+2026-12-17 宿主批准修订 single 等待机制并新开 `M5-C2-v2`。原批次 `M5-C2-v1` 的 single 在 40 秒内调用 `fleet_status` 64 次，触及单位置上限后中断。保留原记录，禁止重跑，已用 **1,222,411 token** 另列对账。v2 使用全新目录，单批仍限 **3,600,000 token / 3 小时**。冻结的 `batchId` 仍为 `M5-pilot-v1`，protocolHash、夹具、模型、预算规则和验收标准不变。离线预检的 `hostApproval: "pending"` 为冻结字段，宿主另存批准记录。
+
+旧 M25 授权不延用。团队默认关闭，试点之外不改任何配置。不启用 Agy、动态拆票、嵌套、合并或推送。任何成本门禁调整须另行签字并附[原口径及新指标](M5-METRICS.md)。
 
 ## 离线预检
 
@@ -35,10 +37,12 @@ pnpm test tests/eval-m5-pilot.test.mjs tests/eval-m5-metrics.test.mjs
 
 ## 宿主确认后的操作入口
 
-本轮仅提供计划和预检。下列流程供后续宿主使用，不要直接启动冻结的 M25 runner。它只支持原 96 位并限制单票。实际运行前须准备隔离的宿主监督与记录端，能在工具执行前约束调用、独立计时计量并停止进程，未就绪不得启动。Gate 0 在当前宿主环境执行，整套实验须位于隔离环境，测试和 worker 均不得改写宿主配置、批准文件或读到其他样本。
+按 [M5 试点宿主执行器](../../../README.md#m5-试点宿主执行器)先运行 runner 离线预检，再逐位检查结果。不要启动旧 M25 runner。Gate 0 在当前宿主环境执行，整套实验须位于隔离环境，测试和 worker 均不得改写宿主配置、批准文件或读到其他样本。
 
 1. 宿主留存单独的批次签字，绑定上述摘要、版本、预算、账户与运行范围。用本模块的 `materialize(新目录)` 创建夹具，按 `pilot.order` 调用 `plan(group, 绝对仓库路径)` 取得单票参数或团队模板，`deployment(stateDir, group, approvalHashes)` 取得专用配置。配置须由宿主冻结，根会话无修改权限。复用 [M25 隔离约束与计量](M25-REMEASURE.md#5-m25-c-执行器)，逐事件和至少每 250 ms 核对预算，另设墙钟定时器。禁止复用 M25 的样本目录、单票观察器或已签批准文件。
-2. single 仅允许一次 `fleet_delegate`，用 `fleet_status` 等待当前代 ready。团队由宿主按 [README 审批流程](../../../README.md#团队账本与静态派发)分别绑定实际 initiatorSession、模板、到期时间和 Git 基准，独立部署哈希。根会话仅原样用一次批准输入调用 `fleet_team_start`，用 `fleet_wait` 获取等待验收的任务或终态，再取 `fleet_team_report`。验证摘要与一次性回执，不能用任意自填 approval。禁止另开工单。
+2. single 仅允许一次 `fleet_delegate`。派发和返工后在只读根目录调用 `bash({"description":"Wait for this Fleet ticket","command":"node m25-wait.mjs <ticketId>","timeoutMs":260000})`。脚本最多等 240 秒，返回 pending 则原样再等，等待不可用或报错即停。宿主从隔离 SQLite 复读该票，queued/running 继续，ready 绑定当前 generation 和 currentRunId 进入验证，其余状态结束。两条路径均拒绝根会话用 `fleet_status` 轮询，连续等待的启动间隔至少 10 秒。
+
+   团队由宿主按 [README 审批流程](../../../README.md#团队账本与静态派发)分别绑定实际 initiatorSession、模板、到期时间和 Git 基准，独立部署哈希。根会话仅原样用一次批准输入调用 `fleet_team_start`，用 `fleet_wait` 获取等待验收的任务或终态，再取 `fleet_team_report`。验证摘要与一次性回执，不能用任意自填 approval。禁止另开工单。
 3. 每票每代核对当前 run、report、HEAD、补丁、证据摘要、scope、antiCheat 及完整 Gate 0 结果。调用 `fleet_verify`，requestId 固定为批次、位置、任务、代次、操作的组合。首轮允许 `rework: true`，仅凭有效 `changes_requested` 最多原票返工一次，复验 `false`，每代重新取证。禁止手动放行、因质量重试、重复 finding 或无进展续跑。团队只允许首轮已确认瞬态故障由 Foreman 新票重试一次；single 沿用调度器内建瞬态重试（最多两次，15/60 秒退避），无额外根重试。验证错误、身份未知、预算耗尽、取消或需人工裁决时停止并保留现场。
 4. 每位置独立冻结结果，不覆盖历史。根计量按 session/turn/step 去重，保留最终模型头及失效标志。Fleet 按票导出 costSummary，通知、迟到量和 pending Verifier 做交叉对账。工具返回截断时由宿主读取完整只读报告，不能截断补零。用 `recordSchema.parse(record)` 检查规范化记录的最低字段，另核实下述验收证据；缺项不得签署成功。每组结束或中断均保存私有记录。
 
