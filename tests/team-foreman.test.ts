@@ -1371,7 +1371,7 @@ it('waits for Gate 0 across restart, frees the only slot and never runs a verifi
   await launched('a')
   await checked()
   await launched('a', 'b')
-  const snap = await wait()
+  const snap = await wait() as { tasks: Array<{ waitReason: string | null }>; summary: { stopReason: string | null } }
   expect(snap).toMatchObject({ tasks: [{ state: 'waiting', waitReason: 'gate0' }, { state: 'running' }] })
   expect(snap.tasks[1].waitReason).toBeNull()
   expect(snap.summary.stopReason).toBeNull()

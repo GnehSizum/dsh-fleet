@@ -4,6 +4,12 @@
 
 发现并修复产品缺陷：`src/team/state.ts`、`src/team/wait.ts` 与 `src/app/tools.ts` 在 `54c3ebe` 规范化团队工具输出的可选字段为 null / lossless JSON，确保 `fleet_wait`/`fleet_team_report` 可被 DSH 接受。因此本协议的被测提交更新为 `54c3ebe13cfc4bb6e8d6464f8448cc1d6c920203`，protocolHash 更新为 `48ebb050e9031e5a352b9aa823a3fc1e13106a04ec6930016a97f7d5b2533629`；夹具、模型、预算、验收规则和 batchId 不变。新批次 `M5-C2-v4` 使用全新目录，单批仍限 **3,600,000 token / 3 小时**；此前中断记录的实际用量另列透明对账。离线预检的 `hostApproval: "pending"` 为冻结字段，宿主另存批准记录。
 
+### M5-C2-v4 执行记录（2026-12-17，部分执行后按协议暂停）
+
+- `single`：`state=finished`、`success=true`；root 与跨家族 Verifier 身份完整、Gate 0/1 均 passed 且 `productionAccepted=true`，计量完整，用量 **121,103 token**，无协议偏差。
+- `serial`：两票均完成 Gate 0 与独立 Verifier（`productionAccepted=true`），团队终态 `succeeded`、集成检查 `combined` passed、`peakConcurrency=1`；但 root 首步工具参数 JSON 被 DSH 识别非法后自动重试（`assistant/attempt` + `llm/retry`），失败 attempt 没有 usage 记录，按冻结协议根计量必须记 `tokens=null`（已知下限 `knownTokens=266,350`）并停止 `missing_telemetry`；runner 未发布成功结果，`serial` 记 `interrupted`、`success=null`。
+- 按协议外层缺测须暂停批次、预留整位额度、禁止补跑择优；`dual` 未启动，批次无最终聚合结论。各中断/诊断尝试已知用量另列：v1 `1,222,411`、v2 `8,315`、v3 `124,101+90,050`、诊断 `76,665`、v4 `121,103+266,350`（另有失败 root attempt 用量未知）。是否需要新的宿主授权、新批次及重试遥测方案由宿主决定。
+
 旧 M25 授权不延用。团队默认关闭，试点之外不改任何配置。不启用 Agy、动态拆票、嵌套、合并或推送。任何成本门禁调整须另行签字并附[原口径及新指标](M5-METRICS.md)。
 
 ## 离线预检
