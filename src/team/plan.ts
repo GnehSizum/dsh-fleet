@@ -24,8 +24,15 @@ export const createTeamSchema = z.strictObject({
 
 const model = modelNameSchema.regex(/^[^\s\p{Cc}]+$/u).pipe(text)
 const executor = z.enum(['codex', 'ds'])
+const legacyApproval = z.strictObject({ approvedBy: text, reason: text })
+export const approvalMetadata = legacyApproval.extend({
+  approvalId: z.uuidv4(), approvedAt: z.int().positive(), expiresAt: z.int().positive(),
+})
+export const receiptSchema = approvalMetadata.extend({ fileHash: z.string().regex(/^[a-f0-9]{64}$/) })
+export type ApprovalReceipt = z.output<typeof receiptSchema>
 export const planFields = z.strictObject({
-  approval: z.strictObject({ approvedBy: text, reason: text }),
+  // Keep the legacy projection (including key order) for existing v2 digests.
+  approval: z.union([receiptSchema, legacyApproval]),
   maxConcurrency: z.int().min(1).max(2),
   totalBudgetTokens: z.int().positive(),
   verificationPolicy: z.strictObject({
@@ -50,11 +57,12 @@ export const frozenFields = taskFields.extend({
 
 const requested = taskSpecSchema.extend({
   ...taskFields.shape, executor, context: contextSchema.optional(),
-  mode: taskFields.shape.mode.default('implement'), model: model.optional(), effort: effortSchema.optional(),
+  mode: taskFields.shape.mode.default('implement'), model,
 })
-export const planSchema = createTeamSchema.omit({ initiatorSession: true }).extend({
-  ...planFields.shape, tasks: z.array(requested).nonempty(),
+export const templateSchema = createTeamSchema.omit({ initiatorSession: true }).extend({
+  ...planFields.omit({ approval: true }).shape, tasks: z.array(requested).nonempty(),
 })
+export const planSchema = templateSchema.extend({ approval: z.strictObject({ approvalId: approvalMetadata.shape.approvalId }) })
 export type PlanInput = z.input<typeof planSchema>
 export type RequestedTask = z.output<typeof requested>
 
@@ -107,10 +115,7 @@ export function planDigest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(plan)).digest('hex')
 }
 
-export async function freezePlan(input: PlanInput, initiatorSession: string, limit: number,
-  resolve: (task: RequestedTask) => Pick<PlannedTask, 'model' | 'effort'>, verification: DeploymentConfig['verification'],
-  resolveBase: (repo: string) => Promise<string>) {
-  const parsed = planSchema.parse(input)
+export function checkPolicy(parsed: z.output<typeof templateSchema>, limit: number, verification: DeploymentConfig['verification']) {
   if (parsed.maxConcurrency > limit) throw new Error('Team maxConcurrency exceeded')
   const { integration } = parsed
   if (integration && (integration.checks.length > verification.maxCommands ||
@@ -118,7 +123,11 @@ export async function freezePlan(input: PlanInput, initiatorSession: string, lim
       integration.checks.some(c => !verification.enabled || !allowedCommand(c.command, verification.allowedCommands)))) {
     throw new Error('Integration exceeds host verification policy')
   }
+}
+
+export async function freezeTemplate(parsed: z.output<typeof templateSchema>, resolveBase: (repo: string) => Promise<string>) {
   const repo = repositoryRoot(parsed.repo)
+  if (repo !== parsed.repo) throw new Error('Expected canonical repository root')
   const tasks = parsed.tasks.map(task => {
     const ownedPaths = task.ownedPaths.map(normalizeOwnedPath)
     if (task.context?.ownedPaths && !isDeepStrictEqual(task.context.ownedPaths.map(normalizeOwnedPath), ownedPaths)) {
@@ -126,12 +135,12 @@ export async function freezePlan(input: PlanInput, initiatorSession: string, lim
     }
     const context = contextSchema.parse({ ...task.context, ownedPaths })
     const { paths: leasePaths, resolvedPaths } = pathLeaseDetails(repo, ownedPaths)
-    return { ...task, ...resolve(task), ownedPaths, context, leasePaths, resolvedPaths }
+    return { ...task, ownedPaths, context, leasePaths, resolvedPaths }
   })
-  await validateDependencies(repo, integration?.dependencyPaths ?? [])
-  const baseCommit = await resolveBase(repo)
-  const plan = frozenPlan.parse({ ...parsed, repo, baseCommit, tasks, initiatorSession })
-  return { ...plan, planDigest: planDigest(plan) }
+  validateDag(tasks)
+  await validateDependencies(repo, parsed.integration?.dependencyPaths ?? [])
+  const baseCommit = oid.parse(await resolveBase(repo))
+  return { ...parsed, repo, baseCommit, tasks }
 }
 
 export function pathsUnchanged(repo: string, task: PlannedTask) {

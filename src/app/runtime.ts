@@ -435,39 +435,26 @@ export class FleetRuntime {
         child.effect(() => () => this.dsHost.setAgentPresets(undefined))
       })
     }
+    const ordinary = (ticket: Ticket) => !this.scheduler.isFrozen(ticket.id) && this.store.teamBinding(ticket.id) === undefined
     const cleanWorkers = () => {
       if (cleanup.signal.aborted) return
-      void this.dsHost.cleanupLegacy(this.store.listTickets({ kind: 'ds' }), cleanup.signal).catch((error) => {
+      void this.dsHost.cleanupLegacy(this.store.listTickets({ kind: 'ds' }).filter(ordinary), cleanup.signal).catch((error) => {
         if (!cleanup.signal.aborted) this.ctx.logger.warn('Could not clean up legacy DS sessions: %s', redact(String(error)))
       })
     }
     const dispatch = () => {
       if (cleanup.signal.aborted) return
       for (const ticket of this.store.listTickets({ state: 'queued' })) {
-        if (!this.scheduler.isFrozen(ticket.id) && this.store.teamBinding(ticket.id) === undefined) this.enqueue(ticket)
+        if (ordinary(ticket)) this.enqueue(ticket)
       }
       if (typeof this.ctx.inject === 'function') this.ctx.inject(['workspaceRegistry', 'sessionQuery'], cleanWorkers)
       else cleanWorkers()
     }
-    if (this.teams) {
-      // Fence team reservations before the ordinary recovery pass can requeue
-      // interrupted work or purge expired leases. A corrupt ledger keeps dispatch closed.
-      this.recovery = this.teams.reconcile(cleanup.signal)
-        .then(() => this.scheduler.recover(cleanup.signal))
-        .then(async () => {
-          if (cleanup.signal.aborted) return
-          await this.teams!.resume()
-          dispatch()
-        })
-        .catch(error => {
-          if (!cleanup.signal.aborted) this.ctx.logger.error('Fleet team recovery stopped: %s', redact(String(error)))
-        })
-    } else if (this.store.listTickets({ state: 'running' }).length || this.store.listBlockedForRecheck().length) {
-      this.recovery = this.scheduler.recover(cleanup.signal).then((count) => {
-        if (count) this.ctx.logger.info('Reconciled %d interrupted fleet ticket(s)', count)
-      }).catch((error) => this.ctx.logger.error('Could not recover Fleet tickets: %s', redact(String(error))))
+    if (this.teams || this.store.listTickets({ state: 'running' }).length || this.store.listBlockedForRecheck().length) {
+      this.recovery = this.recover(cleanup.signal)
+        .catch(error => this.ctx.logger.error('Could not recover Fleet tickets: %s', redact(String(error))))
         .finally(dispatch)
-        .catch((error) => this.ctx.logger.error('Could not load Fleet queue: %s', redact(String(error))))
+        .catch(error => this.ctx.logger.error('Could not load Fleet queue: %s', redact(String(error))))
     } else dispatch()
     try {
       // Scoped optional inject: `ctx.get` cannot see a service the plugin did not inject, and a hard
@@ -488,6 +475,27 @@ export class FleetRuntime {
       this.ctx.logger.warn('Could not register Fleet panel routes: %s', redact(String(error)))
     }
     void deliveries?.flushDeliveries()
+  }
+
+  private async recover(signal: AbortSignal) {
+    const teams = this.teams
+    const isolate = async (stage: 'reconcile' | 'resume', error: unknown) => {
+      if (!teams || signal.aborted) return
+      teams.recoveryFailure = { stage, at: Date.now() }
+      this.ctx.logger.error('Fleet team recovery stopped at %s: %s', stage, redact(String(error)))
+      await teams.close()
+      await teams.quarantine(stage, cause => this.ctx.logger.error('Fleet team quarantine error: %s', redact(String(cause))))
+    }
+    // Fence uncertain bindings before the ordinary pass can recover runs,
+    // expire leases or pump work submitted during startup.
+    if (teams) {
+      try { await teams.reconcile(signal) } catch (error) { await isolate('reconcile', error) }
+    }
+    const count = await this.scheduler.recover(signal)
+    if (count) this.ctx.logger.info('Reconciled %d interrupted fleet ticket(s)', count)
+    if (teams && !signal.aborted && !teams.recoveryFailure) {
+      try { await teams.resume() } catch (error) { await isolate('resume', error) }
+    }
   }
 
   private enqueue(ticket: Ticket): void {
@@ -591,7 +599,9 @@ export class FleetRuntime {
       this.applyControl(settings)
     }
     const { paused, limits, ...load } = this.scheduler.load(session)
-    return { paused, limits, load, ...(session === undefined && { pressure: this.scheduler.pressure() }) }
+    return { paused, limits, load,
+      ...(this.teams && { team: { available: this.teams.available, recoveryFailure: this.teams.recoveryFailure ?? null } }),
+      ...(session === undefined && { pressure: this.scheduler.pressure() }) }
   }
 
   async health(): Promise<FleetHealth> {
@@ -1282,6 +1292,7 @@ export class FleetRuntime {
         }
       })
     }
+    if (teams.recoveryFailure) return { status: 409, code: 'team_unavailable' }
     return waitForChange(teams.changes, teamId!, timeoutMs, lifetime, async () => {
       const team = await teams.getTeam(teamId!)
       lifetime.throwIfAborted()
@@ -1292,6 +1303,7 @@ export class FleetRuntime {
 
   async teamReport(teamId: string, session: string) {
     if (!this.teams || !session) return { status: 403 }
+    if (this.teams.recoveryFailure) return { status: 409, code: 'team_unavailable' }
     const team = await this.teams.getTeam(teamId)
     if (!team || !this.teams.inScope(team, session)) return { status: 404, code: 'team_not_found' }
     return teamReport(team, this.store)
@@ -1300,13 +1312,15 @@ export class FleetRuntime {
   async cancelTeam(teamId: string, reason: string, session: string) {
     if (!this.teams) return { status: 403 }
     await this.recovery
+    if (!this.teams.available) return { status: 409, code: 'team_unavailable' }
     return this.teams.cancelTeam(teamId, reason, session)
   }
 
   async cancel(ticketId: string, reason: string, request?: CancelRequest, session?: string) {
     if (session !== undefined) this.scopedTicket(ticketId, session)
+    if (this.teams) await this.recovery
     const result = await this.scheduler.cancel(ticketId, reason, request, !!this.teams)
-    if (this.teams && (result === true || this.scheduler.isFrozen(ticketId))) {
+    if (this.teams?.available && (result === true || this.scheduler.isFrozen(ticketId))) {
       await this.teams.syncCancellation(ticketId, reason, session ?? 'host')
     }
     return typeof result === 'boolean' ? { cancelled: result } : result

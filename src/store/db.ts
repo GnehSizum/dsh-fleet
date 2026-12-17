@@ -14,6 +14,7 @@ import { redact, redactDetail, redactedJson } from '../app/redact.ts'
 import type { FailureCategory } from '../executors/errors.ts'
 import type { DeliveryHealth } from '../health.ts'
 import type { RetryModel } from '../app/model-settings.ts'
+import type { ApprovalReceipt } from '../team/plan.ts'
 import type { PromptMetadata } from '../app/prompt.ts'
 import { reportSchema, type Report, type Usage } from '../reports/schema.ts'
 import { maxBatchReadSize, type AppendInputRequest, type CancelRequest, type ExpectedRun, type RetryRequest } from '../ticket-input.ts'
@@ -187,6 +188,7 @@ export interface TeamBinding {
   taskKey: string
   requestId: string
   planDigest: string
+  approval?: ApprovalReceipt
   gated?: true
   retryAllowed?: true
   previous?: { ticketId: string; runId: string; generation: number; reportId: string; reason: 'transient' | 'rework';
@@ -849,6 +851,8 @@ export class TicketStore {
     // A stopped heartbeat is not proof of process exit, even for a blocked ticket.
     return Number(this.db.prepare(`DELETE FROM path_leases WHERE expires_at <> ${frozenExpiry} AND expires_at <= ? AND NOT EXISTS (
       SELECT 1 FROM runs WHERE ticket_id = path_leases.ticket_id AND finished_at IS NULL
+    ) AND NOT EXISTS (
+      SELECT 1 FROM audit WHERE ticket_id = path_leases.ticket_id AND actor = 'foreman' AND action = 'team_dispatch'
     )`).run(now).changes)
   }
 

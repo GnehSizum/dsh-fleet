@@ -171,6 +171,7 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `stateDir` | 绝对路径，默认 `~/.dsh/fleet`，可由 `DSH_FLEET_STATE_DIR` 覆盖。SQLite 数据库（WAL）、worktree、报告产物和 trace 均放于此。 |
 | `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds` 各为 2。面板修改的上限在 SQLite 中持久化。 |
 | `schedule.repoConcurrency` | 默认 `0`，保持原队列顺序；正数启用按仓库轮转和每仓库并发上限，仓库内按 FIFO 选取，跳过等待路径租约的工单。 |
+| `team.approvalHashes` | 宿主预批准文件的 SHA-256 字符串数组。缺省时不允许新建静态团队，已批准的运行可继续恢复。 |
 | `team.enabled` / `team.maxConcurrency` | 团队账本默认关闭。每个团队的执行并发上限为 1 或 2，默认 2。v1 的等待尝试仍占用名额，静态团队等待验收不占执行名额。单票调度上限保持不变。 |
 | `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
 | `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
@@ -192,9 +193,30 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用后根会话增加 `fleet_team_start`、`fleet_team_report` 和 `fleet_wait`，`fleet_cancel` 可按团队取消。旧 v1 账本仍由宿主管理，不会自动派工。
 
-**静态团队（v2）** 仅接受宿主预先批准的完整计划。根会话传入唯一的 `teamId`、仓库绝对路径 `repo`、非空 `approval.approvedBy` 和 `approval.reason`、`maxConcurrency`、`totalBudgetTokens` 和非空 `tasks` 数组。审批字段是宿主提供的留痕信息，调用方负责核实授权。当前根会话自动成为发起方。
+**宿主预批准静态团队（v2）**。每次启动须有一份绑定根会话的一次性批准文件和宿主部署配置中独立登记的文件哈希。Fleet 工具只接受 `approval: { approvalId }`，没有签发或修改批准文件和哈希清单的接口。
 
-- 每项必填 `taskKey`、`title`、`brief`、`ownedPaths`、`executor`（仅 `codex` 或 `ds`）、`dependsOn` 和 `budgetTokens`。可选 `context`、`mode`、`model`、`effort`。无依赖用 `[]`，仅 Codex 支持 `plan`。模型与档位按创建时的有效设置冻结。Codex 未指定且无继承模型时，冻结为由 CLI 选择，需锁定具体模型时请显式填写。
+1. 运维在可信源码检出中使用 Node 24+ 和锁定依赖。准备已存在的绝对路径 `stateDir`，用 Fleet 服务账号操作。该目录须归本账号所有、不可由组或其他用户写入。配置和批准目录应与根会话、执行器、仓库脚本的可写范围隔离。尤其不要让同账号的任意 shell 或 Gate 0 测试改写部署配置。
+2. 审阅计划并填写 `request.json`。替换下例会话 ID、仓库绝对真实路径、模型和到期时间（Unix 毫秒）。选用唯一的 `teamId`。任务显式指定 `model` 和 `effort`，可选 `context`、`mode`。执行器限 `codex` 和 `ds`，仅 Codex 支持 `plan`。按需在 `template` 内加入下文的 `verificationPolicy` 和 `integration`。
+
+```json
+{
+  "approvedBy": "operator", "reason": "已核对文档改动范围和用量",
+  "initiatorSession": "root-session-id", "expiresAt": 1800000000000,
+  "template": {
+    "teamId": "docs-01", "repo": "/srv/project", "maxConcurrency": 1, "totalBudgetTokens": 60000,
+    "tasks": [{
+      "taskKey": "doc", "title": "文档", "brief": "校对安装说明", "ownedPaths": ["README.md"],
+      "executor": "codex", "model": "gpt-5", "effort": "medium", "dependsOn": [], "budgetTokens": 50000
+    }]
+  }
+}
+```
+
+3. 运行 `node --import ./tests/support/register-ts.mjs scripts/approve-team.ts "$STATE_DIR" request.json HEAD`，末参数使用部署的 `baseRef`。脚本生成 UUID、审批时间、Git 基准和路径解析结果，独占创建 `<stateDir>/team-approvals/<approvalId>.json`。目录权限为 0700，文件为 0600，均须归本账号所有，拒绝链接和超过 1 MiB 的文件。
+4. 核对生成文件，按脚本输出的 `fileHash` 在可信部署配置中设置 `team: { enabled: true, approvalHashes: ["<64 位小写 SHA-256>"] }`，可一次登记多项。待配置生效后，把输出的 `input` 原样交给指定根会话调用 `fleet_team_start`。服务会再次检查模型、并发、命令白名单、基准提交、路径和完整模板。修改计划或文件后须重新批准。
+
+发布账本前，宿主在 SQLite 中一次性登记审批回执。即使发布中断或账本丢失，也不可重复使用该 ID。账本、工单审计与团队报告保留批准人、原因、审批和过期时间、文件哈希及 `planDigest`。过期或移除哈希只阻止新启动，已发布计划按持久回执恢复。旧 v1/v2 继续按原摘要和绑定读取，不补造回执。备份和恢复须保留对应的 SQLite、账本和审计记录。
+
 - Foreman 不调用模型做决策。它按清单顺序派发所有前置任务均成功的任务。并发上限为 1 或 2，且不得超过 `team.maxConcurrency`。只有双方显式声明非空、互不重叠的独立路径，且均无需整仓租约时才可双并发。冲突时串行，原因记入 `team_serial`，次数见 `summary.serialFallbacks`。全局、仓库、执行器池上限及 M2 租约继续生效。
 - 创建时将 `baseRef` 解析为团队 `baseCommit` 并纳入计划摘要。无依赖任务从该提交切出，用户工作区的暂存、未暂存和未跟踪文件不会带入。需要传递代码时显式填写 `dependsOn`，串行执行本身不会传递改动。
 - 派发有依赖的任务前，Foreman 收集所有直接和间接上游，按依赖优先、同层按计划顺序组合变更。它使用临时 Git 索引和 `commit-tree` 生成以团队基准为唯一父提交的受控基线，只从该基线创建新的任务分支。执行器启动前再次检查上游指纹及实际检出内容。若换行符转换等导致检出字节与取证结果不同，则停止执行。任务的差异和证据只覆盖相对自身基线的变更。用户分支、主工作树及索引保持原样，不自动合并、向用户分支提交或推送。
@@ -254,7 +276,9 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 - 建议 `createTeam` 传入根会话的 `initiatorSession`。团队等待、报告和取消均核验全部关联工单的归属，不接受 `global`。旧 v1 账本没有会话字段时，至少需要一个可验证的关联工单且全部属于当前会话。无法确认归属与目标不存在均返回 404。
 - `fleet_wait` 在订阅后立即读取快照，之后仅响应同一宿主进程内的 SQLite 提交或账本发布事件。工单在 `ready/failed/cancelled/blocked` 或旧 `done` 时返回，含 `generation`、`runId` 和待答时的 `attentionId`。工单 `waiting` 仍继续等待。团队或指定任务在 `waiting` 或终态时返回状态、任务及尝试摘要和成本汇总。静态团队有待验收任务时，即使其他任务仍在运行，团队等待也会返回。各请求独立，超时或中止均不取消目标。
 - 团队取消并行中止在途执行，等执行器确认退出后释放路径，保留已有终态和重试历史。重复取消已取消团队不再写入。单票取消同步其关联的活动尝试。团队操作记录在账本 `audit` 和相关工单审计中。
-- 启用后，宿主先对账再恢复普通队列。已完成工单按当前代次和运行绑定补齐报告、审查及已知成本。配置逐票验证时，重启后仍须通过相同的门禁，其他计划的 `ready` 映射到 `succeeded`，不代表生产验收。孤儿尝试和确认已退出但未结算的执行记为失败，不自动重跑。仍存活、身份未确认、进程组未退出或租约与绑定冲突时，冻结相关路径并暂停该尝试。宿主可在 `await runtime.whenRecovered()` 后用 `runtime.teams.summary(teamId)` 查看 `frozen` 列表和原因。冻结不随 TTL 或重启解除，须由宿主核实进程、账本及数据库绑定后人工处理。损坏账本会阻止恢复派工并记录错误。
+- 启用后，宿主先对账再恢复普通队列。已完成工单按当前代次和运行绑定补齐报告、审查及已知成本。配置逐票验证时，重启后仍须通过相同的门禁，其他计划的 `ready` 映射到 `succeeded`，不代表生产验收。孤儿尝试和确认已退出但未结算的执行记为失败，不自动重跑。仍存活、身份未确认、进程组未退出或租约与绑定冲突时，冻结相关路径并暂停该尝试。宿主可在 `await runtime.whenRecovered()` 后用 `runtime.teams.summary(teamId)` 查看 `frozen` 列表和原因。冻结不随 TTL 或重启解除，须由宿主核实进程、账本及数据库绑定后人工处理。
+- 对账或恢复失败时，`fleet_control` 返回 `team.available: false` 和 `team.recoveryFailure`（阶段、时间），团队操作返回 409。查看宿主错误日志和相关票的 `team_recovery_failed` 审计。普通票继续恢复和派发，冲突路径仍受租约保护。宿主核查并修复后重启对账。
+- SQLite 中的静态派发记录、已有冻结租约与可识别的团队绑定均阻止普通重派。新写入的 v1 绑定另存 `teams/<teamId>/bindings.json`，只用于损坏时排除票号与运行号。旧 v1 若唯一的绑定记录已完全损毁且无冻结租约，无法从普通票反推归属，需宿主从备份核对。
 
 ## 预设兼容性
 
@@ -325,6 +349,10 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 checks 由 root/Challenger 提供、宿主执行，不进入 worker 提示词。任一 check 失败或未执行都不能 `passed`。返工带 `expectedEvidenceDigest` 和幂等 `requestId`，同一工单最多两次且防重复 findings。流程见 [docs/VERIFIER.md](docs/VERIFIER.md)，评测矩阵见 [docs/EVAL-stage1.md](docs/EVAL-stage1.md)。
 
 所有变更类型的 Verifier 输入都省略通过项的输出原文，同一命令的相同通过结果只发一份详情。未通过项保留诊断，`fleet_evidence` 和宿主门禁不变。离线字节测量见 [M25-COST](evals/stage1/formal/M25-COST.md)，真实配对[复测方案](evals/stage1/formal/M25-REMEASURE.md)待宿主批准。
+
+M2.5 观测器收到根会话事件后才打开评测 SQLite。启动失败、无会话、根进程中断分别查看 `launch_failed` / `root_start_failed`、`no_root_session`、`root_failed`。正常结束后最多再等约 1 秒补读匹配的会话日志。模型取实际 `request/header`，用量优先取 `step_end`，只用已结束且计量完整的日志步骤补缺。仍缺测则记录 `missing_root_model` 或 `missing_root_usage`，未知值保持 `null`。观测异常可查 `diagnostic` 的阶段和错误码。
+
+rev2 样本 096（01/r1/C）的事件文件为空，会话目录为空，SQLite 无工单，进程收到 SIGTERM。原 runner 在没有会话时也会追加模型缺测，并吞掉了最初的观测异常。现场残留回滚日志，离线排他锁可复现启动期读取失败，具体异常码无法从旧记录确认。保留原批次和成本口径。
 
 源码仓库另有 [Stage 1 固定报告回放与版本绑定](evals/stage1/EVAL-INJECTION.md)，仅限评测，禁止用于普通工单。
 

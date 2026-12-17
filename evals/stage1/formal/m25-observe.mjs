@@ -29,7 +29,8 @@ export class RootMeter {
     const event = parse(line)
     if (!event?.type) this.invalid = true
     else if (event.type === 'session') {
-      if (!event.sessionId || this.sessionId && event.sessionId !== this.sessionId) this.invalid = true
+      if (typeof event.sessionId !== 'string' || !event.sessionId.trim() ||
+        this.sessionId && event.sessionId !== this.sessionId) this.invalid = true
       else this.sessionId = event.sessionId
     } else if (event.sessionId && event.sessionId !== this.sessionId) {
       return null
@@ -48,11 +49,18 @@ export class RootMeter {
   }
 
   summary(session) {
-    // Headless step_end already folds all assistant attempts. Use session samples only
-    // for in-flight steps, never add a persisted copy of a projected step.
+    // Prefer headless step_end (already folds all assistant attempts). Only a
+    // closed, fully metered persisted step may replace a missing projection.
     const rows = new Map(this.steps)
     for (const [key, events] of session?.steps ?? []) {
-      if (!rows.get(key)) rows.set(key, { ...tokens({}), partial: sum([...events.values()].map(u => u.totalTokens ?? 0)) })
+      const projected = rows.get(key)
+      if (projected?.totalTokens != null) continue
+      const samples = [...events.values()]
+      const partial = sum(samples.map(u => u.totalTokens ?? 0))
+      const aggregate = field => complete(samples.map(u => u[field]))
+      if (session.closed?.has(key) && aggregate('totalTokens') !== null) {
+        rows.set(key, tokens({ inputTokens: aggregate('inputTokens'), outputTokens: aggregate('outputTokens'), totalTokens: partial }))
+      } else rows.set(key, { ...(projected ?? tokens({})), partial })
     }
     const field = key => this.invalid ? null : complete([...rows.values()].map(row => row?.[key]))
     return {
@@ -87,7 +95,9 @@ class SessionLogs {
         for (const line of buf.toString('utf8', 0, end).split('\n')) {
           const event = JSON.parse(line)
           if (event.type === 'session') {
+            if (state.steps || !event.id || this.sessions.has(event.id)) throw new Error('Ambiguous session log')
             state.steps = new Map()
+            state.closed = new Set()
             state.evidence = new Map()
             this.sessions.set(event.id, state)
           } else if (event.type === 'tool/result') {
@@ -95,12 +105,16 @@ class SessionLogs {
             const result = parse(event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join(''))
             if (result?.runId && result.evidenceDigest) state.evidence.set(result.runId, evidenceFields(result))
           } else if (event.type === 'request/header') {
-            const { provider, model, reasoningEffort } = event.data.header.config
+            const { provider, model, reasoningEffort } = event.data?.header?.config ?? {}
+            if (typeof model !== 'string' || !model.trim()) continue
             state.model = { provider, model, reasoningEffort }
             if (!isDeepStrictEqual(state.model, selection)) this.mismatch = true
           } else if (event.type === 'step/start') {
             state.current = new Map()
             state.steps.set([event.data.turn, event.data.step].join('/'), state.current)
+          } else if (event.type === 'step/end') {
+            state.closed.add([event.data.turn, event.data.step].join('/'))
+            state.current = undefined
           } else if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
             const raw = event.data.usage ?? event.data.stream?.findLast(item => item.chunk?.type === 'usage')?.chunk.usage
             state.current?.set(event.seq, usage(raw))
@@ -208,6 +222,9 @@ export class Observer {
   }
 
   poll() {
+    // Opening a reader during migration / journal_mode=WAL can contend with
+    // the headless process before it has even announced a root session.
+    if (!this.meter.sessionId) return
     this.logs.poll(join(this.dir, 'dsh-home/sessions'))
     this.db ??= openFleet(join(this.dir, 'fleet'))
     if (!this.db) return
@@ -267,7 +284,6 @@ export class Observer {
     const costs = this.costs
     const final = tickets[0]?.runs.at(-1)
     const measured = this.usage()
-    if (!measured.root.model) deviations.add('missing_root_model')
     if (!measured.root.final) {
       measured.tokens = null
       Object.assign(measured.root, tokens({}))

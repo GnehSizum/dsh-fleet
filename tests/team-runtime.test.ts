@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { projectToolSchema, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFile, rm } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -47,7 +47,7 @@ async function running(id: string, host = executionHostId, ttl = 60_000) {
   return runId
 }
 
-async function mount(enabled = true) {
+async function mount(enabled = true, recoveryFailed = false) {
   const agent = {
     id: session, session: { header: { id: session } },
     ctx: { tools: { register(tool: ToolDefinition) {
@@ -63,7 +63,8 @@ async function mount(enabled = true) {
   runtime.control({ paused: true })
   runtime.mount()
   await runtime.whenRecovered()
-  expect(logger.error.mock.calls).toEqual([])
+  if (recoveryFailed) expect(logger.error).toHaveBeenCalled()
+  else expect(logger.error.mock.calls).toEqual([])
 }
 
 beforeEach(async () => {
@@ -515,4 +516,23 @@ it('maps cancelled and timed out runs without inferring acceptance or rerunning 
   ] })
   expect(store.listPathLeases()).toEqual([])
   expect(CodexAdapter.prototype.start).not.toHaveBeenCalled()
+})
+
+it('uses v1 binding exclusions on corruption and retains expired leases and frozen queued tickets', async () => {
+  await create('a', 'b')
+  const run = await running('a', executionHostId, 1)
+  ticket('b')
+  await ledger.startAttempt(teamId, 'b', { requestId: 'b', ticketId: 'b' })
+  ticket('unrelated')
+  await writeFile(join(dir, 'teams', teamId, 'ledger.json'), '{')
+  await mount(true, true)
+  expect(runtime.teams?.available).toBe(false)
+  expect(runtime.control().load.queued).toBe(1)
+  expect(store.getTicket('a')?.state).toBe('running')
+  expect(store.getRun(run)?.outcome).toBeNull()
+  expect(store.listPathLeases()).toMatchObject([{ ticketId: 'a', expiresAt: Number.MAX_SAFE_INTEGER }])
+  expect(await cancel({ ticketId: 'b' })).toEqual({ cancelled: false })
+  expect(await cancel({ ticketId: 'unrelated' })).toEqual({ cancelled: true })
+  expect(store.getTicket('b')?.state).toBe('queued')
+  expect(await ledgerBytes()).toBe('{')
 })

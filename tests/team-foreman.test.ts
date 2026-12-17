@@ -1,10 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { approve } from '../scripts/approve-team.ts'
+import { fileHash } from '../src/team/approval.ts'
 import { createModelCatalog } from '../src/app/model-catalog.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { Config } from '../src/deployment.ts'
@@ -12,10 +15,12 @@ import { failure, type RunResult, type StartSpec } from '../src/executors/adapte
 import { AgyAdapter } from '../src/executors/agy.ts'
 import { CodexAdapter } from '../src/executors/codex.ts'
 import { DsAdapter } from '../src/executors/ds.ts'
+import { executionHostId } from '../src/executors/process.ts'
+import { Foreman } from '../src/team/foreman.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { planDigest } from '../src/team/plan.ts'
 import { TeamService } from '../src/team/service.ts'
-import { git } from '../src/worktree/manager.ts'
+import { git, WorktreeManager } from '../src/worktree/manager.ts'
 import { makeRepo, tempDir } from './support.ts'
 
 let dir: string
@@ -26,13 +31,21 @@ let close: () => Promise<void>
 const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn() }
 const tools = new Map<string, ToolDefinition>()
 const teamId = 'approved'
+let hashes: string[]
 const approval = { approvedBy: 'host', reason: 'approved trial' }
 const task = (taskKey: string, ownedPaths = [taskKey], dependsOn: string[] = []) => ({
-  taskKey, ownedPaths, dependsOn, title: taskKey, brief: 'work on ' + taskKey, executor: 'codex' as const, budgetTokens: 100,
+  taskKey, ownedPaths, dependsOn, title: taskKey, brief: 'work on ' + taskKey, executor: 'codex' as const, budgetTokens: 100, model: 'gpt-5', effort: 'medium',
 })
-const plan = (...tasks: object[]) => ({ teamId, repo, approval, maxConcurrency: 2, totalBudgetTokens: 500, tasks })
+const plan = (...tasks: object[]) => ({ teamId, repo, maxConcurrency: 2, totalBudgetTokens: 500, tasks })
 const call = (name: string, args: unknown) => tools.get(name)!.execute(args, { signal: new AbortController().signal } as ToolRunContext)
-const start = (data: object) => call('fleet_team_start', data)
+const issue = (template: object) => approve(dir, { ...approval, expiresAt: Date.now() + 60_000, initiatorSession: 'root', template })
+async function authorize(template: object) {
+  const record = await issue(template)
+  hashes.push(record.fileHash)
+  return record.input
+}
+const submit = (input: object) => call('fleet_team_start', input)
+const start = async (template: object) => submit(await authorize(template))
 const wait = () => call('fleet_wait', { teamId, timeoutMs: 3500 })
 const cancel = () => call('fleet_cancel', { teamId, reason: 'halt' })
 const snapshot = async () => (await fleet.teams!.getTeam(teamId))!
@@ -89,6 +102,8 @@ async function mount(maxConcurrency = 2, enabled = true, degraded = false) {
   const config = Config({ stateDir: dir, team: { enabled, maxConcurrency }, deliver: { enabled: false },
     verification: { allowedCommands: [...allowedCommands], maxOutputBytes: 128 } })
   if (degraded) Object.assign(config.review, { requireCrossFamily: false, degradationReason: 'test', degradationScope: 'local' })
+  hashes = []
+  config.team.approvalHashes = hashes
   verification = config.verification
   fleet = new FleetRuntime(ctx, config, undefined, catalog)
   fleet.mount()
@@ -124,7 +139,10 @@ afterEach(async () => {
 it('validates approval, fixed DAG, model constraints, confinement and limits before publication', async () => {
   await symlink(dir, join(repo, 'outside'))
   const a = task('a')
-  const valid = plan(a)
+  const valid = await authorize(plan(a))
+  await expect(issue(plan(a, a))).rejects.toThrow(/Duplicate taskKey/)
+  await expect(issue(plan(task('a', [], ['b']), task('b', [], ['a'])))).rejects.toThrow(/Cyclic/)
+  await expect(issue(plan(task('a', ['outside/x'])))).rejects.toThrow()
   for (const change of [
     { approval: undefined }, { approval: { ...approval, reason: '  ' } }, { approval: { ...approval, approvedBy: '' } },
     { initiatorSession: 'other' }, { tasks: [] }, { tasks: [a, a] }, { tasks: [task('a', [], ['missing'])] },
@@ -135,23 +153,117 @@ it('validates approval, fixed DAG, model constraints, confinement and limits bef
     ...[{ executor: 'agy' }, { executor: 'ds', mode: 'plan' }, { budgetTokens: 0 }, { budgetTokens: 0.5 },
       { model: ' ' }, { model: 'bad model' }, { effort: 'auto' }, { context: { ownedPaths: ['b'] } },
     ].map(patch => ({ tasks: [{ ...a, ...patch }] })),
-  ]) expect(await start({ ...valid, ...change })).toMatchObject({ status: 400 })
+  ]) expect(await submit({ ...valid, ...change })).toMatchObject({ status: 400 })
   vi.spyOn(fleet.modelCatalog, 'current').mockReturnValue({ codex: [{ id: 'm', name: 'm', efforts: ['low'] }], ds: [], agy: [] })
   expect(await start(plan({ ...a, model: 'm', effort: 'high' }))).toMatchObject({ status: 400 })
   await close()
   await mount(1)
-  expect(await start(valid)).toMatchObject({ status: 400 })
+  expect(await start(plan(a))).toMatchObject({ status: 400 })
   expect(await fleet.teams!.listTeams()).toEqual([])
   expect(store.listTickets()).toEqual([])
 })
 
-it('binds the approval to the initiating session, freezes defaults and closes all v1 mutation paths', async () => {
+it('rejects self-approval, unpinned or altered files and mismatched frozen plans without publishing anything', async () => {
+  const template = { ...plan(task('a'), task('b', ['b'], ['a'])), verificationPolicy: { requireGate0: true }, integration }
+  const record = await issue(template)
+  const { input, path } = record
+  for (const args of [template, { ...template, approval }, input,
+    ...[randomUUID(), '../bad', '/abs'].map(approvalId => ({ ...template, approval: { approvalId } }))]) {
+    expect(await submit(args)).toMatchObject({ status: 400 })
+  }
+  hashes.push(record.fileHash)
+  expect(await fleet.startTeam(input, new AbortController().signal, 'foreign')).toMatchObject({ status: 400 })
+  for (const change of [
+    { approval: { ...input.approval, ...approval } }, { teamId: 'another' }, { repo: dir }, { maxConcurrency: 1 },
+    { totalBudgetTokens: 501 }, { integration: undefined }, { verificationPolicy: {} },
+    ...[{ dependsOn: [] }, { model: 'other' }, { effort: 'high' }, { executor: 'ds' }, { ownedPaths: ['other'] },
+      { budgetTokens: 120 }, { context: { goal: 'other' } }, { mode: 'plan' }, { brief: 'other' },
+    ].map(patch => ({ tasks: [input.tasks[0], { ...input.tasks[1], ...patch }] })),
+  ]) expect(await submit({ ...input, ...change })).toMatchObject({ status: 400 })
+  const bytes = await readFile(path)
+  const data = JSON.parse(bytes.toString())
+  expect(fileHash(bytes)).toBe(record.fileHash)
+  await writeFile(path, JSON.stringify({ ...data, reason: 'substituted' }) + '\n')
+  expect(await submit(input)).toMatchObject({ status: 400 })
+  for (const patch of [{ expiresAt: Date.now() - 1 }, { approvedAt: Date.now() + 1_000_000 },
+    { extra: 1 }, { approvalId: randomUUID() }, { approvedBy: '' }]) {
+    const modified = Buffer.from(JSON.stringify({ ...data, ...patch }) + '\n')
+    hashes.push(fileHash(modified))
+    await writeFile(path, modified)
+    expect(await submit(input)).toMatchObject({ status: 400 })
+  }
+  await writeFile(path, '{')
+  expect(await submit(input)).toMatchObject({ status: 400 })
+  await writeFile(path, bytes)
+  await writeFile(join(repo, 'another'), 'changed')
+  await commit(repo)
+  expect(await submit(input)).toMatchObject({ status: 400 })
+  expect(await fleet.teams!.listTeams()).toEqual([])
+  expect(store.listTickets()).toEqual([])
+  expect(existsSync(ledgerPath())).toBe(false)
+})
+
+it('does not follow a redirected stateDir or repository during host approval', async () => {
+  const alias = join(dir, 'alias')
+  await symlink(dir, alias)
+  await expect(approve(alias, { ...approval, initiatorSession: 'root',
+    expiresAt: Date.now() + 60_000, template: plan(task('a')) })).rejects.toThrow(/Unsafe state/)
+  await expect(issue({ ...plan(task('a')), repo: join(alias, 'repo') })).rejects.toThrow(/canonical/)
+  expect(existsSync(join(dir, 'team-approvals'))).toBe(false)
+})
+
+it('rejects unsafe approval permissions, links and redirected directories even when pinned', async () => {
+  const { input, path, fileHash } = await issue(plan(task('a')))
+  hashes.push(fileHash)
+  const root = join(dir, 'team-approvals')
+  const reject = async () => expect(await submit(input)).toMatchObject({ status: 400 })
+  await chmod(path, 0o644)
+  await reject()
+  await chmod(path, 0o600)
+  await chmod(root, 0o770)
+  await reject()
+  await chmod(root, 0o700)
+  await link(path, path + '.link')
+  await reject()
+  await unlink(path)
+  await symlink(path + '.link', path)
+  await reject()
+  await unlink(path)
+  await rename(path + '.link', path)
+  await rename(root, root + '-outside')
+  await symlink(root + '-outside', root)
+  await reject()
+  expect(store.listTickets()).toEqual([])
+  expect(existsSync(ledgerPath())).toBe(false)
+})
+
+it('claims an approval once under concurrent starts, persists its audit and refuses replay after ledger loss', async () => {
+  fleet.control({ paused: true })
+  const input = await authorize(plan(task('a')))
+  const results = await Promise.all([submit(input), submit(input)])
+  expect(results).toContainEqual(expect.objectContaining({ status: 409 }))
+  expect(results).toContainEqual(expect.objectContaining({ status: 200 }))
+  await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
+  const team = await snapshot()
+  const receipt = { ...approval, ...input.approval, approvedAt: expect.any(Number), expiresAt: expect.any(Number), fileHash: hashes[0] }
+  expect(team.approval).toEqual(receipt)
+  expect(team.audit![0]).toMatchObject({ approval: receipt, planDigest: team.planDigest })
+  expect(JSON.parse(store.teamDispatches()[0].detail)).toMatchObject({ approval: receipt, planDigest: team.planDigest })
+  expect(await report()).toMatchObject({ approval: receipt, planDigest: team.planDigest })
+  await cancel()
+  await rename(ledgerPath(), ledgerPath() + '.lost')
+  expect(await submit(input)).toMatchObject({ status: 400 })
+  expect(existsSync(ledgerPath())).toBe(false)
+  expect(store.listTickets()).toHaveLength(1)
+})
+
+it('binds the approval to the initiating session, freezes explicit models and closes all v1 mutation paths', async () => {
   fleet.control({ paused: true })
   fleet.updateModelSettings({ codex: { model: 'approved-model', effort: 'high' } })
-  const input = plan({ ...task('a', ['./a/']), context: { goal: 'keep this' } })
-  const response = await start(input)
+  const input = await authorize(plan({ ...task('a', ['./a/']), model: 'approved-model', effort: 'high', context: { goal: 'keep this' } }))
+  const response = await submit(input)
   expect(response).toMatchObject({ status: 200, teamId, planDigest: expect.stringMatching(/^[a-f0-9]{64}$/) })
-  expect(await start(input)).toMatchObject({ status: 409 })
+  expect(await submit(input)).toMatchObject({ status: 409 })
   expect(await fleet.cancelTeam(teamId, 'halt', 'other')).toMatchObject({ status: 404 })
   const { planDigest, tasks, audit } = await snapshot()
   expect(audit![0]).toMatchObject({ action: 'team_approved', actor: 'host', reason: approval.reason, planDigest })
@@ -382,6 +494,29 @@ it('never replays an interrupted reservation even with teams disabled, then reco
   expect(workers.size).toBe(0)
 })
 
+it('reconciles an active legacy v2 reservation without requiring or inventing a file receipt', async () => {
+  fleet.control({ paused: true })
+  await start(plan(task('a')))
+  await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
+  await close()
+  const legacy = JSON.parse(await readFile(ledgerPath(), 'utf8'))
+  legacy.approval = approval
+  delete legacy.audit[0].approval
+  legacy.planDigest = planDigest(legacy)
+  for (const entry of legacy.audit) if (entry.planDigest) entry.planDigest = legacy.planDigest
+  await writeFile(ledgerPath(), JSON.stringify(legacy))
+  const binding = JSON.parse(store.teamDispatches()[0].detail)
+  delete binding.approval
+  binding.planDigest = legacy.planDigest
+  using db = new DatabaseSync(join(dir, 'fleet.sqlite'))
+  db.prepare("UPDATE audit SET detail = ? WHERE action = 'team_dispatch'").run(JSON.stringify(binding))
+  await mount()
+  expect(fleet.teams?.available).toBe(true)
+  expect(await report()).toMatchObject({ state: 'failed', approval, planDigest: legacy.planDigest })
+  expect((await snapshot()).tasks[0].attempts[0].error).toBe('orphan_attempt')
+  expect(workers.size).toBe(0)
+})
+
 it('rejects corrupted approvals and plan fields and refuses recovery or new dispatch', async () => {
   fleet.control({ paused: true })
   await start(plan(task('a')))
@@ -399,6 +534,56 @@ it('rejects corrupted approvals and plan fields and refuses recovery or new disp
   expect(logger.error).toHaveBeenCalled()
   expect(await start({ ...plan(task('a')), teamId: 'second' })).toMatchObject({ status: 409 })
   expect(workers.size).toBe(0)
+})
+
+it.each(['corrupt', 'audit', 'reconcile', 'resume'] as const)('isolates %s recovery while executing ordinary queued and recovered tickets', async failure => {
+  fleet.control({ paused: true })
+  await start(plan(task('member')))
+  await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
+  const [member] = store.listTickets()
+  await close()
+  const worktrees = new WorktreeManager(dir)
+  const ordinary = (id: string) => {
+    const { dir: cwd, branch } = worktrees.location({ ticketId: id, slug: id })
+    return store.createTicket({ id, title: id, brief: id, kind: 'codex', repo, cwd, branch, initiatorSession: 'root',
+      context: { ownedPaths: [id] } })
+  }
+  ordinary('queued')
+  const running = ordinary('running')
+  const old = store.beginRun(running, executionHostId, store.acquirePathLeases(running.id, 60_000))!
+  const tree = await worktrees.create({ repo, ticketId: running.id, slug: running.title })
+  store.updateRun(old, { baseCommit: tree.baseCommit, pid: 2147483647, pidStart: '1' })
+  ordinary('frozen')
+  store.freezePathLeases('frozen', [{ repo, paths: ['frozen'] }])
+  const [token] = store.acquirePathLeases(member.id, 1)!
+  const runId = store.beginRun(member, executionHostId, [token])!
+  if (failure === 'corrupt' || failure === 'audit') {
+    await writeFile(ledgerPath(), '{')
+    if (failure === 'audit') vi.spyOn(TicketStore.prototype, 'appendAudit').mockImplementationOnce(() => { throw new Error('audit') })
+  } else vi.spyOn(Foreman.prototype, failure).mockRejectedValueOnce(new Error('injected'))
+  await mount()
+  expect(logger.error).toHaveBeenCalled()
+  expect(fleet.control().team).toMatchObject({ available: false, recoveryFailure: {
+    stage: failure === 'resume' ? 'resume' : 'reconcile', at: expect.any(Number),
+  } })
+  expect(await report()).toMatchObject({ status: 409, code: 'team_unavailable' })
+  expect(await cancel()).toMatchObject({ status: 409 })
+  expect(store.getRun(old)?.outcome).toBe('recovered')
+  expect(store.getRun(runId)?.finishedAt).toBeNull()
+  if (failure === 'audit') expect(logger.error).toHaveBeenCalledTimes(2)
+  else expect(store.listAudit(member.id, 10)).toContainEqual(expect.objectContaining({ action: 'team_recovery_failed' }))
+  expect(store.releasePathLease(token)).toBe(false)
+  expect(store.purgeExpiredPathLeases(Date.now() + 500_000)).toBe(0)
+  expect(fleet.control().load.queued).toBe(2)
+  logger.error.mockClear()
+  fleet.control({ paused: false })
+  await launched('running', 'queued')
+  ready('queued')
+  ready('running')
+  await vi.waitFor(() => expect(store.listTickets({ state: 'ready' })).toHaveLength(2))
+  expect(store.getTicket('frozen')?.state).toBe('queued')
+  expect(store.getRun(runId)?.finishedAt).toBeNull()
+  expect(store.listPathLeases()).toContainEqual(expect.objectContaining({ token, expiresAt: Number.MAX_SAFE_INTEGER }))
 })
 
 it('blocks a rolled-back ledger that omits a ticket already present in SQLite', async () => {
@@ -629,12 +814,13 @@ it.each([1, 2])('integrates the same DAG once with maxConcurrency=%i and reports
 it('validates integration policy before dispatch and binds checks to the approved digest', async () => {
   const check = integration.checks[0]
   const input = plan(task('a'))
+  const valid = await authorize({ ...input, integration })
   for (const config of [
     { checks: [check, check] }, { checks: [check], timeoutMs: 300001 }, { checks: [], allowedCommands: ['true'] },
     { checks: Array.from({ length: 6 }, (_, n) => ({ ...check, id: 'test' + n })) },
     ...[-1, 256, 1.5].map(expectedExitCode => ({ checks: [{ ...check, expectedExitCode }] })),
     ...['node other.cjs', 'node check.cjs;false', 'node check.cjs\ntrue'].map(command => ({ checks: [{ ...check, command }] })),
-  ]) expect(await start({ ...input, integration: config })).toMatchObject({ status: 400 })
+  ]) expect(await submit({ ...valid, integration: config })).toMatchObject({ status: 400 })
   verification.enabled = false
   expect(await start({ ...input, integration })).toMatchObject({ status: 400 })
   expect(store.listTickets()).toHaveLength(0)
@@ -934,11 +1120,12 @@ it('rejects unsafe or missing layers at approval, and rechecks approved paths be
   await symlink(dir, join(repo, 'escape'))
   const withDeps = (...dependencyPaths: string[]) => ({ ...plan(task('a')), integration: { ...integration, dependencyPaths } })
   for (const path of ['.', 'deps/..', '/abs', 'bad\npath', 'deps/.git', '.git', '.aws', 'deps/.env', 'escape', 'missing', 'README.md']) {
-    expect(await start(withDeps(path))).toMatchObject({ status: 400 })
+    await expect(issue(withDeps(path))).rejects.toThrow()
   }
-  expect(await start(withDeps('deps', 'deps'))).toMatchObject({ status: 400 })
+  await expect(issue(withDeps('deps', 'deps'))).rejects.toThrow()
+  const approved = await authorize(withDeps('deps'))
   await symlink('../../', join(deps, 'nested'))
-  expect(await start(withDeps('deps'))).toMatchObject({ status: 400 })
+  expect(await submit(approved)).toMatchObject({ status: 400 })
   await unlink(join(deps, 'nested'))
   expect(await start(withDeps('deps'))).toMatchObject({ status: 200 })
   await launched('a')
@@ -1093,6 +1280,8 @@ it('loads an earlier v2 terminal ledger without synthesizing provenance or repla
   expect(await wait()).toMatchObject({ state: 'succeeded' })
   await close()
   const legacy = JSON.parse(await readFile(ledgerPath(), 'utf8'))
+  legacy.approval = approval
+  delete legacy.audit[0].approval
   delete legacy.baseCommit
   delete legacy.tasks[0].attempts[0].baseCommit
   delete legacy.tasks[0].attempts[0].upstream
@@ -1161,9 +1350,10 @@ const settled = async (state: string) => {
 
 it('rejects malformed policies and freezes all four settings into the approval', async () => {
   const input = plan(gated())
+  const valid = await authorize(input)
   for (const verificationPolicy of [null, { maxRetries: 2 }, { maxRetries: -1 }, { maxReworks: 1 },
     { ...gates, maxReworks: 3 }, { ...gates, maxReworks: 1.5 }, { requireGate0: 1 }, { bypass: true }]) {
-    expect(await start({ ...input, verificationPolicy })).toMatchObject({ status: 400 })
+    expect(await submit({ ...valid, verificationPolicy })).toMatchObject({ status: 400 })
   }
   await start({ ...input, verificationPolicy: { ...gates, maxRetries: 1, maxReworks: 2 } })
   await launched('a')

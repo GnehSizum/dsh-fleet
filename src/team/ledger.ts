@@ -87,7 +87,22 @@ async function replace(root: string, team: Team, check: () => Promise<void>) {
   const data = JSON.stringify(teamSchema.parse(team)) + '\n'
   const dir = join(root, team.teamId)
   await ensureDirectory(dir)
-  const temp = join(dir, `.ledger.${randomUUID()}.tmp`)
+  // v1 has no SQLite dispatch marker. Publish a deny-only index before
+  // exposing a binding so a subsequent unreadable ledger cannot requeue it.
+  if (team.schemaVersion === 1) {
+    const bindings = recoveryBindings(team)
+    if (bindings.length) await publish(dir, 'bindings', JSON.stringify(bindings), check)
+  }
+  await publish(dir, 'ledger', data, check)
+}
+
+function recoveryBindings(team: Team) {
+  return team.tasks.flatMap(task => task.attempts.filter(a => a.ticketId || a.runId)
+    .map(({ ticketId, runId }) => ({ ticketId, runId })))
+}
+
+async function publish(dir: string, name: string, data: string, check: () => Promise<void>) {
+  const temp = join(dir, `.${name}.${randomUUID()}.tmp`)
   const file = await open(temp, 'wx', 0o600)
   try {
     try {
@@ -97,7 +112,7 @@ async function replace(root: string, team: Team, check: () => Promise<void>) {
       await file.close()
     }
     await check()
-    await rename(temp, join(dir, 'ledger.json'))
+    await rename(temp, join(dir, name + '.json'))
   } catch (error) {
     await unlink(temp).catch(() => {}) // Recovery ignores all unpublished temp files.
     throw error
@@ -141,7 +156,10 @@ export abstract class TeamLedger {
     for (const id of (await readdir(this.root)).sort()) {
       if (!teamIdSchema.safeParse(id).success) continue
       const team = await this.getTeam(id)
-      if (!team) continue
+      if (!team) {
+        if (await stat(join(this.root, id, 'bindings.json'))) throw new Error('Missing team ledger with v1 bindings')
+        continue
+      }
       for (const { requestId } of team.tasks.flatMap(task => task.attempts)) {
         if (owners.has(requestId)) throw new Error('Duplicate requestId across team ledgers')
         owners.set(requestId, id)
@@ -155,9 +173,44 @@ export abstract class TeamLedger {
     return (await this.readAll()).teams
   }
 
-  protected create(team: Team) {
+  // Independently salvage *exclusions*, never execution authority. A corrupt
+  // sibling must not hide bindings from the rest of the directory.
+  protected async recoveryExclusions() {
+    const rows: ReturnType<typeof recoveryBindings> = []
+    if (!await directory(this.root)) return rows
+    for (const id of await readdir(this.root)) {
+      if (!teamIdSchema.safeParse(id).success) continue
+      const team = await this.getTeam(id).catch(() => undefined)
+      if (team) {
+        rows.push(...recoveryBindings(team))
+        continue
+      }
+      const dir = join(this.root, id)
+      const path = join(dir, 'bindings.json')
+      try {
+        if (!await directory(dir) || !(await stat(path))?.isFile()) continue
+        for (const row of JSON.parse(await readFile(path, 'utf8'))) {
+          if (typeof row?.ticketId === 'string' || typeof row?.runId === 'string') {
+            rows.push({ ticketId: typeof row.ticketId === 'string' ? row.ticketId : null,
+              runId: typeof row.runId === 'string' ? row.runId : null })
+          }
+        }
+      } catch {
+        // Keep collecting independent SQL and filesystem exclusions.
+      }
+    }
+    return rows
+  }
+
+  protected create(team: Team, claim?: () => void) {
     return serialize(this.root, () => withLock(this.root, async check => {
       if (await this.getTeam(team.teamId)) throw new Error('Duplicate teamId')
+      if (team.schemaVersion === 2) {
+        if (!team.approval || !('approvalId' in team.approval) || !claim) throw new Error('Missing host approval')
+        teamSchema.parse(team)
+        if (team.approval.expiresAt <= Date.now()) throw new Error('Expired approval')
+        claim()
+      }
       await replace(this.root, team, check)
       this.changes.publish(team.teamId)
       return team

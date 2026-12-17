@@ -7,10 +7,11 @@ import { verifierPrefix } from '../app/verifier.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { frozenExpiry, type TeamBinding, type Ticket, type TicketStore } from '../store/db.ts'
 import { pathsConflict } from '../worktree/path-leases.ts'
+import { approvedPlan } from './approval.ts'
 import { prepareBaseline } from './composition.ts'
 import { acceptanceFor, bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
 import { beginIntegration, integrate, removeSnapshot, snapshotPath, type Integration } from './integration.ts'
-import { freezePlan, pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
+import { pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
 import { knownUsage } from './report.ts'
 import { isStatic, isTerminal, type Attempt, type StaticTask, type StaticTeam, type Team } from './state.ts'
 
@@ -40,6 +41,7 @@ export class Foreman extends TeamCoordinator {
   private readonly shutdown = new AbortController()
   private closed = false
   private recovered = false
+  recoveryFailure?: { stage: 'reconcile' | 'resume'; at: number }
 
   constructor(private readonly config: DeploymentConfig, store: TicketStore, scheduler: Scheduler, private readonly host: Host) {
     super(config, store, scheduler)
@@ -51,20 +53,32 @@ export class Foreman extends TeamCoordinator {
 
   async start(input: PlanInput, session: string) {
     if (!this.available) throw new Error('Foreman unavailable')
-    const plan = await freezePlan(input, session, this.maxConcurrency, task => this.host.resolve(task, session),
-      this.config.verification, repo => this.worktrees.resolveBase(repo, this.shutdown.signal))
+    const plan = await approvedPlan(input, session, this.config, repo => this.worktrees.resolveBase(repo, this.shutdown.signal))
+    for (const task of plan.tasks) {
+      const { model, effort } = this.host.resolve(task, session)
+      if (task.model !== model || task.effort !== effort) throw new Error('Approved model changed')
+    }
     const { teamId, planDigest, approval, baseCommit } = plan
     const now = Date.now()
     const team = await this.create({
       ...plan, schemaVersion: 2, createdAt: now, updatedAt: now, state: 'queued',
       tasks: plan.tasks.map(task => ({ ...task, state: 'queued', attempts: [] })),
-      audit: [{ action: 'team_approved', baseCommit, actor: approval.approvedBy, reason: approval.reason, at: now, planDigest, tickets: [] }],
+      audit: [{ action: 'team_approved', approval, baseCommit, actor: approval.approvedBy, reason: approval.reason, at: now, planDigest, tickets: [] }],
+    }, () => {
+      // Burn the approval before publication. A crash can require reapproval,
+      // but even a lost ledger must not permit a second start.
+      const receipt = { teamId, planDigest, approval }
+      const claim = this.store.updateVersionedSetting('team.approval.' + approval.approvalId, before => before === undefined
+        ? { value: JSON.stringify(receipt), actor: approval.approvedBy, action: 'team_approved', before: null, after: receipt }
+        : undefined)
+      if (!claim) throw new Error('Replayed approval')
     })
     this.watch(team)
     return { teamId, planDigest }
   }
 
   async resume() {
+    const pending: Team[] = []
     for (const team of await this.listTeams()) {
       if (this.watches.has(team.teamId)) continue
       if (isStatic(team) && team.integrationResult?.status === 'running') {
@@ -78,8 +92,10 @@ export class Foreman extends TeamCoordinator {
             .catch(() => { result.reason = 'cleanup_failed' })
           this.finishIntegration(current, result)
         })
-      } else this.watch(team)
+      } else pending.push(team)
     }
+    // Do not dispatch a prefix if a later integration cannot be reconciled.
+    for (const team of pending) this.watch(team)
     this.recovered = true
   }
 

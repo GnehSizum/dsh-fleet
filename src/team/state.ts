@@ -4,7 +4,7 @@ import { verdictSchema } from '../app/review.ts'
 import { conflictSchema, upstreamSchema } from './composition.ts'
 import { integrationSchema, type Integration } from './integration.ts'
 import {
-  createTeamSchema, frozenFields, id, oid, topology, planDigest, planFields, serialReason, taskSpecSchema, text, type Plan, type PlannedTask,
+  createTeamSchema, frozenFields, id, oid, topology, planDigest, planFields, receiptSchema, serialReason, taskSpecSchema, text, type Plan, type PlannedTask,
 } from './plan.ts'
 export { createTeamSchema, taskSpecSchema, teamIdSchema } from './plan.ts'
 
@@ -92,7 +92,7 @@ export const teamSchema = createTeamSchema.extend({
     actor: text, action: z.enum(['team_cancel', 'ticket_cancel', 'team_reconcile', 'team_freeze',
       'team_approved', 'team_dispatch', 'team_retry', 'team_rework', 'baseline_failed', 'team_serial', 'team_stop', 'team_budget', 'integration_started', 'integration_finished']),
     baseCommit: oid.optional(), upstream: upstreamSchema.optional(), conflicts: z.array(conflictSchema).optional(),
-    planDigest: text.optional(), tickets: z.array(id), reason: text, at: count, taskKey: id.optional(),
+    approval: receiptSchema.optional(), planDigest: text.optional(), tickets: z.array(id), reason: text, at: count, taskKey: id.optional(),
   })).optional(),
 }).transform(team => {
   // Pre-B1 v2 could publish both success and an audited budget stop. Read the
@@ -152,6 +152,9 @@ export const teamSchema = createTeamSchema.extend({
   const approved = team.audit?.[0]
   if (approved?.action !== 'team_approved' || approved.baseCommit !== team.baseCommit || approved.actor !== team.approval!.approvedBy ||
       approved.reason !== team.approval!.reason || approved.planDigest !== team.planDigest) invalid('Missing approval')
+  const receipt = team.approval && 'approvalId' in team.approval ? team.approval : undefined
+  if (!isDeepStrictEqual(approved?.approval, receipt) || (receipt && (!team.baseCommit ||
+      receipt.approvedAt > team.createdAt || receipt.expiresAt <= team.createdAt))) invalid('Invalid approval receipt')
   const { ordered, ancestors } = topology(team.tasks as PlannedTask[])
   const attempts = new Map(team.tasks.map(t => [t.taskKey, t.attempts.at(-1)]))
   const tickets = new Set<string>()

@@ -9,7 +9,7 @@ import { nestedOrchestration, temporaryRoots } from '../permissions/policy.ts'
 import type { PromptSettings } from '../prompt-settings.ts'
 import { describeInvalidReport } from '../reports/parse.ts'
 import type { Report } from '../reports/schema.ts'
-import type { ExecutionRun, ResultReport, RunIdentity, Ticket, TicketStore } from '../store/db.ts'
+import { frozenExpiry, type ExecutionRun, type ResultReport, type RunIdentity, type Ticket, type TicketStore } from '../store/db.ts'
 import type { CancelRequest } from '../ticket-input.ts'
 import { repositoryRoot } from '../worktree/path-leases.ts'
 import type { FleetLimits } from './control.ts'
@@ -143,6 +143,9 @@ export class Scheduler {
   ) {
     this.pathLeaseTtlMs = normalizeLimit(options.pathLeaseTtlMs, 120_000)
     this.recovering = !!options.deferRecovery
+    for (const row of this.store.listPathLeases()) {
+      if (row.expiresAt === frozenExpiry) this.frozen.add(row.ticketId)
+    }
     if (!this.recovering) this.store.purgeExpiredPathLeases()
     this.store.setSetting('fleet.host', executionHostId)
     this.setLimits(options)

@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { redactedJson } from '../../../src/app/redact.ts'
 import { batchId, buildManifest, frozen, groups, tasks } from './m25-manifest.mjs'
@@ -212,10 +213,9 @@ function signalGroup(child, signal) {
 
 export async function drive(record, launch, script, observer, save, start = spawn) {
   const protocol = new Protocol(script)
-  const child = start('bwrap', [...launch.args, script.prompt], {
-    cwd: launch.cwd, env: launch.env, detached: true, stdio: ['ignore', 'pipe', 'ignore'],
-  })
+  let child
   let kill
+  let exited = false
   let checkpoint = 0
   const persist = () => save({ ...record, tokens: null, states: observer.states,
     costs: observer.costs, calls: protocol.calls, checkedAt: Date.now() })
@@ -223,9 +223,25 @@ export async function drive(record, launch, script, observer, save, start = spaw
     if (record.stopReason) return
     record.stopReason = reason
     record.stoppedAt = Date.now()
-    signalGroup(child, 'SIGTERM')
-    kill = setTimeout(() => signalGroup(child, 'SIGKILL'), 5000)
+    if (child && !exited) {
+      signalGroup(child, 'SIGTERM')
+      kill = setTimeout(() => signalGroup(child, 'SIGKILL'), 5000)
+    }
     persist()
+  }
+  const failure = (stage, error) => {
+    // No raw stderr, event payloads or exception messages in diagnostics.
+    record.diagnostic ??= { stage, code: error.code ?? error.name, sqlite: error.errcode ?? null,
+      session: !!observer.meter.sessionId, steps: observer.meter.steps.size }
+    stop(stage === 'spawn' ? 'launch_failed' : 'telemetry_error')
+  }
+  try {
+    child = start('bwrap', [...launch.args, script.prompt], {
+      cwd: launch.cwd, env: launch.env, detached: true, stdio: ['ignore', 'pipe', 'ignore'],
+    })
+  } catch (error) {
+    failure('spawn', error)
+    return { code: null, signal: null, calls: [], verifyRetries: 0 }
   }
   const poll = event => {
     try {
@@ -244,8 +260,8 @@ export async function drive(record, launch, script, observer, save, start = spaw
         checkpoint = observer.states.length
         persist()
       }
-    } catch {
-      stop('telemetry_error')
+    } catch (error) {
+      failure('poll', error)
     }
   }
   const interrupt = () => stop('interrupted')
@@ -259,15 +275,31 @@ export async function drive(record, launch, script, observer, save, start = spaw
     try {
       const event = observer.meter.consume(line)
       appendFileSync(record.eventsPath, redactedJson(event ?? { type: 'invalid', sha256: sha(line) }) + '\n')
-      if (!event || ['status', 'tool_call', 'tool_result', 'final'].includes(event.type)) poll(event)
-    } catch { stop('telemetry_error') }
+      if (!event || ['session', 'status', 'tool_call', 'tool_result', 'final'].includes(event.type)) poll(event)
+    } catch (error) { failure('stdout', error) }
   })
   try {
     const result = await new Promise(resolve => {
-      child.once('error', () => stop('launch_failed'))
+      child.once('error', error => failure('spawn', error))
       child.once('close', (code, signal) => resolve({ code, signal }))
     })
+    exited = true
+    clearInterval(timer)
+    clearTimeout(deadline)
     poll()
+    if (!record.stopReason && !observer.meter.sessionId) stop(result.code === 0 ? 'no_root_session' : 'root_start_failed')
+    if (!record.stopReason && (result.code !== 0 || !observer.meter.final)) stop('root_failed')
+    // Session persistence may trail the final stdout frame. Only trust the
+    // matching session's actual request header, never the configured model.
+    for (let i = 0; i < 20 && !record.stopReason && (!record.root.model || record.root.totalTokens === null); i++) {
+      await delay(50)
+      poll()
+    }
+    if (!record.stopReason) {
+      if (!record.root.model) observer.deviations.add('missing_root_model')
+      if (record.root.totalTokens === null) observer.deviations.add('missing_root_usage')
+      if (observer.deviations.size) stop('telemetry_error')
+    }
     return { ...result, calls: protocol.calls, verifyRetries: protocol.retries }
   } finally {
     clearInterval(timer)
@@ -301,8 +333,7 @@ async function sample(work, profiles, slot, facts, balance) {
     const ticket = detail.tickets[0]
     const run = ticket?.runs.at(-1)
     const reason = (stopLimit(record.stopReason) ? record.stopReason : budget(record, endedAt)) ?? record.stopReason ??
-      (processResult.code !== 0 || !detail.root.final ? 'root_failed'
-      : !ticket ? 'no_ticket' : ticket.state !== 'ready' ? ticket.state
+      (!ticket ? 'no_ticket' : ticket.state !== 'ready' ? ticket.state
       : !run?.score ? 'score_failed'
       : slot.group === 'C' && !run?.evidence ? 'missing_evidence'
       : slot.group === 'D' && !run?.review ? 'missing_review'
@@ -391,7 +422,7 @@ export async function main(args) {
       if (row.seq) records.push(row)
       reason = row.stopReason
       if (stopLimit(reason) || ['interrupted', 'protocol_violation', 'telemetry_error', 'invalid_json', 'launch_failed',
-        'root_failed', 'no_ticket', 'score_failed', 'missing_evidence', 'missing_review'].includes(reason)) {
+        'root_start_failed', 'no_root_session', 'root_failed', 'no_ticket', 'score_failed', 'missing_evidence', 'missing_review'].includes(reason)) {
         return publish(reason)
       }
       status = publish(null)

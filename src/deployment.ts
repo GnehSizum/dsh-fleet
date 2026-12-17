@@ -46,6 +46,8 @@ export const Config = Schema.object({
   team: Schema.object({
     enabled: Schema.boolean().default(false),
     maxConcurrency: Schema.natural().min(1).max(2).default(2),
+    // A bare array would add an implicit [] to legacy profiles.
+    approvalHashes: Schema.union([Schema.array(Schema.string().pattern(/^[0-9a-f]{64}$/))]),
   }).default({}),
   pools: Schema.object({
     codex: Schema.natural().min(1).default(defaultPools.codex),

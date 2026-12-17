@@ -278,3 +278,116 @@ it('produces group totals only for complete paired coverage, preserving missing 
     cost: { D: { tokens: 480, elapsedMs: 240 }, C: { tokens: null, elapsedMs: 240 } },
   })
 })
+
+async function simulate(dir, events, exitCode = 0, customize = () => {}) {
+  const observer = new Observer(dir, {})
+  const record = { startedAt: Date.now(), batchStartedAt: Date.now(), previousTokens: 0, eventsPath: join(dir, 'events') }
+  const fake = (_, args, options) => {
+    const child = spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1]); process.exitCode = +process.argv[2]',
+      events.map(e => JSON.stringify(e) + '\n').join(''), String(exitCode)], options)
+    customize(child, observer)
+    return child
+  }
+  const result = await drive(record, { args: [], cwd: dir, env: {} }, plan(slots[1], '/repo'), observer, () => {}, fake)
+  try {
+    return { record, result, detail: observer.finish(), deviations: [...observer.deviations] }
+  } finally {
+    observer.db?.close()
+  }
+}
+
+const final = { type: 'final', sessionId: 'root' }
+const header = { type: 'request/header', data: { header: { config: selection } } }
+const logLines = (...events) => events.map(event => JSON.stringify(event) + '\n').join('')
+
+it.each([
+  [[], 1, 'root_start_failed'], [[], 0, 'no_root_session'], [[session], 1, 'root_failed'],
+  [[session, step(1, { totalTokens: 9 })], 0, 'root_failed'],
+])('classifies headless exit without a complete session (%j, %i)', async (events, code, reason) => {
+  const { record, detail, deviations } = await simulate(await workspace(), events, code)
+  expect(record.stopReason).toBe(reason)
+  expect(detail).toMatchObject({ root: { model: null, final: false }, tokens: null, states: [], costs: [] })
+  expect(deviations).toEqual([])
+})
+
+it('never opens SQLite during startup, even under an exclusive schema lock', async () => {
+  const dir = await workspace()
+  const db = new DatabaseSync(join(dir, 'fleet/fleet.sqlite'))
+  try {
+    db.exec('PRAGMA user_version=14; BEGIN EXCLUSIVE')
+    const observer = new Observer(dir, {})
+    observer.poll()
+    expect(observer.db).toBeUndefined()
+    expect((await simulate(dir, [], 1)).record.stopReason).toBe('root_start_failed')
+  } finally {
+    db.exec('ROLLBACK')
+    db.close()
+  }
+})
+
+it('waits for the matching delayed root header and uses complete persisted attempts only once', async () => {
+  const dir = await workspace()
+  const path = join(dir, 'dsh-home/sessions/root.jsonl')
+  const events = [session, step(1, { totalTokens: 8 }), step(2), final]
+  const { record, detail, deviations } = await simulate(dir, events, 0, child => {
+    child.once('close', () => setTimeout(() => writeFileSync(path, logLines(
+      { type: 'session', id: 'root' }, header,
+      { type: 'step/start', data: { turn: 1, step: 1 } },
+      { type: 'assistant/message', seq: 1, data: { usage: { totalTokens: 8 } } },
+      { type: 'step/end', data: { turn: 1, step: 1 } },
+      { type: 'step/start', data: { turn: 1, step: 2 } },
+      { type: 'assistant/attempt', seq: 2, data: { stream: [{ chunk: { type: 'usage', usage: { totalTokens: 7 } } }] } },
+      { type: 'assistant/message', seq: 3, data: { usage: { inputTokens: 2, cacheReadTokens: 1, outputTokens: 2 } } },
+      { type: 'step/end', data: { turn: 1, step: 2 } },
+    )), 70))
+  })
+  expect(record.stopReason).toBeUndefined()
+  expect(deviations).toEqual([])
+  expect(detail).toMatchObject({ root: { sessionId: 'root', model: selection, final: true, steps: 2, totalTokens: 20 },
+    tokens: 20, knownTokens: 20 })
+})
+
+it('never invents a missing root header from configuration or verifier logs', async () => {
+  const dir = await workspace()
+  const logs = join(dir, 'dsh-home/sessions')
+  writeFileSync(join(logs, 'verifier.jsonl'), logLines({ type: 'session', id: 'fleet-verifier-1' }, header))
+  writeFileSync(join(logs, 'root.jsonl'), logLines({ type: 'session', id: 'root' }))
+  const { record, detail, deviations } = await simulate(dir, [session, step(1, { totalTokens: 3 }), final])
+  expect(record.stopReason).toBe('telemetry_error')
+  expect(detail.root).toMatchObject({ model: null, totalTokens: 3 })
+  expect(deviations).toEqual(['missing_root_model'])
+})
+
+it('retains incomplete persisted usage as a lower bound and diagnoses missing usage separately', async () => {
+  const dir = await workspace()
+  writeFileSync(join(dir, 'dsh-home/sessions/root.jsonl'), logLines({ type: 'session', id: 'root' }, header,
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'assistant/message', seq: 1, data: { usage: { totalTokens: 7 } } }))
+  const { record, detail, deviations } = await simulate(dir, [session, step(1), final])
+  expect(record.stopReason).toBe('telemetry_error')
+  expect(detail.root).toMatchObject({ model: selection, totalTokens: null, knownTokens: 7 })
+  expect(deviations).toEqual(['missing_root_usage'])
+})
+
+it('keeps the observer failure stage and SQLite code without leaking the exception payload', async () => {
+  const { record, deviations } = await simulate(await workspace(), [session, final], 0, (_, observer) => {
+    observer.poll = () => { throw Object.assign(new Error('private payload'), { code: 'ERR_SQLITE_ERROR', errcode: 5 }) }
+  })
+  expect(record).toMatchObject({ stopReason: 'telemetry_error', diagnostic: { stage: 'poll', code: 'ERR_SQLITE_ERROR', sqlite: 5 } })
+  expect(JSON.stringify(record)).not.toContain('private payload')
+  expect(deviations).toEqual([])
+})
+
+it.each(['throw', 'error'])('reports spawn %s before a session as launch_failed', async mode => {
+  const dir = await workspace()
+  const record = { startedAt: Date.now(), batchStartedAt: Date.now(), previousTokens: 0, eventsPath: join(dir, 'events') }
+  const observer = new Observer(dir, {})
+  const start = () => {
+    if (mode === 'throw') throw Object.assign(new Error('private payload'), { code: 'E2BIG' })
+    return spawn(join(dir, 'absent'))
+  }
+  await drive(record, { args: [] }, plan(slots[1], '/repo'), observer, () => {}, start)
+  expect(record).toMatchObject({ stopReason: 'launch_failed', diagnostic: { stage: 'spawn', session: false } })
+  expect(observer.finish().root.model).toBeNull()
+  expect([...observer.deviations]).toEqual([])
+})

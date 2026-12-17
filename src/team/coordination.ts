@@ -43,6 +43,7 @@ export function bindingFor(team: Team, task: Task, attempt: Attempt) {
   const previous = task.attempts[task.attempts.indexOf(attempt) - 1]
   const policy = team.verificationPolicy
   return { teamId: team.teamId, taskKey: task.taskKey, requestId: attempt.requestId, planDigest: team.planDigest!,
+    ...(team.approval && 'approvalId' in team.approval && { approval: team.approval }),
     baseCommit: attempt.baseCommit, upstream: attempt.upstream,
     ...(!previous && policy?.maxRetries ? { retryAllowed: true as const } : {}),
     ...(policy?.requireGate0 || policy?.requireVerifier ? { gated: true as const } : {}),
@@ -258,12 +259,47 @@ export class TeamCoordinator extends TeamService {
   protected afterReconcile?(team: Team): Promise<void>
   protected cancelIntegration?(team: StaticTeam): Promise<void>
 
+  async quarantine(stage: 'reconcile' | 'resume', onError: (error: unknown) => void) {
+    const ids = new Set<string>()
+    const leases = new Set(this.store.listPathLeases().map(row => row.ticketId))
+    for (const { ticketId, runId } of await this.recoveryExclusions().catch(error => {
+      onError(error)
+      return []
+    })) {
+      if (ticketId) ids.add(ticketId)
+      const owner = runId && this.store.getRun(runId)?.ticketId
+      if (owner) ids.add(owner)
+    }
+    // Inspect individual markers without parsing the failed dispatch history.
+    // Fence the whole set before attempting any per-ticket audit writes.
+    const affected = this.store.listTickets().filter(ticket => ids.has(ticket.id) || this.store.teamBinding(ticket.id) !== undefined)
+    for (const ticket of affected) this.scheduler.freeze(ticket.id)
+    for (const ticket of affected) {
+      const { id, state } = ticket
+      try {
+        // Preserve expired reservations without creating global conflicts for
+        // historical or never-launched tickets.
+        if (leases.has(id) || state === 'running' || this.store.runForTicket(ticket)?.finishedAt === null) {
+          this.store.freezePathLeases(id, [scopes(ticket.repo, ticket.context?.ownedPaths)])
+        }
+        if (leases.has(id) || ['queued', 'running', 'blocked', 'waiting'].includes(state)) {
+          this.store.appendAudit(id, 'host', 'team_recovery_failed', stage)
+        }
+      } catch (error) {
+        onError(error)
+      }
+    }
+  }
+
   async reconcile(signal: AbortSignal) {
     const snapshots = await this.listTeams()
     // SQLite can be ahead of a restored ledger. A missing reservation must
     // never turn an already dispatched task back into fresh work.
     const owners = new Map<string, string>()
     for (const team of snapshots.filter(isStatic)) {
+      const { teamId, planDigest, approval } = team
+      if ('approvalId' in approval && this.store.getSetting('team.approval.' + approval.approvalId) !==
+          JSON.stringify({ teamId, planDigest, approval })) throw new Error('Missing team approval receipt')
       for (const task of team.tasks) {
         for (const attempt of task.attempts) {
           if (attempt.ticketId) owners.set(attempt.requestId, JSON.stringify([team.teamId, task.taskKey, attempt.ticketId]))
