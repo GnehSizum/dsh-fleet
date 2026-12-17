@@ -26,7 +26,7 @@ const combined = 'node combined.js'
 const commands = cases.map(c => 'node ' + c.taskKey + '/test.js')
 const verificationPolicy = { requireGate0: true, requireVerifier: true, maxReworks: 1, maxRetries: 1 }
 export const pilot = {
-  ...pilotBatch, subject: '620078edb1a0cbabf95d3b732da9be32ef11d7c9',
+  ...pilotBatch, subject: '54c3ebe13cfc4bb6e8d6464f8448cc1d6c920203',
   approval: 'pending', worker, root: reviewer, verifier: reviewer,
   requireCrossFamily: true, degradation: false, agy: false, fallback: false,
   perRun: { tokens: 1_200_000, elapsedMs: 45 * 60_000 }, batch: { tokens: 3_600_000, elapsedMs: 3 * 3_600_000 },
@@ -100,7 +100,7 @@ export function protocolHash(files = fixture()) {
 
 export function materialize(project) {
   const files = fixture()
-  assert.equal(protocolHash(files), '36002b6fd3fee7251ad0b0ffae2048f922a6541a5012cea98eca449577cbad44')
+  assert.equal(protocolHash(files), '48ebb050e9031e5a352b9aa823a3fc1e13106a04ec6930016a97f7d5b2533629')
   mkdirSync(project, { mode: 0o700 })
   for (const [name, content] of Object.entries(files)) {
     directory(dirname(join(project, name)))

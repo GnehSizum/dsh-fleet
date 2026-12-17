@@ -179,7 +179,15 @@ export async function supervise(row, host, launch, audit, protocol, meter) {
     const { type, nonce } = event
     try {
       if (type === 'tool_call') protocol.projection(event)
-      if (type === 'tool_result' && event.status !== 'completed') return deviation('rejected_tool')
+      if (type === 'tool_result' && event.status !== 'completed') {
+        try {
+          appendFileSync(join(host.dir, 'rejected.jsonl'), JSON.stringify({ at: Date.now(),
+            event: { type, callId: event.callId, status: event.status,
+              result: typeof event.result === 'string' ? event.result.slice(0, 4000) : event.result,
+              error: event.error } }) + '\n')
+        } catch {}
+        return deviation('rejected_tool')
+      }
       if (type === 'guard') {
         assert.ok(!guarded && !meter.open && event.sessionId === host.sessionId)
         guarded = true
@@ -219,7 +227,14 @@ export async function supervise(row, host, launch, audit, protocol, meter) {
         save(join(host.permits, nonce), '')
       }
     } catch (error) {
-      if (error.name !== 'AbortError' || !waitAbort.signal.aborted) deviation('tool_protocol')
+      if (error.name !== 'AbortError' || !waitAbort.signal.aborted) {
+        try {
+          appendFileSync(join(host.dir, 'rejected.jsonl'), JSON.stringify({ at: Date.now(),
+            event: { type: event?.type, tool: event?.tool, nonce: event?.nonce, callId: event?.callId },
+            message: error instanceof Error ? error.message : String(error) }) + '\n')
+        } catch {}
+        deviation('tool_protocol')
+      }
     }
   }
   try {

@@ -6,7 +6,7 @@ import { metrics } from '../evals/stage1/formal/m5-metrics.mjs'
 import { contractProbe, deployment, pilot, plan, preflight, protocolHash, recordSchema } from '../evals/stage1/formal/m5-pilot.mjs'
 
 it('pins an unapproved three-slot protocol with a common DAG, independent files and no Agy fallback', () => {
-  expect(protocolHash()).toBe('36002b6fd3fee7251ad0b0ffae2048f922a6541a5012cea98eca449577cbad44')
+  expect(protocolHash()).toBe('48ebb050e9031e5a352b9aa823a3fc1e13106a04ec6930016a97f7d5b2533629')
   expect(pilot).toMatchObject({ approval: 'pending', order: ['single', 'serial', 'dual'],
     agy: false, fallback: false, requireCrossFamily: true, degradation: false })
   const single = plan('single', '/fixture')

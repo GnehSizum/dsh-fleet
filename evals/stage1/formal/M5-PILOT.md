@@ -1,6 +1,8 @@
 # M5 小规模试点冻结协议
 
-2026-12-17 宿主批准修订 single 等待机制并新开 `M5-C2-v2`。原批次 `M5-C2-v1` 的 single 在 40 秒内调用 `fleet_status` 64 次，触及单位置上限后中断。保留原记录，禁止重跑，已用 **1,222,411 token** 另列对账。v2 使用全新目录，单批仍限 **3,600,000 token / 3 小时**。冻结的 `batchId` 仍为 `M5-pilot-v1`，protocolHash、夹具、模型、预算规则和验收标准不变。离线预检的 `hostApproval: "pending"` 为冻结字段，宿主另存批准记录。
+2026-12-17 宿主批准修订 single 等待机制并新开批次。原 `M5-C2-v1` 的 single 在 40 秒内调用 `fleet_status` 64 次，触及单位置上限后中断，已用 **1,222,411 token**；保留原记录，禁止重跑，另列对账。`M5-C2-v2` 的 single 因模型首包参数不符合严格协议而在 8,315 token 时停止；`M5-C2-v3` 的 single 成功（124,101 token），serial 因产品缺陷 `fleet_wait` 输出包含 `undefined` 被 DSH 拒绝为非法输出而中断（90,050 token）；诊断串行同因用 76,665 token。这三种中断均为执行器/产品缺陷，不是样本结果，全部保留原目录不覆盖。
+
+发现并修复产品缺陷：`src/team/state.ts`、`src/team/wait.ts` 与 `src/app/tools.ts` 在 `54c3ebe` 规范化团队工具输出的可选字段为 null / lossless JSON，确保 `fleet_wait`/`fleet_team_report` 可被 DSH 接受。因此本协议的被测提交更新为 `54c3ebe13cfc4bb6e8d6464f8448cc1d6c920203`，protocolHash 更新为 `48ebb050e9031e5a352b9aa823a3fc1e13106a04ec6930016a97f7d5b2533629`；夹具、模型、预算、验收规则和 batchId 不变。新批次 `M5-C2-v4` 使用全新目录，单批仍限 **3,600,000 token / 3 小时**；此前中断记录的实际用量另列透明对账。离线预检的 `hostApproval: "pending"` 为冻结字段，宿主另存批准记录。
 
 旧 M25 授权不延用。团队默认关闭，试点之外不改任何配置。不启用 Agy、动态拆票、嵌套、合并或推送。任何成本门禁调整须另行签字并附[原口径及新指标](M5-METRICS.md)。
 
@@ -15,13 +17,13 @@ pnpm test tests/eval-m5-pilot.test.mjs tests/eval-m5-metrics.test.mjs
 
 [预检入口](m5-pilot.mjs)只接受空参数、`--preflight`、`--dry-run`。成功退出 0 且 `modelCalls: 0`、`hostApproval: "pending"`，其他参数或失败退出 1。没有真实执行分支。复用 M25 的本地 Git/目录工具与模型定义，未启动 DSH、Codex 或 Agy，未挂载凭据。预检只在工单的 `.local-check/` 新建临时目录，结束时清理。
 
-- 核对模型家族、计划、部署配置及夹具内容的协议 SHA-256 `36002b6fd3fee7251ad0b0ffae2048f922a6541a5012cea98eca449577cbad44`，构造确定性 Git 仓库，基准 `00cb3e2383f0b2e072efa557e70efb1f88c27299`。协议摘要不替代运行时的文件哈希或 planDigest。
+- 核对模型家族、计划、部署配置及夹具内容的协议 SHA-256 `48ebb050e9031e5a352b9aa823a3fc1e13106a04ec6930016a97f7d5b2533629`，构造确定性 Git 仓库，基准 `00cb3e2383f0b2e072efa557e70efb1f88c27299`。协议摘要不替代运行时的文件哈希或 planDigest。
 - 使用 [approve](../../../scripts/approve-team.ts) 在临时目录创建两份仅用于测试的批准文件。用 [approvedPlan](../../../src/team/approval.ts) 复核 schema、白名单、路径租约、Git 基准、会话、文件哈希与计划摘要。无哈希或会话不符必须拒绝。不会写真实 stateDir、部署白名单、账本或一次性回执。
 - 在只读隔离视图执行三条检查。缺陷基线均须断言失败，临时参考修复后均须退出 0。另用内存合成记录校验 runner 导出字段、报告读取与三组计算。预检只覆盖离线协议、夹具和数据接口，未验证实际部署、登录、模型身份/可用性、预算上报时机、真实并发或生产验收。
 
 ## 样本与预算
 
-固定 Fleet `620078edb1a0cbabf95d3b732da9be32ef11d7c9`，按该提交的锁文件、相同构建、同机同资源上限。冻结 Node、pnpm、DSH、Codex、Git、bwrap 版本及构建哈希。夹具只使用 Stage 1 candidate-clamp 和 candidate-dedupe 的实现与公开测试，增加公开边界断言和组合检查，无外部依赖。首轮允许直接修实现。每组独立克隆相同基准，配置独立根会话、stateDir、缓存和预算记录，不跨组共享结果。
+固定 Fleet `54c3ebe13cfc4bb6e8d6464f8448cc1d6c920203`，按该提交的锁文件、相同构建、同机同资源上限。冻结 Node、pnpm、DSH、Codex、Git、bwrap 版本及构建哈希。夹具只使用 Stage 1 candidate-clamp 和 candidate-dedupe 的实现与公开测试，增加公开边界断言和组合检查，无外部依赖。首轮允许直接修实现。每组独立克隆相同基准，配置独立根会话、stateDir、缓存和预算记录，不跨组共享结果。
 
 | 位置（固定顺序，各一次） | 派发 | 验收 |
 | --- | --- | --- |
