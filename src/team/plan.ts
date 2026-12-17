@@ -28,6 +28,12 @@ export const planFields = z.strictObject({
   approval: z.strictObject({ approvedBy: text, reason: text }),
   maxConcurrency: z.int().min(1).max(2),
   totalBudgetTokens: z.int().positive(),
+  verificationPolicy: z.strictObject({
+    requireGate0: z.boolean().default(false),
+    requireVerifier: z.boolean().default(false),
+    maxReworks: z.int().min(0).max(2).default(0),
+    maxRetries: z.int().min(0).max(1).default(0),
+  }).refine(p => !p.maxReworks || p.requireVerifier, 'Rework requires independent verification').optional(),
   integration: z.strictObject({
     checks: checksSchema.refine(checks => checks.every(c => c.expectedExitCode >= 0 && c.expectedExitCode <= 255)),
     dependencyPaths: dependencyPaths.optional(),

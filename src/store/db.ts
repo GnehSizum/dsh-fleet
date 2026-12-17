@@ -187,6 +187,10 @@ export interface TeamBinding {
   taskKey: string
   requestId: string
   planDigest: string
+  gated?: true
+  retryAllowed?: true
+  previous?: { ticketId: string; runId: string; generation: number; reportId: string; reason: 'transient' | 'rework';
+    reviewRequestId?: string; evidenceDigest?: string | null }
   baseCommit?: string
   upstream?: { taskKey: string; ticketId: string; baseCommit: string; fingerprint: string }[]
 }
@@ -519,13 +523,24 @@ export class TicketStore {
       WHERE actor = 'foreman' AND action = 'team_dispatch'`).all() as { ticketId: string; detail: string }[]
   }
 
-  teamBinding(id: string): string | undefined {
-    return this.teamAudit(id, 'team_dispatch')
+  teamBinding(id: string, generation = 1): string | undefined {
+    // The first reservation precedes beginRun. Reworks reserve their generation in inputs.
+    if (generation > 1) return this.teamAudit(id, 'team_dispatch', generation)
+    // Any historical dispatch marker fences the ticket out of ordinary scheduling.
+    return this.db.prepare(`SELECT detail FROM audit WHERE ticket_id = ? AND action = 'team_dispatch'
+      AND actor = 'foreman' ORDER BY id LIMIT 1`).get(id)?.detail as string | undefined
   }
 
-  teamAudit(id: string, action: 'team_dispatch' | 'team_tree' | 'integration_started'): string | undefined {
+  gatedTeam(id: string) {
+    const marker = this.teamBinding(id)
+    return !!marker && JSON.parse(marker).gated === true
+  }
+
+  teamAudit(id: string, action: 'team_dispatch' | 'team_tree' | 'integration_started' | 'team_transient' |
+    'team_evidence' | 'team_accepted' | 'team_verifier_failed', generation?: number): string | undefined {
     return this.db.prepare(`SELECT detail FROM audit WHERE ticket_id = ? AND action = ?
-      AND actor = 'foreman' ORDER BY id LIMIT 1`).get(id, action)?.detail as string | undefined
+      AND actor = 'foreman' AND (? IS NULL OR generation = ?) ORDER BY id DESC LIMIT 1`)
+      .get(id, action, generation ?? null, generation ?? null)?.detail as string | undefined
   }
 
   getTicket(id: string): Ticket | undefined {
@@ -742,10 +757,12 @@ export class TicketStore {
   }
 
   // A partial counter is a lower bound, even when the exact total is unknown.
-  knownTokens(ticketId: string, source?: 'executor' | 'notification'): number | null {
-    return this.db.prepare(`SELECT sum(coalesce(total_tokens, input_tokens, output_tokens)) AS known
-      FROM runs JOIN run_usage USING (run_id) WHERE ticket_id = ? AND (? IS NULL OR source = ?)`)
-      .get(ticketId, source ?? null, source ?? null)!.known as number | null
+  knownTokens(ticketId: string, source?: 'executor' | 'notification', runId?: string): number | null {
+    return this.db.prepare(`SELECT sum(CASE WHEN ? IS NULL THEN coalesce(total_tokens, input_tokens, output_tokens)
+        ELSE max(coalesce(total_tokens, 0), coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) END) AS known
+      FROM runs JOIN run_usage USING (run_id) WHERE ticket_id = ? AND (? IS NULL OR source = ?)
+        AND (? IS NULL OR run_id = ?)`)
+      .get(runId ?? null, ticketId, source ?? null, source ?? null, runId ?? null, runId ?? null)!.known as number | null
   }
 
   usageByRun(ticketId: string) {
@@ -1022,8 +1039,21 @@ export class TicketStore {
 
   private insertReport(ticketId: string, report: ResultReport, run?: RunIdentity): void {
     this.withdrawDeliveries(ticketId)
-    if (run && report.usage && !this.db.prepare("SELECT 1 FROM run_usage WHERE run_id = ? AND source = 'executor'").get(run.runId)) {
-      this.recordUsage(run.runId, report.usage)
+    if (run && report.usage) {
+      const existing = this.db.prepare(`SELECT seq, input_tokens, output_tokens, total_tokens FROM run_usage
+        WHERE run_id = ? AND source = 'executor' ORDER BY seq DESC LIMIT 1`).get(run.runId)
+      if (!existing) this.recordUsage(run.runId, report.usage)
+      else if (existing.seq === -1 && this.teamBinding(ticketId)) {
+        // A worker report may complete a partial CLI snapshot, never lower a host counter.
+        // DSH step rows are already charged separately.
+        const { inputTokens, outputTokens, totalTokens } = tokens(report.usage)
+        const higher = (value: number | null, previous: unknown) =>
+          value !== null && (previous === null || value > Number(previous)) ? value : undefined
+        this.recordUsage(run.runId, {
+          inputTokens: higher(inputTokens, existing.input_tokens), outputTokens: higher(outputTokens, existing.output_tokens),
+          totalTokens: higher(totalTokens, existing.total_tokens),
+        })
+      }
     }
     const payload = redactedJson({ ...reportSchema.parse(report), configurationBlocked: report.configurationBlocked })
     this.db.prepare('INSERT INTO reports (ticket_id, payload, created_at, run_id, generation) VALUES (?, ?, ?, ?, ?)')
@@ -1147,11 +1177,12 @@ export class TicketStore {
   }
 
   private continueTicket(ticketId: string, request: RetryRequest, kind: TicketInput['kind'], text?: string,
-    overrides?: RetryModel, validate?: (ticket: Ticket, overrides: RetryModel) => string | undefined): ContinuationResult {
+    overrides?: RetryModel, validate?: (ticket: Ticket, overrides: RetryModel) => string | undefined,
+    teamRework?: TeamBinding): ContinuationResult {
     const { requestId } = request
     const ticket = this.getTicket(ticketId)
     if (!ticket) return { status: 404 }
-    if (this.teamBinding(ticketId) !== undefined) return { status: 409, code: 'static_team' }
+    if (!teamRework && this.teamBinding(ticketId) !== undefined) return { status: 409, code: 'static_team' }
     const retryModel = overrides ? JSON.stringify({ model: overrides.model, effort: overrides.effort }) : null
     const replay = this.db.prepare('SELECT ticket_id, generation, kind, text, retry_model FROM inputs WHERE request_id = ?').get(requestId)
     if (replay) {
@@ -1190,6 +1221,7 @@ export class TicketStore {
     this.withdrawDeliveries(ticketId)
     this.changedTicket = ticketId
     this.insertAudit(ticketId, 'host', kind, JSON.stringify({ requestId, generation }))
+    if (teamRework) this.insertAudit(ticketId, 'foreman', 'team_dispatch', JSON.stringify(teamRework))
     return { status: 200, result: { ticketId, requestId, generation }, queued: this.requireTicket(ticketId) }
   }
 
@@ -1198,6 +1230,13 @@ export class TicketStore {
       WHERE ticket_id = ? AND generation = ? AND run_id = ? AND report_id = ? AND head = ? AND version = 1`)
       .get(ticketId, generation, runId, reportId, head)
     return row ? JSON.parse(row.checks as string) : []
+  }
+
+  reworkChecks(ticketId: string, generation: number) {
+    const previous = this.db.prepare(`SELECT run_id AS runId, CAST(report_id AS TEXT) AS reportId, head
+      FROM reviews WHERE ticket_id = ? AND generation = ? AND rework = 1`).get(ticketId, generation - 1) as
+      { runId: string; reportId: string; head: string } | undefined
+    return previous && this.evidenceChecks({ ...previous, ticketId, generation: generation - 1 })
   }
 
   evidenceSnapshot({ ticketId, generation, runId, reportId, head }: EvidenceKey & { reportId: string }, checks?: AcceptanceCheck[],
@@ -1242,10 +1281,11 @@ export class TicketStore {
     return { ...row, ...reviewMetadata(row) }
   }
 
-  latestReview(ticketId: string) {
+  latestReview(ticketId: string, runId?: string) {
     const row = this.db.prepare(`SELECT generation, verdict, summary, findings, reviewer, degraded, models, created_at AS createdAt,
       run_id AS runId, CAST(report_id AS TEXT) AS reportId, base_commit AS baseCommit, head, evidence_digest AS evidenceDigest
-      FROM reviews WHERE ticket_id = ? ORDER BY id DESC LIMIT 1`).get(ticketId) as
+      FROM reviews WHERE ticket_id = ? AND (? IS NULL OR run_id = ?) ORDER BY id DESC LIMIT 1`)
+      .get(ticketId, runId ?? null, runId ?? null) as
       (Pick<ReviewSummary, 'generation' | 'verdict' | 'summary'> & EvidenceBinding & {
         degraded: number; models: string | null
         runId: string; reportId: string; findings: string; reviewer: string | null; createdAt: number
@@ -1253,6 +1293,58 @@ export class TicketStore {
     if (!row) return null
     const findings: ReviewRequest['findings'] = JSON.parse(row.findings)
     return { ...row, ...reviewMetadata(row), findings, findingsCount: findings.length }
+  }
+
+  // A manual review or a replay cannot stand in for a completed read-only verifier activation.
+  teamReview(ticketId: string, runId: string) {
+    const row = this.db.prepare(`SELECT r.request_id AS requestId, r.verify_request AS options, r.patch_digest AS patchDigest,
+        e.target AS model FROM reviews r JOIN cost_events e ON e.run_id = r.run_id AND e.request_id = r.request_id
+        AND e.event_id = r.reviewer AND e.stage = 'verifier' AND e.failed = 0 AND e.replay = 0
+      WHERE r.ticket_id = ? AND r.run_id = ? AND r.verify_request IS NOT NULL
+        AND (SELECT count(*) FROM reviews WHERE ticket_id = r.ticket_id AND run_id = r.run_id) = 1`)
+      .get(ticketId, runId) as
+      { requestId: string; options: string; patchDigest: string; model: string } | undefined
+    if (!row) return
+    const review = this.latestReview(ticketId, runId)
+    if (!review) return
+    return { ...review, ...row, requested: JSON.parse(row.options)[0] === true }
+  }
+
+  matchesRework(ticket: Ticket, requestId: string) {
+    const { id, generation, kind } = ticket
+    const input = this.db.prepare(`SELECT text FROM inputs WHERE ticket_id = ? AND generation = ? AND kind = 'input'
+      AND request_id = ? AND executor = ? AND attempts_before = ? AND retry_model IS NULL`)
+      .get(id, generation, requestId, kind, generation - 1)
+    const prior = this.db.prepare(`SELECT run_id FROM reviews WHERE ticket_id = ? AND generation = ? AND rework = 1`)
+      .get(id, generation - 1)
+    if (!input || !prior) return false
+    const review = this.teamReview(id, String(prior.run_id))
+    if (!review?.requested || review.verdict !== 'changes_requested') return false
+    return input.text === reworkText(review, this.reworkChecks(id, generation))
+  }
+
+  // Only Foreman can consume a static review, after budget and concurrency admission.
+  queueTeamRework(ticket: Ticket, reviewRequestId: string, binding: TeamBinding, maxReworks: number) {
+    return this.write(() => {
+      const { id, generation, currentRunId } = ticket
+      if (!currentRunId || generation > Math.min(2, maxReworks) || ticket.state !== 'ready' ||
+          !this.gatedTeam(id) || this.teamBinding(id, generation + 1) || binding.previous?.runId !== currentRunId ||
+          binding.previous.reason !== 'rework' || binding.previous.reviewRequestId !== reviewRequestId) return
+      const review = this.teamReview(id, currentRunId)
+      if (!review?.requested || review.verdict !== 'changes_requested' || review.requestId !== reviewRequestId ||
+          review.generation !== generation || review.reportId !== this.latestReportView(id)?.reportId ||
+          review.evidenceDigest !== binding.previous.evidenceDigest || review.degraded || !review.models?.crossFamily) return
+      const last = this.db.prepare(`SELECT findings, patch_digest FROM reviews
+        WHERE ticket_id = ? AND rework = 1 ORDER BY id DESC LIMIT 1`).get(id)
+      if (last && (last.patch_digest === review.patchDigest ||
+          findingSignature(JSON.parse(String(last.findings))) === findingSignature(review.findings))) return
+      const checks = this.evidenceChecks({ ticketId: id, generation, runId: currentRunId, reportId: review.reportId, head: review.head })
+      const request = { requestId: binding.requestId, expectedGeneration: generation, expectedRunId: currentRunId }
+      const result = this.continueTicket(id, request, 'input', reworkText(review, checks), undefined, undefined, binding)
+      if (result.status !== 200 || !result.queued) return
+      this.db.prepare('UPDATE reviews SET rework = 1 WHERE request_id = ?').run(reviewRequestId)
+      return result.queued
+    })
   }
 
   reviewBinding(ticketId: string, requestId: string) {
@@ -1338,6 +1430,7 @@ export class TicketStore {
         .run(ticketId, expectedGeneration, expectedRunId, expectedReportId, binding.baseCommit, binding.head,
           verdict, summary, JSON.stringify(findings), redact(reviewer), Date.now(), binding.evidenceDigest, requestId, Number(!!rework),
           binding.patchDigest, verifyRequest ?? null, Number(!!degradation), models)
+      if (this.teamBinding(ticketId)) this.changedTicket = ticketId
       if (degradation) this.insertAudit(ticketId, 'host', 'review_degraded', JSON.stringify({
         requestId, runId: expectedRunId, ...degradation, ...policy.models,
       }))
@@ -1424,13 +1517,14 @@ export class TicketStore {
     this.enqueueResult(ticket, queuedGeneration === undefined ? run.runId : `queued.${id}.${queuedGeneration}`, report)
   }
 
-  finishRun(runId: string, state: RunCompletionState, report: ResultReport, detail: string, cancelId?: string): boolean {
+  finishRun(runId: string, state: RunCompletionState, report: ResultReport, detail: string, cancelId?: string, transient?: string): boolean {
     return this.write(() => {
       if (!this.isRunCurrent(runId)) return false
       if (cancelId) this.finishCancellation(cancelId, true)
       this.endRun(runId, state, detail)
       const run = this.getRun(runId)!
       const { ticketId } = run
+      if (transient && state === 'failed') this.insertAudit(ticketId, 'foreman', 'team_transient', transient)
       this.saveResult(ticketId, state, report, detail, run)
       if (state === 'waiting') this.db.prepare('UPDATE tickets SET current_run_id = NULL WHERE id = ?').run(ticketId)
       return true

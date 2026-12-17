@@ -6,6 +6,22 @@ import { isTerminal, summarizeTeam, type Team } from './state.ts'
 
 type Events = Parameters<typeof summarizeEvents>[0]
 
+// run_usage is per step, while costSummary groups steps and removes replays.
+// Count a notification delivery only once when its usage arrives separately.
+export function knownUsage(store: TicketStore, ticketId: string, runId: string,
+  events = store.costSummary(ticketId, { runId })?.events ?? []) {
+  let sum = store.knownTokens(ticketId, 'executor', runId)
+  const notices = store.knownTokens(ticketId, 'notification', runId)
+  if (notices !== null) sum = (sum ?? 0) + notices
+  for (const event of events) {
+    if (['builder', 'retry', 'fallback'].includes(event.stage) || (event.stage === 'notification' && notices !== null)) continue
+    if (event.totalTokens !== null || event.inputTokens !== null || event.outputTokens !== null) {
+      sum = (sum ?? 0) + Math.max(event.totalTokens ?? 0, (event.inputTokens ?? 0) + (event.outputTokens ?? 0))
+    }
+  }
+  return sum
+}
+
 function costs(events: Events, missingAttempts: number) {
   const { total, stages } = summarizeEvents(events)
   const metrics = ({ count, inputTokens, outputTokens, totalTokens, unknownUsage, durationMs, failed }: typeof total) => ({
@@ -23,6 +39,8 @@ export function teamReport(team: Team, store: TicketStore) {
   const intervals: { at: number; change: number }[] = []
   const counted = new Set<string>()
   let missing = 0
+  let knownTokens: number | null = null
+  let lateUsage = 0
   const tasks = team.tasks.map(task => {
     const taskEvents: Events = []
     let missingAttempts = 0
@@ -32,11 +50,17 @@ export function teamReport(team: Team, store: TicketStore) {
       const ticket = ticketId ? store.getTicket(ticketId) : undefined
       const view = ticket && store.latestReportView(ticket.id)
       const reportId = attempt.reportId ?? (view && view.runId === run?.runId ? view.reportId : null)
-      const latest = ticket && store.latestReview(ticket.id)
+      const latest = ticket && (team.verificationPolicy?.requireVerifier
+        ? run && attempt.reviewRequestId && store.teamReview(ticket.id, run.runId)
+        : store.latestReview(ticket.id, run?.runId))
       const review = latest && latest.runId === run?.runId && latest.generation === run.generation &&
         latest.reportId === reportId ? latest : null
       const cost = ticket && run && run.ticketId === ticket.id ? store.costSummary(ticket.id, { runId: run.runId }) : null
+      const known = run && ticket && cost ? knownUsage(store, ticket.id, run.runId, cost.events) : null
+      const late = isTerminal(team.state) && known !== null ? Math.max(0, known - (attempt.tokens ?? 0)) : 0
       if (run && cost && !counted.has(run.runId)) {
+        if (known !== null) knownTokens = (knownTokens ?? 0) + known
+        lateUsage += late
         counted.add(run.runId)
         taskEvents.push(...cost.events)
         if (run.startedAt !== null) {
@@ -46,13 +70,13 @@ export function teamReport(team: Team, store: TicketStore) {
       }
       if (!cost) missingAttempts++
       return {
-        ...attempt, ticketId, reportId, worktree: ticket?.cwd ?? null, branch: ticket?.branch ?? null,
+        ...attempt, knownTokens: known, lateUsage: late, ticketId, reportId, worktree: ticket?.cwd ?? null, branch: ticket?.branch ?? null,
         baseCommit: attempt.baseCommit ?? ticket?.baseCommit ?? null, upstream: attempt.upstream ?? null,
         review: review && { reviewer: review.reviewer, verdict: review.verdict, createdAt: review.createdAt,
           reportId, runId: review.runId, generation: review.generation, degraded: review.degraded },
         reviewVerdict: review?.verdict ?? attempt.reviewVerdict,
         evidenceDigest: review?.evidenceDigest ?? attempt.evidenceDigest,
-        productionAccepted: review?.productionAccepted ?? attempt.productionAccepted,
+        productionAccepted: team.verificationPolicy?.requireVerifier ? attempt.productionAccepted : review?.productionAccepted ?? attempt.productionAccepted,
         cost: costs(cost?.events ?? [], cost ? 0 : 1),
       }
     })
@@ -63,7 +87,7 @@ export function teamReport(team: Team, store: TicketStore) {
     const failure = task.baselineConflicts && team.audit?.find(e => e.action === 'baseline_failed' && e.taskKey === task.taskKey)
     const durations = attempts.flatMap(a => a.elapsedMs ?? [])
     return {
-      taskKey: task.taskKey, title: task.title, state: task.state, ownedPaths: task.ownedPaths,
+      waitReason: task.waitReason ?? null, taskKey: task.taskKey, title: task.title, state: task.state, ownedPaths: task.ownedPaths,
       executor: task.executor, dependsOn: task.dependsOn ?? null, mode: task.mode, model: task.model, effort: task.effort,
       budgetTokens: task.budgetTokens, frozenReason: task.frozenReason ?? null, ticketId: last?.ticketId ?? null,
       worktree: last?.worktree ?? null, branch: last?.branch ?? null, baseCommit: last?.baseCommit ?? tree?.baseCommit ?? null,
@@ -87,7 +111,7 @@ export function teamReport(team: Team, store: TicketStore) {
   const report = {
     status: 200, teamId: team.teamId, schemaVersion: team.schemaVersion, state: team.state, repo: team.repo,
     baseCommit: team.baseCommit ?? null, approval: team.approval ?? null, planDigest: team.planDigest ?? null,
-    maxConcurrency: team.maxConcurrency ?? null,
+    maxConcurrency: team.maxConcurrency ?? null, verificationPolicy: team.verificationPolicy ?? null, knownTokens, lateUsage,
     totalBudgetTokens: team.totalBudgetTokens ?? null, integrationPlan: team.integration ?? null,
     foreman: summary.foreman ?? null, frozen: summary.frozen, stopReason: team.stopReason ?? null,
     cancelledByHost: !!team.cancelledByHost, serialFallbacks: summary.serialFallbacks ?? 0, peakConcurrency,

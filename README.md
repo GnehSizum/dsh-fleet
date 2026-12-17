@@ -171,7 +171,7 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `stateDir` | 绝对路径，默认 `~/.dsh/fleet`，可由 `DSH_FLEET_STATE_DIR` 覆盖。SQLite 数据库（WAL）、worktree、报告产物和 trace 均放于此。 |
 | `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds` 各为 2。面板修改的上限在 SQLite 中持久化。 |
 | `schedule.repoConcurrency` | 默认 `0`，保持原队列顺序；正数启用按仓库轮转和每仓库并发上限，仓库内按 FIFO 选取，跳过等待路径租约的工单。 |
-| `team.enabled` / `team.maxConcurrency` | 团队账本默认关闭。每个团队同时处于 `running` 或 `waiting` 的尝试合计上限为 1 或 2，默认 2。单票调度上限保持不变。 |
+| `team.enabled` / `team.maxConcurrency` | 团队账本默认关闭。每个团队的执行并发上限为 1 或 2，默认 2。v1 的等待尝试仍占用名额，静态团队等待验收不占执行名额。单票调度上限保持不变。 |
 | `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
 | `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
@@ -198,8 +198,28 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 - Foreman 不调用模型做决策。它按清单顺序派发所有前置任务均成功的任务。并发上限为 1 或 2，且不得超过 `team.maxConcurrency`。只有双方显式声明非空、互不重叠的独立路径，且均无需整仓租约时才可双并发。冲突时串行，原因记入 `team_serial`，次数见 `summary.serialFallbacks`。全局、仓库、执行器池上限及 M2 租约继续生效。
 - 创建时将 `baseRef` 解析为团队 `baseCommit` 并纳入计划摘要。无依赖任务从该提交切出，用户工作区的暂存、未暂存和未跟踪文件不会带入。需要传递代码时显式填写 `dependsOn`，串行执行本身不会传递改动。
 - 派发有依赖的任务前，Foreman 收集所有直接和间接上游，按依赖优先、同层按计划顺序组合变更。它使用临时 Git 索引和 `commit-tree` 生成以团队基准为唯一父提交的受控基线，只从该基线创建新的任务分支。执行器启动前再次检查上游指纹及实际检出内容。若换行符转换等导致检出字节与取证结果不同，则停止执行。任务的差异和证据只覆盖相对自身基线的变更。用户分支、主工作树及索引保持原样，不自动合并、向用户分支提交或推送。
-- 两级预算均为正整数。单任务已知用量超过预算或团队已知用量达到总预算时，停止派发并级联取消未完成任务。缺测保留为 `null`，部分计数按已知下限核算。用量上报可能滞后。团队结束时停止监听，汇总反映当时已知成本。
-- 计划、审批、依赖、路径和预算由 `planDigest` 绑定。静态任务禁止追加、重试、返工、续跑或切换执行器。任务失败、阻塞、需人工、超时、取消、越界或身份异常均停止后续派发，保留工单、工作树、尝试和审计。检查 `summary.stopReason` 和 `summary.frozen`。重启不重派已预留的尝试，仅在对账安全时继续未派发任务。
+- 两级预算均为正整数。任务成功、再次派发和集成判定前，宿主按运行累计所有尝试的已知用量，包括失败、返工、Verifier、通知和部分计数的已知下限。单任务超过预算或团队达到总预算时停止派发并取消未完成任务。任务恰好用满可完成，不能再重试或返工。末票触线也会止损。
+- 团队终态以决策时已入库的用量为准。此后账本和 `fleet_wait` 的结算快照不变，`fleet_team_report` 的 `knownTokens` 反映查询时的已知下限，`lateUsage` 为终态后各尝试新增的已知量，已含在 `knownTokens` 中。缺测保留为 `null`。
+- 计划、审批、依赖、路径、预算和可选的 `verificationPolicy` 由 `planDigest` 绑定。禁止追加任务、手动续跑或切换执行器。除策略明确允许的情形外，失败、阻塞、需人工、超时、取消、越界或身份异常均停止后续派发。检查 `summary.stopReason` 和 `summary.frozen`。重启不重派已预留的尝试。
+
+**逐票验证和有限恢复** 适用于计划中的每项任务。省略策略时沿用旧静态计划的 `ready` 完成规则。以下示例要求两道门禁，最多返工两次、瞬态重试一次。
+
+```json
+{
+  "verificationPolicy": {
+    "requireGate0": true,
+    "requireVerifier": true,
+    "maxReworks": 2,
+    "maxRetries": 1
+  }
+}
+```
+
+- 两个开关默认关闭，次数默认 0。需要验收的工单到达 `ready` 后，任务为 `waiting`。`fleet_wait` 和 `fleet_team_report` 返回 `waitReason`（`gate0` 或 `verifier`）。独立任务可以继续，依赖须等上游通过。用 `fleet_cancel({teamId, reason})` 可取消等待。
+- `requireGate0` 要求在每票 `context.commands` 里声明宿主允许执行的公开命令。根会话调用 `fleet_evidence` 或直接调用 `fleet_verify`。宿主必须实际执行并通过，工单报告须与实测一致。跳过、越界、反作弊阻断或验收检查未通过都会止损。可额外传入 `checks`，首次绑定后复验和返工沿用，不能替代 Gate 0。
+- `requireVerifier` 要求根会话调用 `fleet_verify`。Foreman 不调用模型。必须由独立只读 Verifier 对当前运行、代次、报告和补丁证据给出 `passed` 且 `productionAccepted: true`。手动 `fleet_review`、同家族、未知身份、降级及过期审查不能放行。
+- `maxReworks` 为 0–2 的整数，非零时须开启 Verifier。用 `fleet_verify({ticketId, rework: true, requestId})` 明确允许本轮返工，每轮使用不同请求 ID。`changes_requested` 后 Foreman 异步核对预算、并发和宿主 `review.maxReworks`，通过后才在同一工单、原工作树预留新代次。以团队报告的尝试记录为准。每代须重新验收，重复发现、补丁无进展或超限时停止。
+- `maxRetries` 为 0 或 1。仅首轮执行器明确分类为瞬态的网络或基础设施错误可重试，另建工单和请求 ID。返工期间的执行失败、配置或策略错误、任务自报失败、超时、取消与验证拒绝均不重试。旧工单、尝试及成本保留，账本分别记录 `team_retry` 和 `team_rework`。
 
 **统一集成验证** 由宿主按固定顺序执行，不调用模型。可在创建静态团队时提供以下字段。
 
@@ -232,9 +252,9 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 ### 会话、等待与恢复
 
 - 建议 `createTeam` 传入根会话的 `initiatorSession`。团队等待、报告和取消均核验全部关联工单的归属，不接受 `global`。旧 v1 账本没有会话字段时，至少需要一个可验证的关联工单且全部属于当前会话。无法确认归属与目标不存在均返回 404。
-- `fleet_wait` 在订阅后立即读取快照，之后仅响应同一宿主进程内的 SQLite 提交或账本发布事件。工单在 `ready/failed/cancelled/blocked` 或旧 `done` 时返回，含 `generation`、`runId` 和待答时的 `attentionId`。工单 `waiting` 仍继续等待。团队或指定任务在 `waiting` 或终态时返回状态、任务及尝试摘要和成本汇总。各请求独立，超时或中止均不取消目标。
+- `fleet_wait` 在订阅后立即读取快照，之后仅响应同一宿主进程内的 SQLite 提交或账本发布事件。工单在 `ready/failed/cancelled/blocked` 或旧 `done` 时返回，含 `generation`、`runId` 和待答时的 `attentionId`。工单 `waiting` 仍继续等待。团队或指定任务在 `waiting` 或终态时返回状态、任务及尝试摘要和成本汇总。静态团队有待验收任务时，即使其他任务仍在运行，团队等待也会返回。各请求独立，超时或中止均不取消目标。
 - 团队取消并行中止在途执行，等执行器确认退出后释放路径，保留已有终态和重试历史。重复取消已取消团队不再写入。单票取消同步其关联的活动尝试。团队操作记录在账本 `audit` 和相关工单审计中。
-- 启用后，宿主先对账再恢复普通队列。已完成工单按当前代次和运行绑定补齐报告、审查及已知成本，`ready` 映射到 `succeeded`，不代表生产验收。孤儿尝试和确认已退出但未结算的执行记为失败，不自动重跑。仍存活、身份未确认、进程组未退出或租约与绑定冲突时，冻结相关路径并暂停该尝试。宿主可在 `await runtime.whenRecovered()` 后用 `runtime.teams.summary(teamId)` 查看 `frozen` 列表和原因。冻结不随 TTL 或重启解除，须由宿主核实进程、账本及数据库绑定后人工处理。损坏账本会阻止恢复派工并记录错误。
+- 启用后，宿主先对账再恢复普通队列。已完成工单按当前代次和运行绑定补齐报告、审查及已知成本。配置逐票验证时，重启后仍须通过相同的门禁，其他计划的 `ready` 映射到 `succeeded`，不代表生产验收。孤儿尝试和确认已退出但未结算的执行记为失败，不自动重跑。仍存活、身份未确认、进程组未退出或租约与绑定冲突时，冻结相关路径并暂停该尝试。宿主可在 `await runtime.whenRecovered()` 后用 `runtime.teams.summary(teamId)` 查看 `frozen` 列表和原因。冻结不随 TTL 或重启解除，须由宿主核实进程、账本及数据库绑定后人工处理。损坏账本会阻止恢复派工并记录错误。
 
 ## 预设兼容性
 
@@ -294,7 +314,7 @@ RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
 | `fleet_trace` | `{ticketId, limit?}` | `{events}`，新到旧，默认 50 条，最多 500 条。未知工单或无记录时为空。 |
 | `fleet_cancel` | `{ticketId, reason}` | `{cancelled}`。等待运行中的进程退出后返回，无法取消时返回 `false`。 |
 | `fleet_cancel`（启用团队时） | `{teamId, reason}` | `{status, teamId, state, cancelled}`。未能确认停止时返回 409。 |
-| `fleet_team_start`（启用团队时） | `{teamId, repo, approval, maxConcurrency, totalBudgetTokens, tasks, integration?}` | 成功返回 `{status: 200, teamId, planDigest}`。计划校验失败返回 400，团队已存在或恢复未完成返回 409。 |
+| `fleet_team_start`（启用团队时） | `{teamId, repo, approval, maxConcurrency, totalBudgetTokens, tasks, verificationPolicy?, integration?}` | 成功返回 `{status: 200, teamId, planDigest}`。计划校验失败返回 400，团队已存在或恢复未完成返回 409。 |
 | `fleet_team_report`（启用团队时） | `{teamId}` | 当前根会话的结构化团队报告，未找到或无权查看返回 404。 |
 | `fleet_wait`（启用团队时） | `{ticketId, timeoutMs?}` 或 `{teamId, taskKey?, timeoutMs?}` | 快照返回 200。超时为 `{status: 408, code: "wait_timeout"}`。默认 30 秒，允许 1–300000 整数毫秒，参数非法返回 400。 |
 

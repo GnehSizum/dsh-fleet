@@ -112,8 +112,9 @@ export class TeamService extends TeamLedger {
   protected beginAttempt(team: Team, task: Task, requestId: string, initial: Attempt['initial']) {
     if (isTerminal(team.state) || isTerminal(task.state)) throw new Error('Task is terminal')
     if (active(task)) throw new Error('Task already has an active attempt')
-    if (team.tasks.filter(active).length >= this.maxConcurrency) throw new Error('Team maxConcurrency exceeded')
+    if (team.tasks.filter(t => active(t) && !t.waitReason).length >= this.maxConcurrency) throw new Error('Team maxConcurrency exceeded')
     if (task.state !== 'running') assertTransition(task.state, 'running')
+    delete task.waitReason
     task.state = 'running'
     const attempt: Attempt = {
       requestId, initial, ...initial, state: 'running', startedAt: Math.max(Date.now(), team.updatedAt), endedAt: null,

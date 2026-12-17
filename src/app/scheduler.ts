@@ -49,6 +49,12 @@ interface Options {
   onTicketError?(ticketId: string, operation: string, error: unknown): void
 }
 
+// Never infer retry permission from worker summaries or diagnostic text.
+function teamTransient(result: RunResult) {
+  if (!result.ok && result.error.category === 'transient' &&
+      ['network', 'codex_error', 'ds_error', 'execution_error'].includes(result.error.code)) return result.error.code
+}
+
 const retryDelays = [15_000, 60_000]
 export const maxAttempts = retryDelays.length + 1
 const circuitMs = 10 * 60_000
@@ -87,6 +93,7 @@ interface Job {
   cancellation?: ProcessStop
   approved?: () => boolean
   teamFailure?: string
+  retryAllowed?: boolean
   confirmStop?: boolean
   stopFailed?: boolean
   cancelId?: string
@@ -377,8 +384,11 @@ export class Scheduler {
   enqueue(ticket: Ticket, approved?: () => boolean): Promise<RunResult> {
     if (this.closed) return Promise.reject(new Error('Scheduler is closed'))
     if (this.frozen.has(ticket.id)) return Promise.reject(new Error('Team ticket frozen'))
-    if ((this.store.teamBinding(ticket.id) !== undefined) !== !!approved ||
-        (approved && (ticket.generation || ticket.attempts || ticket.externalId || ticket.fallbackFrom || ticket.kind === 'agy'))) {
+    const marker = this.store.teamBinding(ticket.id)
+    const rework = approved && ticket.generation >= 2 && ticket.generation <= 3 &&
+      ticket.attempts === ticket.generation - 1 && !!this.store.teamBinding(ticket.id, ticket.generation)
+    if ((marker !== undefined) !== !!approved ||
+        (approved && ((!rework && (ticket.generation || ticket.attempts || ticket.externalId)) || ticket.fallbackFrom || ticket.kind === 'agy'))) {
       return Promise.reject(new Error('Invalid static dispatch'))
     }
     const existing = this.jobs.get(ticket.id)
@@ -388,6 +398,7 @@ export class Scheduler {
     const continuation = this.store.continuationForTicket(ticket)
     const job: Job = {
       ticket, approved, confirmStop: !!approved, repo: ticket.repo, continuation, attempt: ticket.attempts,
+      retryAllowed: !!marker && !rework && JSON.parse(marker).retryAllowed === true,
       controller: new AbortController(), promise, resolve, reject,
     }
     const currentScope = this.writeScope(ticket.fallbackFrom ?? ticket.kind, ticket.mode)
@@ -1001,7 +1012,7 @@ export class Scheduler {
         if (tryResume && resumeId && resume) {
           resumeFailed = kind === 'codex' || kind === 'agy'
           const outcome = await launch(config, (spec) => resume.call(adapter, spec, resumeId))
-          if (outcome.ok || outcome.error.code !== resumeUnavailable) return outcome
+          if (job.approved || outcome.ok || outcome.error.code !== resumeUnavailable) return outcome
           const limit = this.tokenLimit(ticket.id)
           if (limit) return limit
           await this.refreshCatalog(job)
@@ -1068,13 +1079,14 @@ export class Scheduler {
         job.backoffCode = redact(code).slice(0, 200)
         await this.waitForRetrySlot(job, delay)
       }
-      if (job.approved && result.ok && result.report?.state === 'ready' && !signal.aborted &&
+      const mayRetry = job.retryAllowed && teamTransient(result)
+      if (job.approved && (mayRetry || (result.ok && result.report?.state === 'ready')) && !signal.aborted &&
           !await this.options.checkTeamScope?.(prepared, signal)) {
         result = failure('policy_violation', 'Changes outside approved scope')
       }
       // Fence siblings before collecting artifacts or probing for exit. Preserve
       // this worker's actual result when the cancellation cascade reaches it.
-      if (job.approved && (!result.ok || result.report?.state !== 'ready')) {
+      if (job.approved && !(mayRetry && teamTransient(result)) && (!result.ok || result.report?.state !== 'ready')) {
         job.teamFailure = result.ok ? result.report?.state ?? 'invalid_report' : result.error.code
         this.store.changes.publish(ticket.id)
       }
@@ -1188,7 +1200,8 @@ export class Scheduler {
     const { id } = job.ticket
     let queuedRun: RunIdentity | undefined
     const finish = (state: Parameters<TicketStore['finishRun']>[1], report: ResultReport, detail: string) => {
-      if (job.runId) return this.store.finishRun(job.runId, state, report, detail, job.cancelId)
+      if (job.runId) return this.store.finishRun(job.runId, state, report, detail, job.cancelId,
+        job.retryAllowed ? teamTransient(result) : undefined)
       queuedRun = this.store.finishQueued(job.ticket, executionHostId, state, report, detail, job.cancelId)
       if (queuedRun) job.runId = queuedRun.runId
       return !!queuedRun

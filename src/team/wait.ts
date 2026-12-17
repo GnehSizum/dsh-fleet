@@ -15,11 +15,11 @@ export function teamSnapshot(team: Team, taskKey?: string) {
   const task = taskKey && team.tasks.find(t => t.taskKey === taskKey)
   if (taskKey && !task) return { status: 404, code: 'task_not_found' }
   const state = task ? task.state : team.state
-  if (!isTerminal(state) && state !== 'waiting') return
+  if (!isTerminal(state) && state !== 'waiting' && (task || !team.tasks.some(t => t.waitReason))) return
   return {
     status: 200, teamId: team.teamId, teamState: team.state, ...(taskKey && { taskKey }), state, summary: summarizeTeam(team),
-    tasks: (task ? [task] : team.tasks).map(({ taskKey, state, attempts }) => ({
-      taskKey, state, attempts: attempts.map(({ initial, ...summary }) => summary),
+    tasks: (task ? [task] : team.tasks).map(({ taskKey, state, waitReason, attempts }) => ({
+      taskKey, state, waitReason, attempts: attempts.map(({ initial, ...summary }) => summary),
     })),
   }
 }

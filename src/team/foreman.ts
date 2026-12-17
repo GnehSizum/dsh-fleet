@@ -1,15 +1,24 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { compareModels, modelIdentity } from '../app/model-identity.ts'
+import type { FleetRuntime } from '../app/runtime.ts'
 import type { Scheduler } from '../app/scheduler.ts'
+import { verifierPrefix } from '../app/verifier.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { frozenExpiry, type TeamBinding, type Ticket, type TicketStore } from '../store/db.ts'
 import { pathsConflict } from '../worktree/path-leases.ts'
 import { prepareBaseline } from './composition.ts'
-import { bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
+import { acceptanceFor, bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
 import { beginIntegration, integrate, removeSnapshot, snapshotPath, type Integration } from './integration.ts'
 import { freezePlan, pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
-import { isStatic, isTerminal, type StaticTask, type StaticTeam, type Team } from './state.ts'
+import { knownUsage } from './report.ts'
+import { isStatic, isTerminal, type Attempt, type StaticTask, type StaticTeam, type Team } from './state.ts'
+
+type Evidence = Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }> & { patchDigest: string }
+type Proofs = Map<string, Evidence | undefined>
 
 interface Host {
+  evidence(ticket: Ticket, signal: AbortSignal): Promise<Evidence | undefined>
   resolve(task: RequestedTask, session: string): Pick<PlannedTask, 'model' | 'effort'>
   create(ticketId: string, task: PlannedTask, repo: string, session: string, binding: TeamBinding): Ticket
   error(error: unknown): void
@@ -103,8 +112,8 @@ export class Foreman extends TeamCoordinator {
 
   private subscribe(watch: Watch) {
     // Completed siblings may still accrue verification or notification costs.
-    for (const task of watch.team.tasks) {
-      const id = task.attempts[0]?.ticketId
+    for (const attempt of watch.team.tasks.flatMap(t => t.attempts)) {
+      const id = attempt.ticketId
       if (id && !watch.subscriptions.has(id)) {
         watch.subscriptions.set(id, this.store.changes.subscribe(id, () => {
           if (watch.integration) {
@@ -129,7 +138,7 @@ export class Foreman extends TeamCoordinator {
       if (this.closed) return
       // An unreadable ledger must never authorize another launch.
       for (const task of watch.team.tasks) {
-        const id = task.attempts[0]?.ticketId
+        const id = task.attempts.at(-1)?.ticketId
         if (id && !isTerminal(task.state)) this.scheduler.abortTeamJob(id, 'Team ledger unavailable')
       }
       this.host.error(error)
@@ -144,20 +153,22 @@ export class Foreman extends TeamCoordinator {
     while (watch.dirty && !this.closed) {
       watch.dirty = false
       const requestId = randomUUID()
+      // Git inspection never holds the ledger writer or starts a verifier.
+      const proofs = await this.proofs(watch.team)
       const { team, ticket, claim, candidate } = await this.update(watch.team.teamId, async team => {
         if (!isStatic(team) || team.planDigest !== watch.team.planDigest ||
-            watch.team.tasks.some((task, index) => task.attempts.length &&
-              task.attempts[0].requestId !== team.tasks[index].attempts[0]?.requestId)) {
+            watch.team.tasks.some((task, index) => task.attempts.some((a, i) =>
+              a.requestId !== team.tasks[index].attempts[i]?.requestId))) {
           throw new Error('Static plan or reservation changed')
         }
         if (isTerminal(team.state) || team.integrationResult || this.closed) return { team }
-        const fault = this.observe(team)
+        const fault = this.observe(team, true, proofs)
         if (fault) {
           await this.halt(team, fault)
           return { team }
         }
         if (team.integration?.checks.length && team.tasks.every(t => t.state === 'succeeded')) {
-          const tickets = team.tasks.map(t => t.attempts[0].ticketId!)
+          const tickets = team.tasks.map(t => t.attempts.at(-1)!.ticketId!)
           if (tickets.some(id => this.store.teamAudit(id, 'integration_started'))) {
             await this.halt(team, { reason: 'integration_claim_exists' })
             return { team }
@@ -169,16 +180,32 @@ export class Foreman extends TeamCoordinator {
         }
         const task = this.candidate(team)
         if (!task) return { team }
-        const baseline = !task.dependsOn.length && team.baseCommit ? { baseCommit: team.baseCommit, upstream: [] }
+        const previous = task.attempts.at(-1)
+        const baseline = previous?.retry ? { baseCommit: previous.baseCommit!, upstream: previous.upstream! }
+          : !task.dependsOn.length && team.baseCommit ? { baseCommit: team.baseCommit, upstream: [] }
           : prepared?.key === task.taskKey ? prepared.baseline : undefined
         if (!baseline) return { team, candidate: task }
         if (!await this.reserve(team, task, requestId, baseline)) return { team }
         // Publish the marked ticket before the ledger references it, so even
         // immediate wait/cancel can verify ownership. Only enqueue after fsync.
         // Recovery rejects a ticket left between these two commits.
-        const attempt = task.attempts[0]
+        const attempt = task.attempts.at(-1)!
         try {
-          const ticket = this.host.create(attempt.ticketId!, task, team.repo, team.initiatorSession, bindingFor(team, task, attempt))
+          const binding = bindingFor(team, task, attempt)
+          if (previous?.retryKind === 'rework') {
+            const ticket = this.store.queueTeamRework(this.store.getTicket(attempt.ticketId!)!, previous.reviewRequestId!,
+              binding, Math.min(team.verificationPolicy!.maxReworks, this.config.review.maxReworks))
+            if (ticket) return { team, ticket }
+            // No SQL reservation was made, so discard only the unpublished claim.
+            task.attempts.pop()
+            team.audit!.pop()
+            previous.retry = false
+            delete previous.retryKind
+            task.state = 'failed'
+            await this.halt(team, { reason: 'rework_rejected', taskKey: task.taskKey })
+            return { team }
+          }
+          const ticket = this.host.create(attempt.ticketId!, task, team.repo, team.initiatorSession, binding)
           return { team, ticket }
         } catch (error) {
           this.host.error(error)
@@ -247,7 +274,7 @@ export class Foreman extends TeamCoordinator {
     result.endedAt = Math.max(Date.now(), result.startedAt)
     result.status = result.reason ? 'failed' : 'passed'
     team.integrationResult = result
-    const tickets = team.tasks.map(t => t.attempts[0].ticketId!)
+    const tickets = team.tasks.map(t => t.attempts.at(-1)!.ticketId!)
     if (result.reason && !team.stopReason) {
       team.stopReason = 'integration_' + result.reason
       this.audit(team, 'team_stop', team.stopReason, tickets, undefined, 'foreman')
@@ -260,12 +287,13 @@ export class Foreman extends TeamCoordinator {
     const active = team.tasks.filter(t => t.state === 'running')
     if (active.length >= Math.min(2, team.maxConcurrency, this.maxConcurrency)) return
     const succeeded = new Set(team.tasks.filter(t => t.state === 'succeeded').map(t => t.taskKey))
-    const task = team.tasks.find(t => t.state === 'queued' && !t.attempts.length && t.dependsOn.every(key => succeeded.has(key)))
+    const task = team.tasks.find(t => t.state === 'waiting' && t.attempts.at(-1)?.retry) ??
+      team.tasks.find(t => t.state === 'queued' && !t.attempts.length && t.dependsOn.every(key => succeeded.has(key)))
     if (!task) return
     if (active.length) {
       const reason = serialReason(active[0], task)
       if (reason) {
-        const id = active[0].attempts[0].ticketId!
+        const id = active[0].attempts.at(-1)!.ticketId!
         if (!team.audit!.some(a => a.action === 'team_serial' && a.taskKey === task.taskKey && a.tickets.includes(id))) {
           this.audit(team, 'team_serial', reason, [id], task.taskKey, 'foreman')
         }
@@ -281,7 +309,7 @@ export class Foreman extends TeamCoordinator {
       const reason = 'baseline_' + baseline.conflicts[0].reason
       task.state = 'failed'
       task.baselineConflicts = baseline.conflicts
-      const tickets = team.tasks.filter(t => task.dependsOn.includes(t.taskKey)).map(t => t.attempts[0].ticketId!)
+      const tickets = team.tasks.filter(t => task.dependsOn.includes(t.taskKey)).map(t => t.attempts.at(-1)!.ticketId!)
       const entry = { actor: 'foreman', action: 'baseline_failed' as const, at: Date.now(), tickets, reason,
         taskKey: task.taskKey, conflicts: baseline.conflicts, upstream: baseline.upstream }
       team.audit!.push(entry)
@@ -289,8 +317,11 @@ export class Foreman extends TeamCoordinator {
       await this.halt(team, { reason, taskKey: task.taskKey })
       return
     }
-    const ticketId = randomUUID()
-    const attempt = this.beginAttempt(team, task, requestId, { ticketId, runId: null, generation: null })
+    const previous = task.attempts.at(-1)
+    const rework = previous?.retryKind === 'rework'
+    const ticketId = rework ? previous.ticketId! : randomUUID()
+    const generation = rework ? previous.generation! + 1 : null
+    const attempt = this.beginAttempt(team, task, requestId, { ticketId, runId: null, generation })
     attempt.baseCommit = baseline.baseCommit
     attempt.upstream = baseline.upstream
     team.audit!.push({ actor: 'foreman', action: 'team_dispatch', at: Date.now(), tickets: [ticketId],
@@ -299,16 +330,112 @@ export class Foreman extends TeamCoordinator {
     return true
   }
 
+  private async proofs(team: StaticTeam) {
+    const proofs: Proofs = new Map()
+    const policy = team.verificationPolicy
+    if (!policy?.requireGate0 && !policy?.requireVerifier) return proofs
+    for (const task of team.tasks) {
+      const attempt = task.attempts.at(-1)
+      if (!attempt || isTerminal(attempt.state) || task.frozenReason) continue
+      const ticket = this.store.getTicket(attempt.ticketId!)
+      if (!ticket?.currentRunId || ticket.state !== 'ready') continue
+      const receipt = this.store.teamAudit(ticket.id, 'team_evidence', ticket.generation)
+      if (!receipt) continue
+      // Sibling progress must not trigger another Git scan while only the reviewer is outstanding.
+      if (task.waitReason === 'verifier' && attempt.evidenceDigest === receipt &&
+          !this.store.latestReview(ticket.id, ticket.currentRunId)) continue
+      proofs.set(ticket.currentRunId, await this.host.evidence(ticket, this.shutdown.signal))
+    }
+    return proofs
+  }
+
+  private gate(team: StaticTeam, ticket: Ticket, attempt: Attempt, proofs: Proofs) {
+    const policy = team.verificationPolicy
+    if (!policy?.requireGate0 && !policy?.requireVerifier) return {}
+    const { id, generation, currentRunId: runId } = ticket
+    if (!runId || ticket.state !== 'ready') return { failure: 'missing_evidence' }
+    if (policy.requireVerifier && this.store.teamAudit(id, 'team_verifier_failed', generation)) {
+      return { failure: 'verifier_failed' }
+    }
+    const view = this.store.latestReportView(id)!
+    if (attempt.reportId && attempt.reportId !== view.reportId) return { failure: 'stale_report' }
+    attempt.reportId = view.reportId
+    if (!proofs.has(runId)) {
+      const verifier = policy.requireVerifier && (!policy.requireGate0 || attempt.gate0Passed)
+      return { wait: verifier ? 'verifier' as const : 'gate0' as const }
+    }
+    const evidence = proofs.get(runId)
+    if (!evidence || evidence.ticketId !== id || evidence.runId !== runId || evidence.generation !== generation ||
+        evidence.reportId !== view.reportId || evidence.baseCommit !== ticket.baseCommit ||
+        this.store.teamAudit(id, 'team_evidence', generation) !== evidence.evidenceDigest) return { failure: 'stale_evidence' }
+    attempt.evidenceDigest = evidence.evidenceDigest
+    if (evidence.scope.violations.length) return { failure: 'scope_violation' }
+    if (evidence.antiCheat.status === 'blocked') return { failure: 'anti_cheat_blocked' }
+    if (evidence.integrityMismatch) return { failure: 'integrity_mismatch' }
+    const { gate0, hostVerifiedTests, checksSummary, acceptanceChecks } = evidence
+    const commands = [...new Set(ticket.context?.commands?.map(c => c.replace(/ +/g, ' ')))]
+    attempt.gate0Passed = gate0.status === 'passed' && gate0.executed > 0 && gate0.executed === commands.length &&
+      hostVerifiedTests.length === commands.length && hostVerifiedTests.every((t, i) =>
+        t.command === commands[i] && t.status === 'completed' && t.exitCode === 0 && !!t.outputHash)
+    if ((policy.requireGate0 || ticket.context?.commands?.length) && !attempt.gate0Passed) return { failure: 'gate0_failed' }
+    if (checksSummary.failed || checksSummary.rejected || checksSummary.passed !== acceptanceChecks.length ||
+        acceptanceChecks.some(c => c.status !== 'passed' || !c.outputHash)) return { failure: 'check_failed' }
+    if (!policy.requireVerifier) return {}
+    if (!this.store.latestReview(id, runId)) return { wait: 'verifier' as const }
+    const review = this.store.teamReview(id, runId)
+    if (!review?.reviewer?.startsWith(verifierPrefix) || review.generation !== generation || review.reportId !== view.reportId ||
+        review.evidenceDigest !== evidence.evidenceDigest || review.patchDigest !== evidence.patchDigest ||
+        review.baseCommit !== evidence.baseCommit || review.head !== evidence.head) return { failure: 'unbound_review' }
+    attempt.reviewRequestId = review.requestId
+    attempt.reviewVerdict = review.verdict
+    attempt.productionAccepted = false
+    const verifier = modelIdentity(review.models?.verifier?.provider, review.model)
+    const models = compareModels(evidence.builder, verifier)
+    if (!models.crossFamily || !isDeepStrictEqual(models, review.models) || review.degraded) return { failure: 'review_identity' }
+    if (review.verdict === 'passed' && review.productionAccepted) {
+      attempt.productionAccepted = true
+      return {}
+    }
+    if (review.verdict === 'changes_requested' && review.requested &&
+        generation <= Math.min(policy.maxReworks, this.config.review.maxReworks)) return { rework: true }
+    return { failure: review.verdict === 'passed' ? 'review_not_accepted' : review.verdict }
+  }
+
+  // Settle every known run before deciding on success, integration or another reservation.
+  private budget(team: StaticTeam, write: boolean) {
+    let total = 0
+    let fault: Fault | undefined
+    const spending = new Map<string, number>()
+    for (const task of team.tasks) {
+      let used = 0
+      for (const attempt of task.attempts) {
+        const id = attempt.ticketId!
+        const runId = attempt.runId ?? this.store.getTicket(id)?.currentRunId
+        const tokens = (runId ? knownUsage(this.store, id, runId) : null) ?? attempt.tokens
+        if (write) attempt.tokens = tokens
+        // Late usage may exhaust the prior reservation while its successor is queued.
+        if (used >= task.budgetTokens && !isTerminal(attempt.state) &&
+            (!runId || !this.store.getRun(runId)?.modelSource)) fault = { taskKey: task.taskKey, reason: 'task_budget_exhausted' }
+        used += tokens ?? 0
+      }
+      spending.set(task.taskKey, used)
+      total += used
+      if (used > task.budgetTokens) fault = { taskKey: task.taskKey, reason: 'task_budget_exceeded' }
+    }
+    if (total >= team.totalBudgetTokens) fault = { reason: 'team_budget_exhausted' }
+    return { spending, fault }
+  }
+
   // The scheduler uses the same checks synchronously before acquiring a lease
   // and immediately before launch. Only the ledger transaction can mutate state.
-  private observe(team: StaticTeam, write = true): Fault | undefined {
-    let fault: Fault | undefined
-    let total = 0
+  private observe(team: StaticTeam, write = true, proofs: Proofs = new Map()): Fault | undefined {
+    const { spending, fault: budget } = this.budget(team, write)
+    let fault = budget
     if (team.stopReason) return { reason: team.stopReason }
     const frozen = this.store.listPathLeases(team.repo).filter(row => row.expiresAt === frozenExpiry)
     for (const task of team.tasks) {
       const { taskKey, frozenReason } = task
-      const attempt = task.attempts[0]
+      const attempt = task.attempts.at(-1)
       if (frozenReason || (isTerminal(task.state) && task.state !== 'succeeded')) {
         fault ??= { taskKey, reason: frozenReason ?? attempt?.error ?? task.state }
       }
@@ -333,6 +460,7 @@ export class Foreman extends TeamCoordinator {
         const reason = frozenReason ?? (typeof binding === 'string' ? binding : 'stop_unconfirmed')
         fault ??= { taskKey, reason }
         if (write && !frozenReason) {
+          delete task.waitReason
           if (binding === 'orphan' && !isTerminal(attempt.state)) {
             this.scheduler.abortTeamJob(id, reason)
             task.state = attempt.state = 'failed'
@@ -345,28 +473,47 @@ export class Foreman extends TeamCoordinator {
       const { ticket, run } = binding
       const state = ticketState(ticket, run)
       const stopping = this.scheduler.teamStopReason(id)
-      if (stopping || (state && state !== 'succeeded')) {
+      const exhausted = spending.get(taskKey)! >= task.budgetTokens
+      if (attempt.retry) {
+        if (exhausted) fault ??= { taskKey, reason: 'task_budget_exhausted' }
+        continue
+      }
+      const transient = state === 'failed' && !stopping && !budget && !exhausted && run?.outcome === 'failed' &&
+        task.attempts.length === 1 && team.verificationPolicy?.maxRetries &&
+        this.store.teamAudit(id, 'team_transient', run.generation)
+      if (stopping || (state && state !== 'succeeded' && !transient)) {
         const policy = run?.reason?.startsWith('policy_violation:')
         fault ??= { taskKey, reason: stopping ?? (policy ? 'policy_violation' : state === 'waiting' ? ticket.state : state!) }
       }
-      if (write && !isTerminal(attempt.state)) {
-        if (run) {
-          attempt.runId ??= run.runId
-          attempt.generation ??= run.generation
-        }
-        if (state) {
-          this.sync(team, task, attempt, ticket, run)
-          this.audit(team, 'team_reconcile', ticket.state, [id], taskKey, 'foreman')
-        }
+      if (!write || isTerminal(attempt.state)) continue
+      if (run) {
+        attempt.runId ??= run.runId
+        attempt.generation ??= run.generation
       }
-      const tokens = this.usage(id) ?? attempt.tokens
-      if (write) attempt.tokens = tokens
-      if (tokens !== null) {
-        total += tokens
-        if (tokens > task.budgetTokens) fault = { taskKey, reason: 'task_budget_exceeded' }
+      if (!state) continue
+      const gate = state === 'succeeded' && !budget ? this.gate(team, ticket, attempt, proofs) : {}
+      if (gate.wait) {
+        task.state = attempt.state = 'waiting'
+        task.waitReason = gate.wait
+        continue
       }
+      const failure = budget?.reason ?? gate.failure ?? (gate.rework && exhausted ? 'task_budget_exhausted' : undefined)
+      if (failure) fault ??= { taskKey, reason: failure }
+      const retryKind = transient ? 'transient' : gate.rework && !failure ? 'rework' : undefined
+      const target = state === 'succeeded' && (failure || retryKind) ? 'failed' : state
+      this.sync(team, task, attempt, ticket, run, target)
+      if (target === 'succeeded' && (team.verificationPolicy?.requireGate0 || team.verificationPolicy?.requireVerifier)) {
+        this.store.appendAudit(id, 'foreman', 'team_accepted', acceptanceFor(attempt))
+      }
+      if (failure || retryKind === 'rework') attempt.stopReason = failure ?? 'changes_requested'
+      if (retryKind) {
+        attempt.retry = true
+        attempt.retryKind = retryKind
+        task.state = 'waiting'
+        this.audit(team, transient ? 'team_retry' : 'team_rework', transient || 'changes_requested', [id], taskKey, 'foreman')
+      } else this.audit(team, 'team_reconcile', failure ?? ticket.state, [id], taskKey, 'foreman')
     }
-    return total >= team.totalBudgetTokens ? { reason: 'team_budget_exhausted' } : fault
+    return fault
   }
 
   protected override async afterReconcile(team: Team) {

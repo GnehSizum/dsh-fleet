@@ -62,7 +62,15 @@ async function launch(spec: StartSpec) {
 
 const allowedCommands = ['node check.cjs', 'node a/test.cjs', 'node --version', 'true', 'false', 'missing-command']
 let verification: ReturnType<typeof Config>['verification']
-async function mount(maxConcurrency = 2, enabled = true) {
+let verdict = 'passed'
+let verifierModel = 'deepseek-chat'
+const runVerifier = vi.fn(async ({ childId }: { childId: string }) => ({
+  childId, dispose: async () => {},
+  result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: JSON.stringify({
+    verdict, summary: verdict, findings: verdict === 'changes_requested' ? [{ severity: 'major', message: 'fix ' + childId }] : [],
+  }) }] }),
+}))
+async function mount(maxConcurrency = 2, enabled = true, degraded = false) {
   const agent = {
     id: 'root', session: { header: { id: 'root' } },
     ctx: { tools: { register(tool: ToolDefinition) {
@@ -71,12 +79,16 @@ async function mount(maxConcurrency = 2, enabled = true) {
     } } },
   }
   const ctx = {
-    agents: { list: () => [agent] }, on() {}, logger,
+    agents: { list: () => [agent], get: (id: string) => ({ id, model: {
+      current: () => ({ provider: 'mock', model: verifierModel }),
+    } }) }, on() {}, logger,
+    get: (name: string) => name === 'subagents' ? { startActivation: runVerifier } : undefined,
     effect: (setup: () => () => Promise<void>) => { close = setup() },
   } as unknown as Context
   const catalog = createModelCatalog(ctx, 'mock', async () => '{"models":[]}')
   const config = Config({ stateDir: dir, team: { enabled, maxConcurrency }, deliver: { enabled: false },
     verification: { allowedCommands: [...allowedCommands], maxOutputBytes: 128 } })
+  if (degraded) Object.assign(config.review, { requireCrossFamily: false, degradationReason: 'test', degradationScope: 'local' })
   verification = config.verification
   fleet = new FleetRuntime(ctx, config, undefined, catalog)
   fleet.mount()
@@ -88,10 +100,14 @@ beforeEach(async () => {
   repo = await makeRepo(dir)
   store = new TicketStore(join(dir, 'fleet.sqlite'))
   workers.clear()
+  verdict = 'passed'
+  verifierModel = 'deepseek-chat'
+  runVerifier.mockClear()
   pendingStop = undefined
   peak = active = 0
   logger.error.mockClear()
   vi.spyOn(CodexAdapter.prototype, 'start').mockImplementation(launch)
+  vi.spyOn(CodexAdapter.prototype, 'resume').mockImplementation(launch)
   vi.spyOn(DsAdapter.prototype, 'start').mockImplementation(launch)
   vi.spyOn(AgyAdapter.prototype, 'start').mockRejectedValue(new Error('Agy forbidden'))
   await mount()
@@ -1108,4 +1124,397 @@ it('does not launch against checkout transformations that change the proven upst
     action: 'baseline_failed', detail: 'checkout_mismatch',
   }))
   await cleaned()
+})
+
+it.each([
+  [100, 500, undefined], [101, 500, 'task_budget_exceeded'],
+  [99, 100, undefined], [100, 100, 'team_budget_exhausted'], [101, 100, 'team_budget_exhausted'],
+] as const)('checks the last ready report (%i tokens, team limit %i) before success', async (totalTokens, totalBudgetTokens, reason) => {
+  await start({ ...plan(task('a')), totalBudgetTokens })
+  await launched('a')
+  workers.get('a')!.finish({ ok: true, finalText: '', report: { state: 'ready', summary: 'ok', usage: { totalTokens } } })
+  const state = reason ? 'failed' : 'succeeded'
+  expect(await wait()).toMatchObject({ state, tasks: [{ state, attempts: [{ state, tokens: totalTokens }] }] })
+  expect((await snapshot()).stopReason).toBe(reason)
+})
+
+const gated = (key = 'a', deps: string[] = []) => ({
+  ...task(key, [key], deps), model: 'gpt-5', context: { commands: ['true'] },
+})
+const gates = { requireGate0: true, requireVerifier: true }
+const current = (key = 'a') => store.getTicket(workers.get(key)!.spec.ticketId)!
+const checked = async (key = 'a', totalTokens = 3) => {
+  workers.get(key)!.finish({ ok: true, finalText: '', report: {
+    state: 'ready', summary: 'done', tests: [{ command: 'true', exitCode: 0 }], usage: { totalTokens },
+  } })
+  await vi.waitFor(() => expect(current(key).state).toBe('ready'), { timeout: 3000 })
+}
+const verify = (requestId: string, key = 'a', extra = {}) =>
+  call('fleet_verify', { ticketId: current(key).id, rework: true, requestId, ...extra })
+const settled = async (state: string) => {
+  await vi.waitFor(async () => {
+    expect(logger.error.mock.calls).toEqual([])
+    expect((await snapshot()).state).toBe(state)
+  }, { timeout: 5000 })
+  return snapshot()
+}
+
+it('rejects malformed policies and freezes all four settings into the approval', async () => {
+  const input = plan(gated())
+  for (const verificationPolicy of [null, { maxRetries: 2 }, { maxRetries: -1 }, { maxReworks: 1 },
+    { ...gates, maxReworks: 3 }, { ...gates, maxReworks: 1.5 }, { requireGate0: 1 }, { bypass: true }]) {
+    expect(await start({ ...input, verificationPolicy })).toMatchObject({ status: 400 })
+  }
+  await start({ ...input, verificationPolicy: { ...gates, maxRetries: 1, maxReworks: 2 } })
+  await launched('a')
+  const data = await snapshot()
+  for (const field of Object.keys(data.verificationPolicy!)) {
+    const changed = { ...data.verificationPolicy, [field]: field.startsWith('max') ? 0 : false }
+    if (!changed.requireVerifier) changed.maxReworks = 0
+    expect(planDigest({ ...data, verificationPolicy: changed })).not.toEqual(data.planDigest)
+  }
+  await cancel()
+})
+
+it('waits for Gate 0 across restart, frees the only slot and never runs a verifier', async () => {
+  await start({ ...plan(gated(), gated('b')), maxConcurrency: 1, verificationPolicy: { requireGate0: true } })
+  await launched('a')
+  await checked()
+  await launched('a', 'b')
+  expect(await wait()).toMatchObject({ tasks: [{ state: 'waiting', waitReason: 'gate0' }, { state: 'running' }] })
+  await checked('b')
+  await settled('waiting')
+  expect(store.listPathLeases()).toEqual([])
+  await close()
+  await mount()
+  expect(await report()).toMatchObject({ tasks: [{ waitReason: 'gate0' }, { waitReason: 'gate0' }] })
+  for (const key of ['a', 'b']) {
+    expect(await call('fleet_evidence', { ticketId: current(key).id })).toMatchObject({ gate0: { status: 'passed' } })
+  }
+  const team = await settled('succeeded')
+  expect(team.tasks[0].attempts[0]).toMatchObject({ gate0Passed: true, evidenceDigest: expect.any(String) })
+  expect(runVerifier).not.toHaveBeenCalled()
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(2)
+})
+
+it.each(['skipped', 'rejected', 'failed', 'integrity', 'antiCheat', 'checks', 'drift'])(
+  'does not accept %s evidence or launch the dependent', async cause => {
+    const commands = cause === 'skipped' ? [] : cause === 'failed' ? ['false'] : cause === 'rejected' ? ['true', 'forbidden'] : ['true']
+    await start({ ...plan({ ...gated(), context: { commands } }, gated('b', ['a'])),
+      verificationPolicy: { requireGate0: true, maxRetries: 1 } })
+    await launched('a')
+    if (cause === 'antiCheat') {
+      await mkdir(join(current().cwd, 'a'))
+      await writeFile(join(current().cwd, 'a/a.test.ts'), 'it.skip("bad", () => {})')
+    }
+    if (cause === 'integrity') ready('a')
+    else await checked()
+    await settled('waiting')
+    if (cause === 'drift') await writeFile(join(current().cwd, 'outside'), 'changed')
+    await call('fleet_evidence', { ticketId: current().id,
+      ...(cause === 'checks' && { checks: [{ id: 'bad', command: 'false' }] }) })
+    const team = await settled('failed')
+    expect(team.tasks.map(t => t.state)).toEqual(['failed', 'cancelled'])
+    expect(store.listTickets()).toHaveLength(1)
+    expect(store.listPathLeases()).toEqual([])
+  })
+
+it('binds the independent verifier to the current evidence and advances only the verified dependency', async () => {
+  await start({ ...plan(gated(), gated('b', ['a'])), verificationPolicy: gates })
+  await launched('a')
+  await writeFile(join(current().cwd, 'a'), 'accepted')
+  await checked()
+  const evidence = await call('fleet_evidence', { ticketId: current().id, checks: [{ id: 'extra', command: 'node --version' }] })
+  await vi.waitFor(async () => expect((await snapshot()).tasks[0].waitReason).toBe('verifier'), { timeout: 3000 })
+  expect(store.listTickets()).toHaveLength(1)
+  expect(await verify('accept')).toMatchObject({ status: 200, review: {
+    verdict: 'passed', productionAccepted: true, evidenceDigest: (evidence as { evidenceDigest: string }).evidenceDigest,
+  } })
+  await launched('a', 'b')
+  expect(await readFile(join(current('b').cwd, 'a'), 'utf8')).toBe('accepted')
+  await checked('b')
+  await verify('accept-b', 'b')
+  await settled('succeeded')
+  expect(runVerifier).toHaveBeenCalledTimes(2)
+})
+
+it.each(['unknown', 'gpt-4', 'insufficient_evidence', 'changes_requested'])('rejects %s at Gate 1', async cause => {
+  await start({ ...plan(gated()), verificationPolicy: gates })
+  await launched('a')
+  await checked()
+  if (cause.includes('_')) verdict = cause
+  else verifierModel = cause
+  await verify('reject')
+  await settled('failed')
+  expect(store.listTickets()).toHaveLength(1)
+})
+
+it('reworks on the same ticket and integrates only the verified second generation', async () => {
+  await start({ ...plan(gated()), verificationPolicy: { ...gates, maxReworks: 1 },
+    integration: { checks: [{ id: 'final', command: 'true' }] } })
+  await launched('a')
+  const first = current()
+  workers.get('a')!.spec.onEvent({ type: 'started', externalId: 'mock-session' })
+  await writeFile(join(first.cwd, 'a'), 'bad')
+  await checked()
+  verdict = 'changes_requested'
+  const checks = [{ id: 'extra', command: 'node --version' }]
+  expect(await verify('revise', 'a', { checks })).toMatchObject({ status: 200, review: { verdict } })
+  await vi.waitFor(() => expect(CodexAdapter.prototype.resume).toHaveBeenCalledOnce(), { timeout: 3000 })
+  expect(current()).toMatchObject({ id: first.id, generation: 2, cwd: first.cwd })
+  expect(workers.get('a')!.spec.prompt).toContain('审查返工')
+  expect(workers.get('a')!.spec.prompt).not.toContain(checks[0].command)
+  await writeFile(join(first.cwd, 'a'), 'good')
+  await checked('a', 5)
+  await settled('waiting')
+  await close()
+  await mount()
+  expect((await snapshot()).tasks[0].state).toBe('waiting')
+  verdict = 'passed'
+  await verify('accept')
+  const data = await settled(sandboxInstalled ? 'succeeded' : 'failed')
+  const review = store.latestReview(first.id)!
+  expect(store.evidenceChecks({ ticketId: first.id, ...review })).toMatchObject(checks)
+  if (sandboxInstalled) expect(data.integrationResult?.status).toBe('passed')
+  else await expectIsolationFailure()
+  expect(data.tasks[0].attempts).toMatchObject([
+    { runId: first.currentRunId, generation: 1, reportId: expect.any(String), tokens: 3, retryKind: 'rework',
+      reviewVerdict: 'changes_requested', evidenceDigest: expect.any(String) },
+    { runId: current().currentRunId, generation: 2, tokens: 5, reviewVerdict: 'passed', productionAccepted: true },
+  ])
+  expect(await report()).toMatchObject({ knownTokens: 8, cost: { total: { totalTokens: 8 } } })
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it('retries only an attested transient failure on a fresh ticket and charges both runs', async () => {
+  await start({ ...plan(task('a'), task('b', ['out'], ['a'])), verificationPolicy: { maxRetries: 1 } })
+  await launched('a')
+  const first = current()
+  workers.get('a')!.finish({ ...failure('network', 'reset', 'transient'), usage: { totalTokens: 4 } })
+  await vi.waitFor(() => expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(2), { timeout: 3000 })
+  expect(current().id).not.toBe(first.id)
+  await checked('a', 7)
+  await launched('a', 'b')
+  ready('b')
+  const data = await settled('succeeded')
+  expect(data.tasks[0].attempts).toMatchObject([
+    { state: 'failed', retryKind: 'transient', tokens: 4 }, { state: 'succeeded', tokens: 7 },
+  ])
+  expect(new Set(data.tasks[0].attempts.map(a => a.requestId)).size).toBe(2)
+  expect(data.tasks[1].attempts[0].upstream?.[0].ticketId).toBe(current().id)
+  expect(await report()).toMatchObject({ knownTokens: 11, cost: { total: { totalTokens: 11 } } })
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it('reports late partial usage once without changing a valid terminal decision', async () => {
+  await start(plan(task('a')))
+  await launched('a')
+  ready('a')
+  const data = await settled('succeeded')
+  const run = current().currentRunId!
+  for (let i = 0; i < 2; i++) store.recordUsage(run, { outputTokens: 101 })
+  expect(await report()).toMatchObject({ state: 'succeeded', stopReason: null, knownTokens: 101, lateUsage: 101,
+    cost: { total: { totalTokens: null, unknownUsage: 1 } } })
+  expect(await snapshot()).toEqual(data)
+})
+
+it('rejects a degraded passed verifier even when both identities are known', async () => {
+  await close()
+  await mount(2, true, true)
+  await start({ ...plan(gated()), verificationPolicy: gates })
+  await launched('a')
+  await checked()
+  expect(await verify('debug')).toMatchObject({ review: { verdict: 'passed', productionAccepted: false } })
+  expect((await settled('failed')).stopReason).toBe('review_identity')
+})
+
+it('never promotes a manual or forged review to an independent activation', async () => {
+  await start({ ...plan(gated()), verificationPolicy: gates })
+  await launched('a')
+  await checked()
+  const ticket = current()
+  const evidence = await fleet.evidence(ticket.id, 'root')
+  if (evidence.status !== 200) throw new Error('No evidence')
+  const { reportId, runId, builder } = evidence
+  store.recordReview({ ticketId: ticket.id, requestId: 'manual', expectedGeneration: 1,
+    expectedRunId: runId, expectedReportId: reportId, verdict: 'passed', summary: 'ok', findings: [] },
+  'root', { ...evidence, patchDigest: 'a'.repeat(64) }, ticket, 2, undefined,
+  { models: { builder, verifier: { family: 'deepseek', provider: 'mock', model: 'deepseek-chat' },
+    crossFamily: true, crossProvider: true } })
+  expect((await settled('failed')).stopReason).toBe('unbound_review')
+  expect(await report()).toMatchObject({ tasks: [{ productionAccepted: null }] })
+})
+
+it.each(['generation', 'digest', 'worktree'])('rejects a stale %s at verifier recovery', async changed => {
+  await start({ ...plan(gated()), verificationPolicy: gates })
+  await launched('a')
+  await checked()
+  await settled('waiting')
+  await fleet.teams!.close()
+  expect(await verify('verified')).toMatchObject({ status: 200 })
+  const db = new DatabaseSync(join(dir, 'fleet.sqlite'))
+  if (changed === 'generation') db.exec('UPDATE reviews SET generation = 2')
+  if (changed === 'digest') db.exec("UPDATE reviews SET evidence_digest = 'altered'")
+  db.close()
+  if (changed === 'worktree') await writeFile(join(current().cwd, 'a'), 'changed')
+  await close()
+  await mount()
+  await settled('failed')
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledOnce()
+})
+
+it('stops at three generations and keeps each failed review and cost', async () => {
+  await start({ ...plan(gated()), verificationPolicy: { ...gates, maxReworks: 2 } })
+  verdict = 'changes_requested'
+  for (let i = 1; i <= 3; i++) {
+    await vi.waitFor(() => expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(i), { timeout: 3000 })
+    await writeFile(join(current().cwd, 'a'), 'revision ' + i)
+    await checked('a', i)
+    expect(await verify('change-' + i)).toMatchObject({ status: 200 })
+  }
+  const team = await settled('failed')
+  expect(team.stopReason).toBe('changes_requested')
+  expect(team.tasks[0].attempts.map(a => [a.generation, a.tokens, a.reviewVerdict])).toEqual(
+    [1, 2, 3].map(i => [i, i, 'changes_requested']))
+  expect(store.listTickets()).toHaveLength(1)
+  expect(store.listPathLeases()).toEqual([])
+}, 10000)
+
+it.each(['gate', 'rework', 'retry'])('cancels during %s and recovers without another launch', async stage => {
+  await start({ ...plan(gated()), verificationPolicy: { ...gates, maxReworks: 1, maxRetries: 1 } })
+  await launched('a')
+  if (stage === 'retry') workers.get('a')!.finish(failure('network', 'reset', 'transient'))
+  else {
+    await checked()
+    await settled('waiting')
+    if (stage === 'rework') {
+      verdict = 'changes_requested'
+      await verify('revision')
+    }
+  }
+  const count = stage === 'gate' ? 1 : 2
+  await vi.waitFor(() => expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(count), { timeout: 3000 })
+  expect(await cancel()).toMatchObject({ state: 'cancelled' })
+  const data = await snapshot()
+  await close()
+  await mount()
+  expect(await snapshot()).toEqual(data)
+  expect(store.listPathLeases()).toEqual([])
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(count)
+})
+
+it.each(['network', 'policy_violation', 'cancelled', 'config', 'task', 'task_limit', 'team_limit'])(
+  'does not retry permanent, misclassified or exhausted failures (%s)', async cause => {
+    await start({ ...plan(task('a')), totalBudgetTokens: cause === 'team_limit' ? 100 : 500, verificationPolicy: { maxRetries: 1 } })
+    await launched('a')
+    const result = cause === 'network' ? failure('network', 'permanent', 'task')
+      : cause === 'task' ? { ok: true as const, finalText: '', report: { state: 'failed' as const, summary: 'network: transient' } }
+        : cause === 'config' ? failure('codex_error', 'invalid model', 'config')
+          : failure(cause.endsWith('_limit') ? 'network' : cause, 'no', 'transient')
+    workers.get('a')!.finish({ ...result, usage: { inputTokens: cause.endsWith('_limit') ? 100 : 1 } })
+    await vi.waitFor(async () => expect((await snapshot()).stopReason).toBeTruthy(), { timeout: 3000 })
+    expect(store.listTickets()).toHaveLength(1)
+    expect(CodexAdapter.prototype.start).toHaveBeenCalledOnce()
+  })
+
+it('stops a second transient failure, and never replays the retry after restart', async () => {
+  await start({ ...plan(task('a')), verificationPolicy: { maxRetries: 1 } })
+  for (const n of [1, 2]) {
+    await vi.waitFor(() => expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(n), { timeout: 3000 })
+    workers.get('a')!.finish({ ...failure('network', 'reset', 'transient'), usage: { totalTokens: n } })
+  }
+  await settled('failed')
+  await close()
+  await mount()
+  expect(await report()).toMatchObject({ knownTokens: 3, state: 'failed' })
+  expect(store.listTickets()).toHaveLength(2)
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(2)
+})
+
+it('charges usage from the first ticket while its retry is still running', async () => {
+  await start({ ...plan(task('a')), verificationPolicy: { maxRetries: 1 } })
+  await launched('a')
+  const run = current().currentRunId!
+  workers.get('a')!.finish({ ...failure('network', 'reset', 'transient'), usage: { totalTokens: 1 } })
+  await vi.waitFor(() => expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(2), { timeout: 3000 })
+  workers.get('a')!.spec.onEvent({ type: 'usage', inputTokens: 60 })
+  store.recordUsage(run, { outputTokens: 40 }, 'notification')
+  await settled('cancelled')
+  expect(await report()).toMatchObject({ knownTokens: 101, stopReason: 'task_budget_exceeded' })
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it('merges the last report into an earlier partial counter before success', async () => {
+  await start(plan(task('a')))
+  await launched('a')
+  workers.get('a')!.spec.onEvent({ type: 'usage', inputTokens: 80 })
+  await checked('a', 101)
+  expect((await settled('failed')).stopReason).toBe('task_budget_exceeded')
+  expect(await report()).toMatchObject({ knownTokens: 101 })
+})
+
+it.each(['drift', 'late_usage', 'restart'])('does not launch a queued revision after %s', async cause => {
+  await start({ ...plan(gated()), verificationPolicy: { ...gates, maxReworks: 1 } })
+  await launched('a')
+  const first = current()
+  await checked()
+  fleet.control({ paused: true })
+  verdict = 'changes_requested'
+  await verify('revise')
+  await vi.waitFor(async () => expect((await snapshot()).tasks[0].attempts).toHaveLength(2), { timeout: 3000 })
+  if (cause === 'restart') {
+    await close()
+    await mount()
+  } else if (cause === 'drift') await writeFile(join(first.cwd, 'a'), 'after approval')
+  else store.recordUsage(first.currentRunId!, { totalTokens: 97 }, 'notification')
+  fleet.control({ paused: false })
+  await vi.waitFor(async () => expect((await snapshot()).stopReason).toBeTruthy(), { timeout: 3000 })
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledOnce()
+  expect(store.listPathLeases()).toEqual([])
+})
+
+it('rejects a scope violation even if the adapter ends with a transient error', async () => {
+  await start({ ...plan(task('a')), verificationPolicy: { maxRetries: 1 } })
+  await launched('a')
+  await writeFile(join(current().cwd, 'outside'), 'outside')
+  workers.get('a')!.finish(failure('network', 'temporary', 'transient'))
+  await settled('failed')
+  expect(store.listTickets()).toHaveLength(1)
+})
+
+it('reads a pre-B1 v2 success with a recorded budget stop as failed, without rewriting it', async () => {
+  await start(plan(task('a')))
+  await launched('a')
+  ready('a')
+  const old = await settled('succeeded')
+  await close()
+  old.stopReason = 'task_budget_exceeded'
+  old.tasks[0].attempts[0].tokens = 101
+  old.audit!.push({ action: 'team_budget', actor: 'foreman', reason: old.stopReason, at: old.updatedAt,
+    taskKey: 'a', tickets: [old.tasks[0].attempts[0].ticketId!] })
+  const bytes = JSON.stringify(old)
+  await writeFile(ledgerPath(), bytes)
+  await mount()
+  expect(await report()).toMatchObject({ state: 'failed', stopReason: old.stopReason })
+  expect(await readFile(ledgerPath(), 'utf8')).toEqual(bytes)
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledOnce()
+})
+
+it('does not let a smaller worker report erase host-measured usage', async () => {
+  await start(plan(task('a')))
+  await launched('a')
+  workers.get('a')!.spec.onEvent({ type: 'usage', totalTokens: 73 })
+  await checked('a', 4)
+  await settled('succeeded')
+  expect(await report()).toMatchObject({ knownTokens: 73, cost: { total: { totalTokens: 73 } } })
+})
+
+it('allows verifier-only plans without public commands, but never skips provided checks', async () => {
+  await start({ ...plan({ ...task('a'), model: 'gpt-5' }), verificationPolicy: { requireVerifier: true } })
+  await launched('a')
+  ready('a')
+  expect(await wait()).toMatchObject({ tasks: [{ state: 'waiting', waitReason: 'verifier' }] })
+  await verify('only', 'a', { checks: [{ id: 'host', command: 'true' }] })
+  const team = await settled('succeeded')
+  expect(team.tasks[0].attempts[0]).toMatchObject({ gate0Passed: false, productionAccepted: true })
 })

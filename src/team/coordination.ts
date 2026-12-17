@@ -5,6 +5,7 @@ import type { DeploymentConfig } from '../deployment.ts'
 import { frozenExpiry, type ExecutionRun, type PathLease, type Ticket, type TicketStore } from '../store/db.ts'
 import { WorktreeManager } from '../worktree/manager.ts'
 import { pathLeaseScopes, repositoryRoot } from '../worktree/path-leases.ts'
+import { knownUsage } from './report.ts'
 import { TeamService } from './service.ts'
 import { pathsUnchanged, type PlannedTask } from './plan.ts'
 import { isStatic, isTerminal, type Attempt, type StaticTeam, type Task, type Team } from './state.ts'
@@ -39,8 +40,21 @@ export function ticketState(ticket: Ticket, run?: ExecutionRun) {
 }
 
 export function bindingFor(team: Team, task: Task, attempt: Attempt) {
+  const previous = task.attempts[task.attempts.indexOf(attempt) - 1]
+  const policy = team.verificationPolicy
   return { teamId: team.teamId, taskKey: task.taskKey, requestId: attempt.requestId, planDigest: team.planDigest!,
-    baseCommit: attempt.baseCommit, upstream: attempt.upstream }
+    baseCommit: attempt.baseCommit, upstream: attempt.upstream,
+    ...(!previous && policy?.maxRetries ? { retryAllowed: true as const } : {}),
+    ...(policy?.requireGate0 || policy?.requireVerifier ? { gated: true as const } : {}),
+    ...(previous && { previous: { ticketId: previous.ticketId!, runId: previous.runId!, generation: previous.generation!,
+      reportId: previous.reportId!, reason: previous.retryKind!, reviewRequestId: previous.reviewRequestId,
+      evidenceDigest: previous.evidenceDigest } }),
+  }
+}
+
+export function acceptanceFor(attempt: Attempt) {
+  const { requestId, runId, generation, reportId, evidenceDigest, gate0Passed, reviewRequestId } = attempt
+  return JSON.stringify({ requestId, runId, generation, reportId, evidenceDigest, gate0Passed, reviewRequestId })
 }
 
 export class TeamCoordinator extends TeamService {
@@ -86,19 +100,37 @@ export class TeamCoordinator extends TeamService {
     const run = ticket.currentRunId ? this.store.getRun(ticket.currentRunId) : this.store.runForTicket(ticket)
     if (isStatic(team)) {
       const location = this.worktrees.location({ ticketId: ticket.id, slug: task.title })
+      const generation = attempt.initial.generation ?? 1
+      const queued = ticket.state === 'queued'
+      const policy = team.verificationPolicy
+      if (attempt.state === 'succeeded' && (policy?.requireGate0 || policy?.requireVerifier) &&
+          (this.store.teamAudit(ticket.id, 'team_accepted', generation) !== acceptanceFor(attempt) ||
+            this.store.latestReportView(ticket.id)?.reportId !== attempt.reportId)) return 'binding_mismatch'
+      for (const prior of task.attempts.slice(0, -1)) {
+        const old = this.store.getRun(prior.runId!)
+        if (!old || old.ticketId !== prior.ticketId || old.generation !== prior.generation ||
+            this.store.teamBinding(old.ticketId, old.generation) !== JSON.stringify(bindingFor(team, task, prior)) ||
+            (prior.retryKind === 'transient' && (old.outcome !== 'failed' ||
+              !this.store.teamAudit(old.ticketId, 'team_transient', old.generation))) ||
+            (prior.retryKind === 'rework' && (old.outcome !== 'ready' ||
+              this.store.teamReview(old.ticketId, old.runId)?.requestId !== prior.reviewRequestId))) return 'binding_mismatch'
+      }
       if (ticket.cwd !== location.dir || ticket.branch !== location.branch ||
           (attempt.state === 'succeeded' && ticketState(ticket, run) !== 'succeeded') ||
           (attempt.baseCommit && ticket.baseCommit && attempt.baseCommit !== ticket.baseCommit) ||
-          this.store.teamBinding(ticket.id) !== JSON.stringify(bindingFor(team, task, attempt)) ||
+          this.store.teamBinding(ticket.id, generation) !== JSON.stringify(bindingFor(team, task, attempt)) ||
           ticket.repo !== team.repo || ticket.kind !== task.executor || ticket.fallbackFrom || ticket.modelKind ||
           ticket.title !== task.title || ticket.brief !== task.brief || ticket.mode !== task.mode ||
           (ticket.model ?? null) !== task.model || ticket.effort !== task.effort ||
-          !isDeepStrictEqual(ticket.context, task.context) || ticket.attempts > 1 || ticket.generation > 1 ||
-          (ticket.state === 'queued' && (ticket.generation || ticket.attempts || ticket.externalId || run)) ||
-          (run && (run.generation !== 1 || run.kind !== task.executor || (task.model && run.model && run.model !== task.model) ||
+          !isDeepStrictEqual(ticket.context, task.context) || ticket.attempts > generation || ticket.generation > generation ||
+          (generation > 1 && (ticket.generation !== generation || ticket.attempts < generation - 1 ||
+            !ticket.baseCommit || !this.store.matchesRework(ticket, attempt.requestId))) ||
+          (queued && (ticket.generation !== (generation === 1 ? 0 : generation) || ticket.attempts !== generation - 1 ||
+            (generation === 1 && ticket.externalId) || run)) ||
+          (run && (run.generation !== generation || run.kind !== task.executor || (task.model && run.model && run.model !== task.model) ||
             (run.effort && run.effort !== task.effort))) ||
           (ticketState(ticket) === 'succeeded' && (!run || !['ready', 'done'].includes(run.outcome ?? '') ||
-            !ticket.baseCommit || ticket.attempts !== 1 || !run.startedAt || !run.finishedAt || !run.modelSource ||
+            !ticket.baseCommit || ticket.attempts !== generation || !run.startedAt || !run.finishedAt || !run.modelSource ||
             run.effort !== task.effort ||
             (task.model && run.model !== task.model) || this.store.latestReportView(ticket.id)?.runId !== run.runId))) {
         return 'binding_mismatch'
@@ -144,14 +176,16 @@ export class TeamCoordinator extends TeamService {
         ...(task.leasePaths ? [{ repo: team.repo, paths: task.leasePaths }] : []),
       ])
     }
+    delete task.waitReason
     if (!isTerminal(attempt.state)) task.state = attempt.state = 'waiting'
     if (task.frozenReason === reason) return
     task.frozenReason = reason
     this.audit(team, 'team_freeze', reason, [...ids], task.taskKey)
   }
 
-  protected sync(team: Team, task: Task, attempt: Attempt, ticket: Ticket, run?: ExecutionRun) {
-    const state = ticketState(ticket, run)
+  protected sync(team: Team, task: Task, attempt: Attempt, ticket: Ticket, run?: ExecutionRun,
+    state: Exclude<Attempt['state'], 'running'> | undefined = ticketState(ticket, run)) {
+    delete task.waitReason
     if (!state) return this.freeze(team, task, attempt, 'ticket_changed')
     task.state = attempt.state = state
     attempt.ticketId ??= ticket.id
@@ -169,7 +203,7 @@ export class TeamCoordinator extends TeamService {
     const view = this.store.latestReportView(ticket.id)
     if (view?.runId === run.runId && view.generation === run.generation) {
       attempt.reportId ??= view.reportId
-      const review = this.store.latestReview(ticket.id)
+      const review = !team.verificationPolicy?.requireVerifier ? this.store.latestReview(ticket.id) : null
       if (review?.runId === run.runId && review.generation === run.generation && review.reportId === attempt.reportId &&
           (!attempt.evidenceDigest || attempt.evidenceDigest === review.evidenceDigest) &&
           (!attempt.reviewVerdict || attempt.reviewVerdict === review.verdict)) {
@@ -178,25 +212,9 @@ export class TeamCoordinator extends TeamService {
         attempt.productionAccepted ??= review.productionAccepted
       }
     }
-    if (isStatic(team)) attempt.tokens = this.usage(ticket.id) ?? attempt.tokens
+    if (isStatic(team)) attempt.tokens = knownUsage(this.store, ticket.id, run.runId) ?? attempt.tokens
     else attempt.tokens ??= this.store.costSummary(ticket.id, { runId: run.runId })?.total.totalTokens ?? null
     if (run.startedAt !== null && run.finishedAt !== null) attempt.elapsedMs ??= Math.max(0, run.finishedAt - run.startedAt)
-  }
-
-  protected usage(ticketId: string) {
-    // run_usage may have partial counters. costSummary already de-duplicates
-    // replay and combines notification costs with delivery events.
-    const summary = this.store.costSummary(ticketId)
-    if (!summary) return null
-    let sum = this.store.knownTokens(ticketId, 'executor')
-    const notices = this.store.knownTokens(ticketId, 'notification')
-    if (notices !== null) sum = (sum ?? 0) + notices
-    for (const event of summary.events) {
-      if (['builder', 'retry', 'fallback'].includes(event.stage) || (event.stage === 'notification' && notices !== null)) continue
-      const tokens = event.totalTokens ?? event.inputTokens ?? event.outputTokens
-      if (tokens !== null) sum = (sum ?? 0) + tokens
-    }
-    return sum
   }
 
   private async reconcileTask(team: Team, task: Task, attempt: Attempt, signal: AbortSignal) {
@@ -228,7 +246,8 @@ export class TeamCoordinator extends TeamService {
       return this.freeze(team, task, attempt, 'binding_changed')
     }
     const before = attempt.state
-    if (!isTerminal(before)) {
+    // Static success and retries must pass Foreman's cost and gate checks, also on recovery.
+    if (!isTerminal(before) && (!isStatic(team) || interrupted)) {
       const current = this.store.getTicket(ticket.id)!
       this.sync(team, task, attempt, current, this.store.runForTicket(current))
       if (interrupted) attempt.error ??= reason
@@ -246,12 +265,14 @@ export class TeamCoordinator extends TeamService {
     const owners = new Map<string, string>()
     for (const team of snapshots.filter(isStatic)) {
       for (const task of team.tasks) {
-        const attempt = task.attempts[0]
-        if (attempt?.ticketId) owners.set(attempt.ticketId, team.teamId)
+        for (const attempt of task.attempts) {
+          if (attempt.ticketId) owners.set(attempt.requestId, JSON.stringify([team.teamId, task.taskKey, attempt.ticketId]))
+        }
       }
     }
     for (const { ticketId, detail } of this.store.teamDispatches()) {
-      if (!owners.has(ticketId) || owners.get(ticketId) !== JSON.parse(detail).teamId) {
+      const { teamId, taskKey, requestId } = JSON.parse(detail)
+      if (owners.get(requestId) !== JSON.stringify([teamId, taskKey, ticketId])) {
         this.scheduler.freeze(ticketId)
         const ticket = this.store.getTicket(ticketId)
         if (ticket) this.store.freezePathLeases(ticketId, [scopes(ticket.repo, ticket.context?.ownedPaths)])
@@ -329,7 +350,9 @@ export class TeamCoordinator extends TeamService {
         !this.store.settleTeamTicket(current, settled, leases)) {
       return this.freeze(team, task, attempt, 'lease_mismatch')
     }
-    this.sync(team, task, attempt, current, settled)
+    const unaccepted = isStatic(team) && ticketState(current) === 'succeeded'
+    this.sync(team, task, attempt, current, settled, unaccepted ? 'cancelled' : ticketState(current, settled))
+    if (unaccepted) attempt.stopReason = reason
   }
 
   protected async cascade(team: Team, reason: string) {

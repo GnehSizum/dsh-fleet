@@ -24,7 +24,7 @@ import { recheckUpstream, verifyCheckout } from '../team/composition.ts'
 import { Foreman } from '../team/foreman.ts'
 import type { PlanInput } from '../team/plan.ts'
 import { teamReport } from '../team/report.ts'
-import { taskTree } from '../team/snapshot.ts'
+import { recordedTree, taskTree } from '../team/snapshot.ts'
 import { teamSnapshot, waitForChange, type WaitRequest } from '../team/wait.ts'
 import type { AppendInputRequest, CancelRequest, RetryRequest } from '../ticket-input.ts'
 import { readPatch } from '../worktree/evidence.ts'
@@ -191,7 +191,7 @@ export class FleetRuntime {
       ]),
       prepare: async (ticket, signal) => {
         const { repo, id: ticketId, title, baseCommit } = ticket
-        const marker = this.store.teamBinding(ticketId)
+        const marker = this.store.teamBinding(ticketId, ticket.generation)
         const binding: TeamBinding | undefined = marker === undefined ? undefined : JSON.parse(marker)
         const startCommit = baseCommit ? undefined : binding?.baseCommit
         if (marker !== undefined && (!binding?.baseCommit || !binding.upstream || (baseCommit && baseCommit !== binding.baseCommit))) {
@@ -217,7 +217,12 @@ export class FleetRuntime {
           ? await recheckUpstream(binding.upstream, this.store, this.worktrees, signal)
             .catch(() => rejectBaseline('unsafe_or_changed_tree')) : undefined
         const { dir, branch, baseCommit: base } = await this.worktrees.create(spec, signal)
-        if (changes) await verifyCheckout(dir, changes, signal).catch(() => rejectBaseline('checkout_mismatch'))
+        if (binding?.previous?.reason === 'rework') {
+          // This worktree already contains the worker's own delta, possibly over upstream files.
+          const prior = recordedTree(this.store, ticketId)
+          const { tree, valid } = await taskTree(this.worktrees, ticket, signal)
+          if (!valid || tree.head !== prior?.head || tree.fingerprint !== prior.fingerprint) rejectBaseline('rework_drift')
+        } else if (changes) await verifyCheckout(dir, changes, signal).catch(() => rejectBaseline('checkout_mismatch'))
         return { cwd: dir, branch, baseCommit: base }
       },
       checkTeamScope: async (ticket, signal) => {
@@ -270,6 +275,15 @@ export class FleetRuntime {
         repo, kind: task.executor, title: task.title, brief: task.brief, context: task.context,
         mode: task.mode, model: task.model ?? undefined, effort: task.effort,
       }, session, binding),
+      evidence: async (ticket, signal) => {
+        // Reconstruct the exact public evidence from host caches. Never run tests or a model here.
+        const current = await this.collectEvidence(ticket, signal)
+        if (current.status !== 200) return
+        const tree = recordedTree(this.store, ticket.id)
+        if (tree?.fingerprint !== current.patchDigest || tree.head !== current.head ||
+            tree.baseCommit !== current.baseCommit) return
+        return current
+      },
       error: error => this.ctx.logger.error('Fleet Foreman stopped: %s', redact(String(error))),
     })
     const savedControl = this.store.getSetting(controlKey)
@@ -823,6 +837,10 @@ export class FleetRuntime {
     } finally {
       if (ticket.currentRunId && !this.cleanup.signal.aborted) {
         const evidence = result?.status === 200 ? result : undefined
+        if (requestedChecks && ticket.state === 'ready' && this.store.gatedTeam(ticket.id) &&
+            this.store.getTicket(ticket.id)?.currentRunId === ticket.currentRunId) {
+          this.store.appendAudit(ticket.id, 'foreman', 'team_evidence', evidence?.evidenceDigest ?? 'unavailable')
+        }
         this.store.recordCost({
           runId: ticket.currentRunId, stage: 'evidence', eventId: randomUUID(), requestId,
           startedAt, durationMs: Math.max(0, Date.now() - startedAt), ...metrics,
@@ -868,7 +886,15 @@ export class FleetRuntime {
       tree = await readTree()
       const key = { ticketId, generation, runId, head: tree.head }
       // Read-only consumers must reproduce the latest snapshot without running any commands.
-      checks = requestedChecks ?? this.store.evidenceChecks({ ...key, reportId: view.reportId })
+      let saved = this.store.evidenceChecks({ ...key, reportId: view.reportId })
+      // Keep hidden checks through verify and rework without putting them in the worker prompt.
+      const gated = this.store.gatedTeam(ticketId)
+      if (gated && generation > 1 && !saved.length) saved = this.store.reworkChecks(ticketId, generation) ?? []
+      if (requestedChecks && saved.length && gated) {
+        if (requestedChecks.length && checksHash(requestedChecks) !== checksHash(saved)) throw new Error('团队验收检查已绑定')
+        requestedChecks = saved
+      }
+      checks = requestedChecks ?? saved
       hashOfChecks = checksHash(checks)
       const commands = [...new Set([...contextCommands, ...checks.map(check => check.command)])]
       if (this.verification.enabled && commands.length) {
@@ -998,7 +1024,17 @@ export class FleetRuntime {
   private async verifyOnce(ticket: Ticket, parent: Agent, input: VerifyRequest, requestId: string, options: string, signal: AbortSignal) {
     const evidence = await this.readEvidence(ticket, signal, input.checks ?? [], requestId)
     if (evidence.status !== 200) return evidence
-    if (!this.verifierHook) return { status: 503, code: 'verifier_unavailable', error: '无法安装只读验收保护' }
+    const team = this.store.gatedTeam(ticket.id)
+    const reject = () => {
+      if (team && !this.cleanup.signal.aborted && this.store.getTicket(ticket.id)?.currentRunId === evidence.runId) {
+        this.store.appendAudit(ticket.id, 'foreman', 'team_verifier_failed', evidence.runId)
+        this.store.changes.publish(ticket.id)
+      }
+    }
+    if (!this.verifierHook) {
+      reject()
+      return { status: 503, code: 'verifier_unavailable', error: '无法安装只读验收保护' }
+    }
     const { agentPreset, timeoutMs } = this.reviewConfig
     const payload = verifierPayload(evidence)
     const active: ActiveVerifier = { runId: evidence.runId, requestId, steps: new Map() }
@@ -1024,14 +1060,19 @@ export class FleetRuntime {
         scopeTier: payload.scopeTier, verifierInputBytes, usage: sumTokens(active.steps.values()),
       })
     }
-    if (outcome.status !== 200) return outcome
+    if (outcome.status !== 200) {
+      reject()
+      return outcome
+    }
     signal.throwIfAborted()
     const { ticketId, generation, runId, reportId, evidenceDigest } = evidence
     const result = await this.recordReview({
       ...outcome.review, ticketId, requestId, expectedGeneration: generation, expectedRunId: runId,
       expectedReportId: reportId, expectedEvidenceDigest: evidenceDigest,
-      rework: input.rework && outcome.review.verdict === 'changes_requested',
+      // The static Foreman consumes the verify options after its own admission checks.
+      rework: !team && input.rework && outcome.review.verdict === 'changes_requested',
     }, outcome.reviewer, outcome.verifier, parent.id, signal, options)
+    if (result.status !== 200) reject()
     return this.store.replayVerify(ticketId, requestId, options) ?? result
   }
 

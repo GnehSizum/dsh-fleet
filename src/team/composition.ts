@@ -127,7 +127,7 @@ export async function compose(team: StaticTeam, result: Composition, store: Tick
   try {
     for (const task of selected) {
       taskKey = task.taskKey
-      const ticketId = task.attempts[0]?.ticketId
+      const ticketId = task.attempts.at(-1)?.ticketId
       const tree = ticketId && recordedTree(store, ticketId)
       if (task.state !== 'succeeded' || !ticketId || !tree) {
         result.conflicts.push({ taskKey, reason: 'missing_evidence' })
@@ -136,7 +136,7 @@ export async function compose(team: StaticTeam, result: Composition, store: Tick
       result.tasks.push({ taskKey, ticketId, ...tree })
       result.baseCommit ??= tree.baseCommit
       const parents = ancestors.get(taskKey)!
-      if ((task.attempts[0].baseCommit ?? result.baseCommit) !== tree.baseCommit ||
+      if ((task.attempts.at(-1)!.baseCommit ?? result.baseCommit) !== tree.baseCommit ||
           (!parents.size && tree.baseCommit !== result.baseCommit)) {
         result.conflicts.push({ taskKey, reason: 'base_mismatch' })
       }
@@ -169,7 +169,7 @@ export async function compose(team: StaticTeam, result: Composition, store: Tick
       const parents = ancestors.get(key)!
       if (parents.size) {
         const sources = upstream(result.tasks.filter(t => parents.has(t.taskKey)))
-        if (!isDeepStrictEqual(task.attempts[0].upstream, sources)) throw new SnapshotError('base_mismatch')
+        if (!isDeepStrictEqual(task.attempts.at(-1)!.upstream, sources)) throw new SnapshotError('base_mismatch')
         await verifyBase(team.repo, root, base.entries, overlay(deltas, parents), recorded.baseCommit, signal)
       }
       const { tree, files, valid } = await taskTree(manager, ticket, signal)
@@ -196,7 +196,7 @@ export async function prepareBaseline(team: StaticTeam, task: StaticTask, store:
   try {
     if (!task.dependsOn.length) {
       // A pre-M5 ledger has no pinned team base. Prefer a previously bound root.
-      const first = team.tasks.find(t => !t.dependsOn.length && t.attempts.length)?.attempts[0]
+      const first = team.tasks.find(t => !t.dependsOn.length && t.attempts.length)?.attempts.at(-1)
       const baseCommit = team.baseCommit ?? (first ? first.baseCommit ?? store.getTicket(first.ticketId!)?.baseCommit
         : await manager.resolveBase(team.repo, signal))
       if (!baseCommit) throw new SnapshotError('missing_base')

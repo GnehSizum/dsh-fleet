@@ -68,7 +68,7 @@ export function findingSignature(findings: ReviewRequest['findings']) {
     JSON.stringify([severity, normalize(file ?? '').replaceAll('\\', '/').replace(/^\.\//, ''), normalize(message)])).sort())
 }
 
-export function reworkText({ summary, findings }: ReviewRequest, checks: AcceptanceCheck[] = []) {
+export function reworkText({ summary, findings }: Pick<ReviewRequest, 'summary' | 'findings'>, checks: AcceptanceCheck[] = []) {
   const omitCommands = (_key: string, value: unknown) => {
     if (typeof value !== 'string') return value
     return checks.reduce((text, { command }) => text.replaceAll(command, '[验收命令]'), value)

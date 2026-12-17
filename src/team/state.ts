@@ -47,8 +47,9 @@ export function ledgerState(team: {
   integrationResult?: Integration; stopReason?: string
 }): TeamState {
   const state = deriveTeamState(team.tasks, team.cancelledByHost)
-  if (state !== 'succeeded' || !team.integration?.checks.length) return state
+  if (state !== 'succeeded') return state
   if (team.stopReason || team.integrationResult?.status === 'failed') return 'failed'
+  if (!team.integration?.checks.length) return state
   return team.integrationResult?.status === 'passed' ? 'succeeded' : 'running'
 }
 
@@ -69,10 +70,13 @@ const attemptSchema = result.extend({
   baseCommit: oid.optional(), upstream: upstreamSchema.optional(),
   requestId: id, initial: binding, state: z.enum(['running', 'waiting', ...terminal]),
   startedAt: count, endedAt: count.nullable(), retry: z.boolean(),
+  retryKind: z.enum(['transient', 'rework']).optional(), gate0Passed: z.boolean().optional(),
+  reviewRequestId: id.optional(),
 })
 export type Attempt = z.output<typeof attemptSchema>
 const taskSchema = taskSpecSchema.extend({
   ...frozenFields.partial().shape, baselineConflicts: z.array(conflictSchema).optional(),
+  waitReason: z.enum(['gate0', 'verifier']).optional(),
   state: z.enum(states), attempts: z.array(attemptSchema), frozenReason: text.optional(),
 })
 export type Task = z.output<typeof taskSchema>
@@ -86,10 +90,17 @@ export const teamSchema = createTeamSchema.extend({
   cancelledByHost: z.literal(true).optional(),
   audit: z.array(z.strictObject({
     actor: text, action: z.enum(['team_cancel', 'ticket_cancel', 'team_reconcile', 'team_freeze',
-      'team_approved', 'team_dispatch', 'baseline_failed', 'team_serial', 'team_stop', 'team_budget', 'integration_started', 'integration_finished']),
+      'team_approved', 'team_dispatch', 'team_retry', 'team_rework', 'baseline_failed', 'team_serial', 'team_stop', 'team_budget', 'integration_started', 'integration_finished']),
     baseCommit: oid.optional(), upstream: upstreamSchema.optional(), conflicts: z.array(conflictSchema).optional(),
     planDigest: text.optional(), tickets: z.array(id), reason: text, at: count, taskKey: id.optional(),
   })).optional(),
+}).transform(team => {
+  // Pre-B1 v2 could publish both success and an audited budget stop. Read the
+  // stop as authoritative without rewriting the original settlement or running it again.
+  if (team.schemaVersion === 2 && !team.verificationPolicy && !team.integrationResult &&
+      team.state === 'succeeded' && (team.stopReason === 'task_budget_exceeded' || team.stopReason === 'team_budget_exhausted') &&
+      team.audit?.some(a => a.action === 'team_budget' && a.reason === team.stopReason)) team.state = 'failed'
+  return team
 }).superRefine((team, ctx) => {
   const invalid = (message: string) => ctx.addIssue({ code: 'custom', message })
   if (team.cancelledByHost && (!team.tasks.every(task => isTerminal(task.state)) ||
@@ -115,7 +126,7 @@ export const teamSchema = createTeamSchema.extend({
         if (initial[key] !== null && initial[key] !== attempt[key]) invalid('Changed attempt binding')
       }
       if (attempt.productionAccepted && attempt.reviewVerdict !== 'passed') invalid('Missing passing review')
-      if (!isTerminal(state)) active++
+      if (!isTerminal(state) && !task.waitReason) active++
       if (retry && state !== 'failed' && state !== 'timed_out') invalid('Invalid retry')
       if (attempt !== task.attempts.at(-1)) {
         if (!retry) invalid('Unfinished or final attempt before retry')
@@ -126,9 +137,9 @@ export const teamSchema = createTeamSchema.extend({
   }
   if (active > (team.maxConcurrency ?? 2)) invalid('Too many active attempts')
   if (team.schemaVersion === 1) {
-    if (team.baseCommit || team.planDigest || team.stopReason || team.approval || team.maxConcurrency || team.totalBudgetTokens ||
-        team.integration || team.integrationResult || team.tasks.some(t => t.baselineConflicts ||
-          t.attempts.some(a => a.baseCommit || a.upstream) || Object.keys(frozenFields.shape).some(key => key in t))) {
+    if (team.verificationPolicy || team.baseCommit || team.planDigest || team.stopReason || team.approval || team.maxConcurrency || team.totalBudgetTokens ||
+        team.integration || team.integrationResult || team.tasks.some(t => t.waitReason || t.baselineConflicts ||
+          t.attempts.some(a => a.baseCommit || a.upstream || a.retryKind || a.reviewRequestId || a.gate0Passed !== undefined) || Object.keys(frozenFields.shape).some(key => key in t))) {
       invalid('Unexpected plan fields')
     }
     return
@@ -142,19 +153,58 @@ export const teamSchema = createTeamSchema.extend({
   if (approved?.action !== 'team_approved' || approved.baseCommit !== team.baseCommit || approved.actor !== team.approval!.approvedBy ||
       approved.reason !== team.approval!.reason || approved.planDigest !== team.planDigest) invalid('Missing approval')
   const { ordered, ancestors } = topology(team.tasks as PlannedTask[])
-  const attempts = new Map(team.tasks.map(t => [t.taskKey, t.attempts[0]]))
+  const attempts = new Map(team.tasks.map(t => [t.taskKey, t.attempts.at(-1)]))
   const tickets = new Set<string>()
   const running: PlannedTask[] = []
   for (const task of team.tasks) {
-    const [attempt] = task.attempts
+    const attempt = task.attempts.at(-1)
+    const policy = team.verificationPolicy
+    if (task.waitReason && (task.state !== 'waiting' || attempt?.state !== 'waiting' || !attempt.runId ||
+        !attempt.reportId || !(task.waitReason === 'gate0' ? policy?.requireGate0 : policy?.requireVerifier))) {
+      invalid('Invalid verification wait')
+    }
     if (!attempt) {
       if (!['queued', 'cancelled', 'failed'].includes(task.state)) invalid('Missing attempt')
       continue
     }
-    if (task.attempts.length !== 1 || attempt.retry || !attempt.ticketId || !attempt.initial.ticketId ||
-        tickets.has(attempt.ticketId) || (attempt.generation !== null && attempt.generation !== 1) ||
-        task.dependsOn!.some(key => team.tasks.find(t => t.taskKey === key)?.state !== 'succeeded')) {
-      invalid('Invalid static attempt')
+    let retries = 0
+    let reworks = 0
+    let generation = 1
+    for (const [index, current] of task.attempts.entries()) {
+      const prior = task.attempts[index - 1]
+      if (prior?.retryKind === 'rework') {
+        generation++
+        if (current.ticketId !== prior.ticketId || current.initial.generation !== generation) {
+          invalid('Invalid rework binding')
+        }
+      } else {
+        generation = 1
+        if (!current.ticketId || tickets.has(current.ticketId)) invalid('Duplicate ticket')
+        tickets.add(current.ticketId!)
+      }
+      if (current.retryKind === 'transient') {
+        if (index !== 0) invalid('Invalid transient retry')
+        retries++
+      }
+      if (current.retryKind === 'rework') {
+        if (!current.reviewRequestId || current.reviewVerdict !== 'changes_requested' || !current.evidenceDigest ||
+            current.productionAccepted !== false) invalid('Unverified rework')
+        reworks++
+      }
+      if (!current.initial.ticketId || current.retry !== !!current.retryKind ||
+          (current.retry && (!current.runId || !current.reportId || !current.generation || current.state !== 'failed' ||
+            !team.audit?.some(a => a.action === (current.retryKind === 'rework' ? 'team_rework' : 'team_retry') &&
+              a.taskKey === task.taskKey && a.tickets[0] === current.ticketId))) ||
+          (current.generation !== null && current.generation !== generation) ||
+          current.baseCommit !== attempt.baseCommit || !isDeepStrictEqual(current.upstream, attempt.upstream) ||
+          retries > (policy?.maxRetries ?? 0) || reworks > (policy?.maxReworks ?? 0)) invalid('Invalid static attempt')
+    }
+    if (task.dependsOn!.some(key => team.tasks.find(t => t.taskKey === key)?.state !== 'succeeded')) invalid('Unmet dependency')
+    if (task.state === 'succeeded' && (policy?.requireGate0 || policy?.requireVerifier) &&
+        (!attempt.runId || !attempt.reportId || !attempt.generation || !attempt.evidenceDigest?.match(/^[a-f0-9]{64}$/) ||
+          (policy.requireGate0 && !attempt.gate0Passed) || (policy.requireVerifier &&
+            (!attempt.reviewRequestId || !attempt.productionAccepted || attempt.reviewVerdict !== 'passed')))) {
+      invalid('Missing verification')
     }
     if (team.baseCommit || attempt.baseCommit || attempt.upstream) {
       const parents = ancestors.get(task.taskKey)!
@@ -166,8 +216,7 @@ export const teamSchema = createTeamSchema.extend({
             return t.ticketId !== source?.ticketId || (source.baseCommit && t.baseCommit !== source.baseCommit)
           })) invalid('Invalid task baseline')
     }
-    tickets.add(attempt.ticketId!)
-    if (!isTerminal(attempt.state)) running.push(task as PlannedTask)
+    if (!task.waitReason && !isTerminal(attempt.state)) running.push(task as PlannedTask)
   }
   if (running.length === 2 && serialReason(running[0], running[1])) invalid('Unsafe concurrency')
   const result = team.integrationResult
@@ -178,7 +227,7 @@ export const teamSchema = createTeamSchema.extend({
     const checks = team.integration?.checks
     const { status, startedAt, endedAt, reason } = result
     if (!checks?.length || active || team.tasks.some(t => t.state !== 'succeeded' ||
-        (t.attempts[0]?.endedAt ?? Infinity) > startedAt)) invalid('Integration before task completion')
+        (t.attempts.at(-1)?.endedAt ?? Infinity) > startedAt)) invalid('Integration before task completion')
     if (startedAt > team.updatedAt || starts.length !== 1 || starts[0].reason !== result.id ||
         starts[0].actor !== 'foreman') invalid('Invalid integration claim')
     if (status === 'running') {
@@ -204,11 +253,14 @@ export const teamSchema = createTeamSchema.extend({
         }))) invalid('Invalid integration pass')
   }
   const dispatched = team.audit?.filter(entry => entry.action === 'team_dispatch') ?? []
-  if (tickets.size !== dispatched.length || dispatched.some(entry => {
-    const attempt = entry.taskKey && attempts.get(entry.taskKey)
-    return !attempt || entry.baseCommit !== attempt.baseCommit || !isDeepStrictEqual(entry.upstream, attempt.upstream) ||
-      entry.planDigest !== team.planDigest || entry.reason !== attempt.requestId ||
-      entry.tickets.length !== 1 || attempt.ticketId !== entry.tickets[0] || !tickets.delete(entry.tickets[0])
+  const reservations = new Map(team.tasks.flatMap(t => t.attempts.map(a => [a.requestId, { task: t, attempt: a }] as const)))
+  if (reservations.size !== dispatched.length || dispatched.some(entry => {
+    const claim = reservations.get(entry.reason)
+    if (!claim || claim.task.taskKey !== entry.taskKey) return true
+    reservations.delete(entry.reason)
+    const { attempt } = claim
+    return entry.baseCommit !== attempt.baseCommit || !isDeepStrictEqual(entry.upstream, attempt.upstream) ||
+      entry.planDigest !== team.planDigest || entry.tickets.length !== 1 || attempt.ticketId !== entry.tickets[0]
   })) invalid('Invalid dispatch history')
 })
 export type Team = z.output<typeof teamSchema>
