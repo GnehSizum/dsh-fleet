@@ -33,7 +33,7 @@
 - `/fleet/api/teams*` 与极简只读团队视图（状态、DAG、预算、冻结、集成、取消/审批），单票详情显示 teamId。
 - **多模型讨论室（`dsh-discussion-room`，2026-12-17 加入 M6；同日精简评审决定为独立插件/脚本，不进入 dsh-fleet 核心，默认关闭）**：宿主确定性主持人维护共享只读 transcript，按固定轮次调用 DS/Codex/Agy 并注入前轮发言形成多轮互见讨论；支持人类插话/终止、轮次与 token/墙钟硬上限、模型/身份/费用审计；Agy 保持单次受控 ACP、禁 Swarm/Teamwork，讨论室无仓库写权限、无 Fleet 派工/审批/合并权限；结论仅作建议，需宿主另行审批才能转为静态计划。详细规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
-**插件精简计划（2026-12-17 三方评审）**：见 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](reviews/AGY-2026-12-17-SIMPLIFY.md)。P0 已完成（`6fdbf5f`）：默认关闭自动 codex→agy fallback、单票 Gate 0 默认 Bubblewrap 只读隔离（显式 host 回退标记 `unisolated`）、M6 讨论室独立边界与文档口径收敛；P1 下一步处理团队单存储/遗留账本、重复逻辑与控制台瘦身。
+**插件精简计划（2026-12-17 三方评审）**：见 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](reviews/AGY-2026-12-17-SIMPLIFY.md)。P0 已完成（`6fdbf5f`）：默认关闭自动 codex→agy fallback、单票 Gate 0 默认 Bubblewrap 只读隔离（显式 host 回退标记 `unisolated`）、M6 讨论室独立边界与文档口径收敛；P1-A 已完成（`24ae95b`）：删除 L3 专用 DSH Reviewer 会话并折叠 Judge 可选路由、删除根目录六个重复 shim/类型并统一请求契约；P1-B 下一步处理团队单存储/v1 遗留账本，随后 P1-C 重复逻辑与巨石拆分。
 
 ### M7｜Gate 3、治理与维护债（M5/M6 指标达标后按需启动）
 

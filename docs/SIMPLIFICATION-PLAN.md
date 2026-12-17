@@ -18,15 +18,11 @@
 - 冻结新核心功能，清理文档口径/兼容基线（README、VERIFIER、示例配置、CHANGELOG 与工具数量/状态口径）；M5 冻结协议 hash 和历史结果保持不变。
 - 合并后 `pnpm check` 1127 passed，4 skipped。
 
-## P1（下一步）：收敛存储与重复逻辑
+## P1（进行中）：收敛存储与重复逻辑
 
-
-
-## P1：收敛存储与重复逻辑
-
-- 团队状态迁入 SQLite 单库事务（或先冻结 v1/明确单一写入方，长期维护则迁移）；移除 `ledger.json` 主写、`.writer.lock`、`bindings.json` 双写及 v1 遗留写入 API。
-- 统一单票/团队证据绑定、范围/反作弊、用量下限与工具/HTTP 输入契约；删除根目录重复 shim/类型，拆分 `runtime.ts`/`scheduler.ts`/`db.ts` 但保持事务边界。
-- 澄清 L2 Judge / L3 Reviewer / Gate 1 Verifier 职责：删除 L3 专用 DSH 会话 glue，折叠为 Judge 可选路由；Verifier 独立保留。
+- **P1-A（已完成 2026-12-17，提交 `24ae95b`）**：删除 `src/app/reviewer.ts` 的 L3 专用 DSH 会话 glue（fleet-reviewer 会话、review dir、archive/restrict/消息流解析），L3 升级复核折叠进 Judge 的无工具单轮第二模型路由（默认继承 L2，可独立覆盖；保留取消/超时/不可用/无效响应/过期 revision 拒绝与审计）；删除根目录六个重复 shim/类型（`judge-settings`/`model-settings`/`prompt-settings`/`quota`/`health`/`ticket-input`），收敛到 `src/contracts.ts` 与 `src/app/requests.ts`；解除 tools 与 HTTP 相互依赖并统一请求边界校验。最终 `pnpm check` 1135 passed / 4 skipped，M5 冻结 hash 不变。
+- **P1-B（下一步）**：团队状态迁入 SQLite 单库事务（或先冻结 v1/明确单一写入方，长期维护则迁移）；移除 `ledger.json` 主写、`.writer.lock`、`bindings.json` 双写及 v1 遗留写入 API。
+- **P1-C（后续）**：统一单票/团队证据绑定、范围/反作弊、用量下限等重复逻辑；拆分 `runtime.ts`/`scheduler.ts`/`db.ts` 但保持事务边界。
 
 ## P2：控制台瘦身与宿主关注点归位
 
