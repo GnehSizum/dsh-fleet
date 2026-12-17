@@ -47,7 +47,7 @@ export function teamReport(team: Team, store: TicketStore) {
       if (!cost) missingAttempts++
       return {
         ...attempt, ticketId, reportId, worktree: ticket?.cwd ?? null, branch: ticket?.branch ?? null,
-        baseCommit: ticket?.baseCommit ?? null,
+        baseCommit: attempt.baseCommit ?? ticket?.baseCommit ?? null, upstream: attempt.upstream ?? null,
         review: review && { reviewer: review.reviewer, verdict: review.verdict, createdAt: review.createdAt,
           reportId, runId: review.runId, generation: review.generation, degraded: review.degraded },
         reviewVerdict: review?.verdict ?? attempt.reviewVerdict,
@@ -60,12 +60,14 @@ export function teamReport(team: Team, store: TicketStore) {
     missing += missingAttempts
     const last = attempts.at(-1)
     const tree = last?.ticketId ? recordedTree(store, last.ticketId) : null
+    const failure = task.baselineConflicts && team.audit?.find(e => e.action === 'baseline_failed' && e.taskKey === task.taskKey)
     const durations = attempts.flatMap(a => a.elapsedMs ?? [])
     return {
       taskKey: task.taskKey, title: task.title, state: task.state, ownedPaths: task.ownedPaths,
-      executor: task.executor, dependsOn: task.dependsOn, mode: task.mode, model: task.model, effort: task.effort,
+      executor: task.executor, dependsOn: task.dependsOn ?? null, mode: task.mode, model: task.model, effort: task.effort,
       budgetTokens: task.budgetTokens, frozenReason: task.frozenReason ?? null, ticketId: last?.ticketId ?? null,
-      worktree: last?.worktree ?? null, branch: last?.branch ?? null, baseCommit: tree?.baseCommit ?? last?.baseCommit ?? null,
+      worktree: last?.worktree ?? null, branch: last?.branch ?? null, baseCommit: last?.baseCommit ?? tree?.baseCommit ?? null,
+      upstream: last?.upstream ?? failure?.upstream ?? null, baselineConflicts: task.baselineConflicts ?? null,
       head: tree?.head ?? null, files: tree?.files ?? null, diffstat: tree?.diffstat ?? null,
       reportId: last?.reportId ?? null, review: last?.review ?? null, reviewVerdict: last?.reviewVerdict ?? null,
       evidenceDigest: last?.evidenceDigest ?? null, productionAccepted: last?.productionAccepted ?? null,
@@ -84,11 +86,13 @@ export function teamReport(team: Team, store: TicketStore) {
   const result = team.integrationResult
   const report = {
     status: 200, teamId: team.teamId, schemaVersion: team.schemaVersion, state: team.state, repo: team.repo,
-    approval: team.approval ?? null, planDigest: team.planDigest ?? null, maxConcurrency: team.maxConcurrency ?? null,
+    baseCommit: team.baseCommit ?? null, approval: team.approval ?? null, planDigest: team.planDigest ?? null,
+    maxConcurrency: team.maxConcurrency ?? null,
     totalBudgetTokens: team.totalBudgetTokens ?? null, integrationPlan: team.integration ?? null,
     foreman: summary.foreman ?? null, frozen: summary.frozen, stopReason: team.stopReason ?? null,
     cancelledByHost: !!team.cancelledByHost, serialFallbacks: summary.serialFallbacks ?? 0, peakConcurrency,
-    integration: summary.integration ?? { status: 'skipped', reason: 'not_configured' },
+    integration: result ? { ...result, dependencyPaths: result.dependencyPaths ?? null }
+      : summary.integration ?? { status: 'skipped', reason: 'not_configured' },
     startedAt: team.createdAt, endedAt, elapsedMs: Math.max(0, (endedAt ?? Date.now()) - team.createdAt),
     integrationMs: result?.endedAt ? result.endedAt - result.startedAt : null,
     partialFailure: summary.partialFailure, tasks, cost: costs(events, missing),

@@ -13,20 +13,22 @@ const exec = promisify(execFile)
 const maxPatch = 64 * 1024
 const maxRead = 8 * 1024 * 1024
 const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--ignore-submodules=dirty']
-const sensitive = /(^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.git|credentials(?:\.json)?|id_(?:rsa|ed25519)|[^/]*\.(?:pem|key|p12|pfx))(?:\/|$)/i
+const sensitive = /(^|\/)(?:\.env(?:\..*)?|\.npmrc|\.pypirc|\.netrc|\.ssh|\.aws|\.gnupg|\.kube|\.git(?:-credentials)?|credentials(?:\.json)?|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]*\.(?:pem|key|p12|pfx))(?:\/|$)/i
 
 // No inherited Git overrides, optional index writes, lazy fetches, hooks or external diff helpers.
-async function gitBytes(cwd: string, args: string[], signal?: AbortSignal, input?: string) {
+export async function gitBytes(cwd: string, args: string[], signal?: AbortSignal, input?: string | Buffer, index?: string) {
   try {
     const command = exec('git', [
       '--no-pager', '--no-replace-objects', '--literal-pathspecs',
+      // Repository settings must not hide mode changes or disguise a replaced link.
+      '-c', 'core.fileMode=true', '-c', 'core.symlinks=true',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'diff.autoRefreshIndex=false', ...args,
     ], {
       cwd, signal, timeout: 15_000, maxBuffer: maxRead, encoding: 'buffer',
       env: { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
-        GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
+        GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_INDEX_FILE: index },
     })
-    if (input) command.child.stdin!.on('error', () => command.child.kill()).end(input)
+    if (input !== undefined) command.child.stdin!.on('error', () => command.child.kill()).end(input)
     return (await command).stdout
   } catch (error) {
     signal?.throwIfAborted()

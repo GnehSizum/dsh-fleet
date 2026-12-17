@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -562,6 +562,12 @@ it.each([1, 2])('integrates the same DAG once with maxConcurrency=%i and reports
   expect(await report()).toMatchObject({ state: 'running', integration: { status: 'pending' } })
   const listing = await git(repo, ['worktree', 'list', '--porcelain'])
   const { spec: last } = workers.get('join')!
+  expect(await git(last.cwd, ['status', '--porcelain'])).toBe('')
+  for (const [path, value] of Object.entries({ 'a/mod': 'committed', 'a/staged': 'staged', 'b/new': 'untracked', 'b/changed': 'unstaged' })) {
+    expect(await readFile(join(last.cwd, path), 'utf8')).toBe(value + '\n')
+  }
+  expect(existsSync(join(last.cwd, 'b/delete'))).toBe(false)
+  expect(await git(repo, ['rev-parse', 'HEAD'])).toBe(baseCommit + '\n')
   await writeFile(join(last.cwd, 'out'), 'joined\n')
   last.onEvent({ type: 'usage', totalTokens: 5 })
   ready('join')
@@ -661,6 +667,15 @@ it.each(['path_conflict', 'shared_config_conflict', 'base_mismatch', 'unsafe_or_
     }
     ready('first')
     await launched('first', 'second')
+    if (reason === 'base_mismatch') {
+      // Moving HEAD no longer changes a frozen root. Inject mismatched evidence instead.
+      const base = (await git(repo, ['rev-parse', 'HEAD'])).trim()
+      expect(store.getTicket(workers.get('second')!.spec.ticketId)!.baseCommit).not.toBe(base)
+      const db = new DatabaseSync(join(dir, 'fleet.sqlite'))
+      db.prepare("UPDATE audit SET detail = json_set(detail, '$.baseCommit', ?) WHERE ticket_id = ? AND action = 'team_tree'")
+        .run(base, first.ticketId)
+      db.close()
+    }
     if (reason === 'unsafe_or_changed_tree') {
       await unlink(join(first.cwd, path))
       await symlink(join(repo, 'README.md'), join(first.cwd, path))
@@ -768,4 +783,329 @@ it('marks partially measured run_usage groups and separates the budget lower bou
     total: { totalTokens: 6, unknownUsage: 2 },
     stages: { builder: { unknownUsage: 1 }, notification: { unknownUsage: 1 }, verifier: null },
   } })
+})
+
+it('passes a transitive same-file baseline through recovery and integrates only each task’s delta', async () => {
+  await writeFile(join(repo, 'check.cjs'), `
+    const fs = require('node:fs')
+    const assert = require('node:assert/strict')
+    assert.equal(fs.readFileSync('README.md', 'utf8'), 'ABC')
+    assert.equal(require('./mod.cjs'), 42)
+    assert.ok(fs.statSync('mod.cjs').mode & 0o100)
+  `)
+  const root = await commit(repo)
+  await writeFile(join(repo, 'README.md'), 'host edits')
+  await git(repo, ['add', 'README.md'])
+  await start({ ...plan(task('c', ['README.md'], ['b']), task('b', ['README.md'], ['a']),
+    task('a', ['README.md', 'mod.cjs'])), integration })
+  await launched('a')
+  const a = workers.get('a')!.spec
+  await writeFile(join(a.cwd, 'README.md'), 'A')
+  await writeFile(join(a.cwd, 'mod.cjs'), 'module.exports = 42')
+  await chmod(join(a.cwd, 'mod.cjs'), 0o755)
+  ready('a')
+  await launched('a', 'b')
+  const b = workers.get('b')!.spec
+  const bBase = (await git(b.cwd, ['rev-parse', 'HEAD'])).trim()
+  expect(bBase).not.toBe(root)
+  expect(await git(b.cwd, ['rev-parse', 'HEAD^'])).toBe(root + '\n')
+  expect(await readFile(join(b.cwd, 'README.md'), 'utf8')).toBe('A')
+  expect((await stat(join(b.cwd, 'mod.cjs'))).mode & 0o100).toBeTruthy()
+  await writeFile(join(b.cwd, 'README.md'), 'AB')
+  await git(b.cwd, ['add', 'README.md'])
+  // Crash window after the second SQLite result and before ledger reconciliation.
+  await fleet.teams!.close()
+  ready('b')
+  await vi.waitFor(() => expect(store.getTicket(b.ticketId)?.state).toBe('ready'), { timeout: 3000 })
+  expect((await snapshot()).tasks[1].attempts[0]).toMatchObject({ baseCommit: bBase, upstream: [{ taskKey: 'a' }] })
+  await close()
+  await mount()
+  await launched('a', 'b', 'c')
+  const c = workers.get('c')!.spec
+  expect(await readFile(join(c.cwd, 'README.md'), 'utf8')).toBe('AB')
+  expect(await readFile(join(c.cwd, 'mod.cjs'), 'utf8')).toBe('module.exports = 42')
+  expect(await call('fleet_evidence', { ticketId: b.ticketId })).toMatchObject({
+    baseCommit: bBase, files: ['README.md'], patch: expect.stringContaining('-A'),
+  })
+  await writeFile(join(c.cwd, 'README.md'), 'ABC')
+  ready('c')
+  if (!sandboxInstalled) return expectIsolationFailure()
+  expect(await wait()).toMatchObject({ state: 'succeeded' })
+  expect(await report()).toMatchObject({ baseCommit: root,
+    tasks: [{ upstream: [{ taskKey: 'a' }, { taskKey: 'b', baseCommit: bBase }] },
+      { baseCommit: bBase, files: ['README.md'] }, { baseCommit: root, upstream: [] }],
+    integration: { baseCommit: root, tasks: [{ taskKey: 'a' }, { taskKey: 'b' }, { taskKey: 'c' }] },
+  })
+  expect(JSON.parse(store.teamBinding(b.ticketId)!)).toMatchObject({ baseCommit: bBase, upstream: [{ taskKey: 'a' }] })
+  expect(await git(repo, ['rev-parse', 'HEAD'])).toBe(root + '\n')
+  expect(await git(repo, ['status', '--porcelain'])).toBe('M  README.md\n')
+  expect(await readFile(join(repo, 'README.md'), 'utf8')).toBe('host edits')
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(3)
+  await cleaned()
+}, 15000)
+
+it.each(['path_conflict', 'drift', 'hidden'])('refuses to dispatch a join after %s', async cause => {
+  const path = cause === 'path_conflict' ? 'a' : 'b'
+  await start({ ...plan(task('a'), task('b', [path]), task('join', ['out'], ['a', 'b'])), integration, maxConcurrency: 1 })
+  await launched('a')
+  const a = workers.get('a')!.spec
+  await writeFile(join(a.cwd, 'a'), 'one')
+  ready('a')
+  await launched('a', 'b')
+  if (cause === 'drift') await writeFile(join(a.cwd, 'a'), 'changed after completion')
+  if (cause === 'hidden') await git(a.cwd, ['update-index', '--skip-worktree', 'README.md'])
+  await writeFile(join(workers.get('b')!.spec.cwd, path), 'two')
+  ready('b')
+  const reason = cause === 'path_conflict' ? cause : 'unsafe_or_changed_tree'
+  expect(await wait()).toMatchObject({ state: 'failed', summary: { stopReason: 'baseline_' + reason } })
+  expect((await snapshot()).tasks[2]).toMatchObject({ state: 'failed', attempts: [], baselineConflicts: [{ reason }] })
+  expect(store.listAudit(a.ticketId, 100)).toContainEqual(expect.objectContaining({ action: 'baseline_failed' }))
+  expect(store.listTickets()).toHaveLength(2)
+  expect(workers.has('join')).toBe(false)
+  await cleaned()
+})
+
+it.each([true, false])('mounts only declared dependencies read-only and isolates writable caches (declared=%s)', async declared => {
+  await writeFile(join(repo, '.gitignore'), 'node_modules/\n')
+  await writeFile(join(repo, 'check.cjs'), `
+    const fs = require('node:fs')
+    const assert = require('node:assert/strict')
+    assert.equal(process.cwd(), '/work')
+    assert.equal(require('fixture'), 42)
+    for (const target of ['node_modules/fixture/index.js', 'README.md', 'node_modules/new', 'new']) {
+      assert.throws(() => fs.writeFileSync(target, 'unexpected'), { code: 'EROFS' })
+    }
+    const names = ['TMPDIR', 'XDG_CACHE_HOME', 'npm_config_cache', 'YARN_CACHE_FOLDER', 'PIP_CACHE_DIR']
+    const dirs = names.map(k => process.env[k])
+    assert.equal(new Set(dirs).size, names.length)
+    for (const dir of dirs) {
+      assert.ok(dir.startsWith('/tmp/'))
+      fs.writeFileSync(dir + '/test', 'ok', { flag: 'wx' })
+    }
+    console.log('isolated', ${JSON.stringify(join(repo, 'node_modules'))})
+  `)
+  await commit(repo)
+  await mkdir(join(repo, 'node_modules/fixture'), { recursive: true })
+  const dep = join(repo, 'node_modules/fixture/index.js')
+  await writeFile(dep, 'module.exports = 42')
+  const dependencyPaths = declared ? ['node_modules'] : []
+  const checks = [...integration.checks, { ...integration.checks[0], id: 'again', command: 'node --version' }]
+  expect(await start({ ...plan(task('a')), integration: { checks, ...(declared && { dependencyPaths }) } }))
+    .toMatchObject({ status: 200 })
+  await launched('a')
+  expect(existsSync(join(workers.get('a')!.spec.cwd, 'node_modules'))).toBe(false)
+  ready('a')
+  if (!sandboxInstalled) return expectIsolationFailure()
+  expect(await wait()).toMatchObject({ state: declared ? 'succeeded' : 'failed' })
+  const result = await report()
+  expect(result).toMatchObject({ integration: { dependencyPaths, checks: [
+    { status: declared ? 'passed' : 'failed', output: expect.stringContaining(declared ? 'isolated' : 'Cannot find module') },
+    { status: 'passed' },
+  ] } })
+  expect(JSON.stringify(result)).not.toContain(join(repo, 'node_modules'))
+  expect(await readFile(ledgerPath(), 'utf8')).not.toContain(join(repo, 'node_modules'))
+  if (declared) expect(result).toMatchObject({ integration: { checks: [
+    { output: expect.stringContaining('/work/node_modules') }, { status: 'passed' },
+  ] } })
+  expect(await readFile(dep, 'utf8')).toBe('module.exports = 42')
+  expect(await git(repo, ['status', '--porcelain'])).toBe('')
+  await cleaned()
+})
+
+it('rejects unsafe or missing layers at approval, and rechecks approved paths before use', async () => {
+  const deps = join(repo, 'deps')
+  await mkdir(deps)
+  await symlink(dir, join(repo, 'escape'))
+  const withDeps = (...dependencyPaths: string[]) => ({ ...plan(task('a')), integration: { ...integration, dependencyPaths } })
+  for (const path of ['.', 'deps/..', '/abs', 'bad\npath', 'deps/.git', '.git', '.aws', 'deps/.env', 'escape', 'missing', 'README.md']) {
+    expect(await start(withDeps(path))).toMatchObject({ status: 400 })
+  }
+  expect(await start(withDeps('deps', 'deps'))).toMatchObject({ status: 400 })
+  await symlink('../../', join(deps, 'nested'))
+  expect(await start(withDeps('deps'))).toMatchObject({ status: 400 })
+  await unlink(join(deps, 'nested'))
+  expect(await start(withDeps('deps'))).toMatchObject({ status: 200 })
+  await launched('a')
+  const frozen = await snapshot()
+  frozen.integration!.dependencyPaths = []
+  expect(planDigest(frozen)).not.toBe(frozen.planDigest)
+  await rename(deps, deps + '-old')
+  await symlink(dir, deps)
+  ready('a')
+  expect(await wait()).toMatchObject({ state: 'failed', summary: {
+    integration: { checks: [], conflicts: [{ reason: 'unsafe_dependency' }] },
+  } })
+  await cleaned()
+})
+
+it('never shadows tracked files with a dependency mount', async () => {
+  await mkdir(join(repo, 'deps'))
+  await writeFile(join(repo, 'deps/tracked'), 'tracked')
+  await commit(repo)
+  await start({ ...plan(task('a')), integration: { ...integration, dependencyPaths: ['deps'] } })
+  await launched('a')
+  ready('a')
+  expect(await wait()).toMatchObject({ state: 'failed', summary: {
+    integration: { checks: [], conflicts: [{ reason: 'dependency_conflict', path: 'deps' }] },
+  } })
+  await cleaned()
+})
+
+async function withGitlink() {
+  const hash = (await git(repo, ['rev-parse', 'HEAD'])).trim()
+  await mkdir(join(repo, 'src'))
+  await symlink('../README.md', join(repo, 'src/link'))
+  await writeFile(join(repo, 'check.cjs'), `
+    const fs = require('node:fs')
+    const assert = require('node:assert/strict')
+    assert.ok(fs.lstatSync('src/link').isSymbolicLink())
+    assert.equal(fs.readFileSync('src/link', 'utf8'), 'updated')
+    assert.ok(!fs.existsSync('vendor') || fs.readdirSync('vendor').length === 0)
+  `)
+  await git(repo, ['add', '-A'])
+  await git(repo, ['update-index', '--add', '--cacheinfo', '160000,' + hash + ',vendor'])
+  await git(repo, ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', '-c', 'user.name=Fleet Test',
+    '-c', 'user.email=fleet-test@example.invalid', 'commit', '-m', 'gitlink fixture'])
+}
+
+it('preserves safe relative base links and uninitialized gitlinks through dispatch and integration', async () => {
+  await withGitlink()
+  await start({ ...plan(task('a', ['README.md']), task('b', ['b'], ['a'])), integration })
+  await launched('a')
+  await writeFile(join(workers.get('a')!.spec.cwd, 'README.md'), 'updated')
+  ready('a')
+  await launched('a', 'b')
+  const { cwd } = workers.get('b')!.spec
+  expect(await readFile(join(cwd, 'src/link'), 'utf8')).toBe('updated')
+  expect(await readdir(join(cwd, 'vendor'))).toEqual([])
+  ready('b')
+  if (!sandboxInstalled) return expectIsolationFailure()
+  expect(await wait()).toMatchObject({ state: 'succeeded' })
+  await cleaned()
+})
+
+it.each(['delete', 'rewrite', 'replace', 'dirty gitlink', 'removed gitlink', 'sensitive', 'new link'])(
+  'blocks downstream dispatch on unsafe task changes (%s)', async cause => {
+    await withGitlink()
+    await start({ ...plan(task('a', []), task('b', ['b'], ['a'])), integration })
+    await launched('a')
+    const { cwd } = workers.get('a')!.spec
+    const link = join(cwd, 'src/link')
+    if (cause === 'dirty gitlink') await writeFile(join(cwd, 'vendor/local'), 'not part of the base')
+    else if (cause === 'removed gitlink') await rm(join(cwd, 'vendor'), { recursive: true })
+    else if (cause === 'sensitive') await writeFile(join(cwd, '.env'), 'fixture')
+    else if (cause === 'new link') await symlink('README.md', join(cwd, 'other'))
+    else {
+      await unlink(link)
+      if (cause === 'rewrite') await symlink('../check.cjs', link)
+      if (cause === 'replace') await writeFile(link, 'not a link')
+    }
+    ready('a')
+    expect(await wait()).toMatchObject({ state: 'failed', summary: { integration: { status: 'skipped' } } })
+    expect(store.listTickets()).toHaveLength(1)
+    await cleaned()
+  })
+
+it.each(['absolute', 'escape', 'chain'])('rejects an unsafe %s link when composing a dependency base', async cause => {
+  await mkdir(join(repo, 'src'))
+  if (cause === 'chain') await symlink('..', join(repo, 'src/up'))
+  await symlink(cause === 'absolute' ? join(repo, 'README.md') : cause === 'chain' ? 'up/../outside' : '../../outside',
+    join(repo, 'src/link'))
+  await commit(repo)
+  await start(plan(task('a'), task('b', ['b'], ['a'])))
+  await launched('a')
+  ready('a')
+  expect(await wait()).toMatchObject({ state: 'failed', summary: { stopReason: 'baseline_unsupported_base_entry' } })
+  expect(store.listTickets()).toHaveLength(1)
+  await cleaned()
+})
+
+it('checks upstream fingerprints again before starting a previously queued worker', async () => {
+  await start(plan(task('a'), task('b', ['b'], ['a'])))
+  await launched('a')
+  fleet.control({ paused: true })
+  const { cwd } = workers.get('a')!.spec
+  await writeFile(join(cwd, 'a'), 'approved')
+  ready('a')
+  await vi.waitFor(() => expect(store.listTickets()).toHaveLength(2), { timeout: 3000 })
+  const reserved = store.listTickets().find(t => t.title === 'b')!
+  await writeFile(join(cwd, 'a'), 'drift')
+  fleet.control({ paused: false })
+  expect(await wait()).toMatchObject({ state: 'failed' })
+  expect(store.listAudit(reserved.id, 100)).toContainEqual(expect.objectContaining({ action: 'baseline_failed' }))
+  expect(workers.has('b')).toBe(false)
+  await cleaned()
+})
+
+it('combines independent workers in frozen order even when the second finishes first', async () => {
+  await writeFile(join(repo, 'check.cjs'), `
+    const fs = require('node:fs')
+    require('node:assert/strict').equal(fs.readFileSync('x', 'utf8') + fs.readFileSync('y', 'utf8'), 'xy')
+  `)
+  const root = await commit(repo)
+  await start({ ...plan(task('x'), task('y')), integration })
+  await launched('x', 'y')
+  for (const key of ['y', 'x']) {
+    await writeFile(join(workers.get(key)!.spec.cwd, key), key)
+    ready(key)
+    if (key === 'y') await vi.waitFor(async () => expect((await snapshot()).tasks[1].state).toBe('succeeded'), { timeout: 3000 })
+  }
+  if (!sandboxInstalled) return expectIsolationFailure()
+  expect(await wait()).toMatchObject({ state: 'succeeded', summary: { integration: {
+    files: ['x', 'y'], tasks: [{ taskKey: 'x', baseCommit: root }, { taskKey: 'y', baseCommit: root }],
+  } } })
+  expect(peak).toBe(2)
+  await cleaned()
+})
+
+it('propagates executable-only changes even when Git is configured to ignore file modes', async () => {
+  await git(repo, ['config', 'core.filemode', 'false'])
+  await start(plan(task('a', ['README.md']), task('b', ['b'], ['a'])))
+  await launched('a')
+  await chmod(join(workers.get('a')!.spec.cwd, 'README.md'), 0o755)
+  ready('a')
+  await launched('a', 'b')
+  expect((await stat(join(workers.get('b')!.spec.cwd, 'README.md'))).mode & 0o100).toBeTruthy()
+  ready('b')
+  expect(await wait()).toMatchObject({ state: 'succeeded' })
+})
+
+it('loads an earlier v2 terminal ledger without synthesizing provenance or replaying work', async () => {
+  await start(plan(task('a')))
+  await launched('a')
+  ready('a')
+  expect(await wait()).toMatchObject({ state: 'succeeded' })
+  await close()
+  const legacy = JSON.parse(await readFile(ledgerPath(), 'utf8'))
+  delete legacy.baseCommit
+  delete legacy.tasks[0].attempts[0].baseCommit
+  delete legacy.tasks[0].attempts[0].upstream
+  legacy.planDigest = planDigest(legacy)
+  for (const entry of legacy.audit) {
+    delete entry.baseCommit
+    delete entry.upstream
+    if (entry.planDigest) entry.planDigest = legacy.planDigest
+  }
+  await writeFile(ledgerPath(), JSON.stringify(legacy))
+  await mount()
+  expect(await report()).toMatchObject({ baseCommit: null, state: 'succeeded', tasks: [
+    { upstream: null, attempts: [{ upstream: null }], baselineConflicts: null },
+  ] })
+  expect(CodexAdapter.prototype.start).toHaveBeenCalledOnce()
+})
+
+it('does not launch against checkout transformations that change the proven upstream bytes', async () => {
+  await writeFile(join(repo, '.gitattributes'), 'a text eol=crlf\n')
+  await commit(repo)
+  await start(plan(task('a'), task('b', ['b'], ['a'])))
+  await launched('a')
+  await writeFile(join(workers.get('a')!.spec.cwd, 'a'), 'raw LF\n')
+  ready('a')
+  expect(await wait()).toMatchObject({ state: 'failed' })
+  expect(workers.has('b')).toBe(false)
+  const ticket = store.listTickets().find(t => t.title === 'b')!
+  expect(store.listAudit(ticket.id, 100)).toContainEqual(expect.objectContaining({
+    action: 'baseline_failed', detail: 'checkout_mismatch',
+  }))
+  await cleaned()
 })

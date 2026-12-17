@@ -9,7 +9,9 @@ import { checksSchema } from '../app/review.ts'
 import { allowedCommand, totalTimeoutMs } from '../app/verification.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { normalizeOwnedPath, ownedPathSchema, pathLeaseDetails, pathsConflict, repositoryRoot } from '../worktree/path-leases.ts'
+import { dependencyPaths, validateDependencies } from './dependencies.ts'
 
+export const oid = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 export const text = z.string().refine(value => !!value.trim() && redact(value) === value)
 export const id = text.max(128).refine(value => value.trim() === value)
 export const teamIdSchema = id.regex(/^[a-zA-Z0-9_-]+$/)
@@ -28,6 +30,7 @@ export const planFields = z.strictObject({
   totalBudgetTokens: z.int().positive(),
   integration: z.strictObject({
     checks: checksSchema.refine(checks => checks.every(c => c.expectedExitCode >= 0 && c.expectedExitCode <= 255)),
+    dependencyPaths: dependencyPaths.optional(),
     timeoutMs: z.int().positive().max(totalTimeoutMs).optional(),
   }).optional(),
 })
@@ -52,38 +55,44 @@ export type RequestedTask = z.output<typeof requested>
 // Project only approved fields, in schema order. Mutable attempt data never enters the hash.
 const frozenTask = z.object({ ...taskSpecSchema.shape, ...frozenFields.shape, executor })
 const frozenPlan = z.object({
-  ...createTeamSchema.shape, ...planFields.shape, initiatorSession: id, tasks: z.array(frozenTask).nonempty(),
+  ...createTeamSchema.shape, ...planFields.shape, baseCommit: oid.optional(), initiatorSession: id, tasks: z.array(frozenTask).nonempty(),
 })
 export type Plan = z.output<typeof frozenPlan>
 export type PlannedTask = Plan['tasks'][number]
 
+// Each wave is sorted by the frozen plan, independent of completion order.
+export function topology<T extends { taskKey: string; dependsOn: string[] }>(tasks: T[]) {
+  const ancestors = new Map<string, Set<string>>()
+  const ordered: T[] = []
+  while (ordered.length < tasks.length) {
+    const wave = tasks.filter(t => !ancestors.has(t.taskKey) && t.dependsOn.every(key => ancestors.has(key)))
+    if (!wave.length) throw new Error('Cyclic dependencies')
+    for (const task of wave) {
+      const keys = new Set(task.dependsOn)
+      for (const key of task.dependsOn) for (const parent of ancestors.get(key)!) keys.add(parent)
+      ancestors.set(task.taskKey, keys)
+      ordered.push(task)
+    }
+  }
+  return { ordered, ancestors }
+}
+
 function validateDag(tasks: PlannedTask[]) {
-  const remaining = new Map<string, number>()
-  const children = new Map<string, string[]>()
+  const keys = new Set<string>()
   for (const task of tasks) {
-    if (remaining.has(task.taskKey)) throw new Error('Duplicate taskKey')
+    if (keys.has(task.taskKey)) throw new Error('Duplicate taskKey')
     if (task.mode === 'plan' && task.executor !== 'codex') throw new Error('Plan mode requires Codex')
     if (!isDeepStrictEqual(task.context.ownedPaths, task.ownedPaths) ||
         task.ownedPaths.some(path => normalizeOwnedPath(path) !== path)) throw new Error('Invalid frozen ownedPaths')
-    remaining.set(task.taskKey, task.dependsOn.length)
-    children.set(task.taskKey, [])
+    keys.add(task.taskKey)
   }
   for (const { taskKey, dependsOn } of tasks) {
     if (new Set(dependsOn).size !== dependsOn.length) throw new Error('Duplicate dependency')
     for (const key of dependsOn) {
-      if (key === taskKey || !children.has(key)) throw new Error('Invalid dependency')
-      children.get(key)!.push(taskKey)
+      if (key === taskKey || !keys.has(key)) throw new Error('Invalid dependency')
     }
   }
-  const ready = tasks.filter(task => !task.dependsOn.length).map(task => task.taskKey)
-  for (const key of ready) {
-    for (const child of children.get(key)!) {
-      const count = remaining.get(child)! - 1
-      remaining.set(child, count)
-      if (!count) ready.push(child)
-    }
-  }
-  if (ready.length !== tasks.length) throw new Error('Cyclic dependencies')
+  topology(tasks)
 }
 
 export function planDigest(value: unknown) {
@@ -92,8 +101,9 @@ export function planDigest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(plan)).digest('hex')
 }
 
-export function freezePlan(input: PlanInput, initiatorSession: string, limit: number,
-  resolve: (task: RequestedTask) => Pick<PlannedTask, 'model' | 'effort'>, verification: DeploymentConfig['verification']) {
+export async function freezePlan(input: PlanInput, initiatorSession: string, limit: number,
+  resolve: (task: RequestedTask) => Pick<PlannedTask, 'model' | 'effort'>, verification: DeploymentConfig['verification'],
+  resolveBase: (repo: string) => Promise<string>) {
   const parsed = planSchema.parse(input)
   if (parsed.maxConcurrency > limit) throw new Error('Team maxConcurrency exceeded')
   const { integration } = parsed
@@ -112,7 +122,9 @@ export function freezePlan(input: PlanInput, initiatorSession: string, limit: nu
     const { paths: leasePaths, resolvedPaths } = pathLeaseDetails(repo, ownedPaths)
     return { ...task, ...resolve(task), ownedPaths, context, leasePaths, resolvedPaths }
   })
-  const plan = frozenPlan.parse({ ...parsed, repo, tasks, initiatorSession })
+  await validateDependencies(repo, integration?.dependencyPaths ?? [])
+  const baseCommit = await resolveBase(repo)
+  const plan = frozenPlan.parse({ ...parsed, repo, baseCommit, tasks, initiatorSession })
   return { ...plan, planDigest: planDigest(plan) }
 }
 

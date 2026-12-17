@@ -39,7 +39,8 @@ export function ticketState(ticket: Ticket, run?: ExecutionRun) {
 }
 
 export function bindingFor(team: Team, task: Task, attempt: Attempt) {
-  return { teamId: team.teamId, taskKey: task.taskKey, requestId: attempt.requestId, planDigest: team.planDigest! }
+  return { teamId: team.teamId, taskKey: task.taskKey, requestId: attempt.requestId, planDigest: team.planDigest!,
+    baseCommit: attempt.baseCommit, upstream: attempt.upstream }
 }
 
 export class TeamCoordinator extends TeamService {
@@ -47,7 +48,7 @@ export class TeamCoordinator extends TeamService {
 
   constructor(config: DeploymentConfig, protected readonly store: TicketStore, protected readonly scheduler: Scheduler) {
     super(config)
-    this.worktrees = new WorktreeManager(config.stateDir)
+    this.worktrees = new WorktreeManager(config.stateDir, config.baseRef)
   }
 
   private ticketId(attempt: Attempt) {
@@ -87,6 +88,7 @@ export class TeamCoordinator extends TeamService {
       const location = this.worktrees.location({ ticketId: ticket.id, slug: task.title })
       if (ticket.cwd !== location.dir || ticket.branch !== location.branch ||
           (attempt.state === 'succeeded' && ticketState(ticket, run) !== 'succeeded') ||
+          (attempt.baseCommit && ticket.baseCommit && attempt.baseCommit !== ticket.baseCommit) ||
           this.store.teamBinding(ticket.id) !== JSON.stringify(bindingFor(team, task, attempt)) ||
           ticket.repo !== team.repo || ticket.kind !== task.executor || ticket.fallbackFrom || ticket.modelKind ||
           ticket.title !== task.title || ticket.brief !== task.brief || ticket.mode !== task.mode ||

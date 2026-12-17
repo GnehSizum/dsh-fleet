@@ -3,10 +3,11 @@ import type { Scheduler } from '../app/scheduler.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { frozenExpiry, type TeamBinding, type Ticket, type TicketStore } from '../store/db.ts'
 import { pathsConflict } from '../worktree/path-leases.ts'
+import { prepareBaseline } from './composition.ts'
 import { bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
 import { beginIntegration, integrate, removeSnapshot, snapshotPath, type Integration } from './integration.ts'
 import { freezePlan, pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
-import { isStatic, isTerminal, type StaticTeam, type Team } from './state.ts'
+import { isStatic, isTerminal, type StaticTask, type StaticTeam, type Team } from './state.ts'
 
 interface Host {
   resolve(task: RequestedTask, session: string): Pick<PlannedTask, 'model' | 'effort'>
@@ -27,6 +28,7 @@ type Fault = { reason: string; taskKey?: string }
 
 export class Foreman extends TeamCoordinator {
   private readonly watches = new Map<string, Watch>()
+  private readonly shutdown = new AbortController()
   private closed = false
   private recovered = false
 
@@ -40,13 +42,14 @@ export class Foreman extends TeamCoordinator {
 
   async start(input: PlanInput, session: string) {
     if (!this.available) throw new Error('Foreman unavailable')
-    const plan = freezePlan(input, session, this.maxConcurrency, task => this.host.resolve(task, session), this.config.verification)
-    const { teamId, planDigest, approval } = plan
+    const plan = await freezePlan(input, session, this.maxConcurrency, task => this.host.resolve(task, session),
+      this.config.verification, repo => this.worktrees.resolveBase(repo, this.shutdown.signal))
+    const { teamId, planDigest, approval, baseCommit } = plan
     const now = Date.now()
     const team = await this.create({
       ...plan, schemaVersion: 2, createdAt: now, updatedAt: now, state: 'queued',
       tasks: plan.tasks.map(task => ({ ...task, state: 'queued', attempts: [] })),
-      audit: [{ action: 'team_approved', actor: approval.approvedBy, reason: approval.reason, at: now, planDigest, tickets: [] }],
+      audit: [{ action: 'team_approved', baseCommit, actor: approval.approvedBy, reason: approval.reason, at: now, planDigest, tickets: [] }],
     })
     this.watch(team)
     return { teamId, planDigest }
@@ -73,6 +76,7 @@ export class Foreman extends TeamCoordinator {
 
   async close() {
     this.closed = true
+    this.shutdown.abort()
     const watches = [...this.watches.values()]
     for (const watch of watches) {
       watch.integration?.controller.abort()
@@ -122,6 +126,7 @@ export class Foreman extends TeamCoordinator {
     if (watch.running) return
     watch.running = this.drain(watch).catch(error => {
       watch.detach()
+      if (this.closed) return
       // An unreadable ledger must never authorize another launch.
       for (const task of watch.team.tasks) {
         const id = task.attempts[0]?.ticketId
@@ -135,10 +140,11 @@ export class Foreman extends TeamCoordinator {
   }
 
   private async drain(watch: Watch) {
+    let prepared: { key: string; baseline: Awaited<ReturnType<typeof prepareBaseline>> } | undefined
     while (watch.dirty && !this.closed) {
       watch.dirty = false
       const requestId = randomUUID()
-      const { team, ticket, claim } = await this.update(watch.team.teamId, async team => {
+      const { team, ticket, claim, candidate } = await this.update(watch.team.teamId, async team => {
         if (!isStatic(team) || team.planDigest !== watch.team.planDigest ||
             watch.team.tasks.some((task, index) => task.attempts.length &&
               task.attempts[0].requestId !== team.tasks[index].attempts[0]?.requestId)) {
@@ -161,8 +167,12 @@ export class Foreman extends TeamCoordinator {
           watch.integration = { controller: new AbortController() }
           return { team, claim: watch.integration }
         }
-        const task = this.reserve(team, requestId)
+        const task = this.candidate(team)
         if (!task) return { team }
+        const baseline = !task.dependsOn.length && team.baseCommit ? { baseCommit: team.baseCommit, upstream: [] }
+          : prepared?.key === task.taskKey ? prepared.baseline : undefined
+        if (!baseline) return { team, candidate: task }
+        if (!await this.reserve(team, task, requestId, baseline)) return { team }
         // Publish the marked ticket before the ledger references it, so even
         // immediate wait/cancel can verify ownership. Only enqueue after fsync.
         // Recovery rejects a ticket left between these two commits.
@@ -177,6 +187,15 @@ export class Foreman extends TeamCoordinator {
         }
       }, requestId)
       watch.team = team
+      // Git inspection can be slow. Let cancellation and other teams take the
+      // writer lock, then repeat admission against the latest durable ledger.
+      if (candidate && isStatic(team)) {
+        const baseline = await prepareBaseline(team, candidate, this.store, this.worktrees, this.config.stateDir, this.shutdown.signal)
+        prepared = { key: candidate.taskKey, baseline }
+        watch.dirty = true
+        continue
+      }
+      prepared = undefined
       if (claim && isStatic(team)) {
         // Run only after the claim is durable, outside the shared ledger lock.
         if (this.closed) claim.controller.abort()
@@ -237,7 +256,7 @@ export class Foreman extends TeamCoordinator {
     this.store.appendAudit(tickets[0], 'foreman', 'integration_result', JSON.stringify(result))
   }
 
-  private reserve(team: StaticTeam, requestId: string) {
+  private candidate(team: StaticTeam) {
     const active = team.tasks.filter(t => t.state === 'running')
     if (active.length >= Math.min(2, team.maxConcurrency, this.maxConcurrency)) return
     const succeeded = new Set(team.tasks.filter(t => t.state === 'succeeded').map(t => t.taskKey))
@@ -253,11 +272,31 @@ export class Foreman extends TeamCoordinator {
         return
       }
     }
-    const ticketId = randomUUID()
-    this.beginAttempt(team, task, requestId, { ticketId, runId: null, generation: null })
-    team.audit!.push({ actor: 'foreman', action: 'team_dispatch', at: Date.now(), tickets: [ticketId],
-      reason: requestId, taskKey: task.taskKey, planDigest: team.planDigest })
     return task
+  }
+
+  private async reserve(team: StaticTeam, task: StaticTask, requestId: string,
+    baseline: Awaited<ReturnType<typeof prepareBaseline>>) {
+    if (baseline.conflicts) {
+      const reason = 'baseline_' + baseline.conflicts[0].reason
+      task.state = 'failed'
+      task.baselineConflicts = baseline.conflicts
+      const tickets = team.tasks.filter(t => task.dependsOn.includes(t.taskKey)).map(t => t.attempts[0].ticketId!)
+      const entry = { actor: 'foreman', action: 'baseline_failed' as const, at: Date.now(), tickets, reason,
+        taskKey: task.taskKey, conflicts: baseline.conflicts, upstream: baseline.upstream }
+      team.audit!.push(entry)
+      for (const id of tickets) this.store.appendAudit(id, 'foreman', entry.action, JSON.stringify({ teamId: team.teamId, ...entry }))
+      await this.halt(team, { reason, taskKey: task.taskKey })
+      return
+    }
+    const ticketId = randomUUID()
+    const attempt = this.beginAttempt(team, task, requestId, { ticketId, runId: null, generation: null })
+    attempt.baseCommit = baseline.baseCommit
+    attempt.upstream = baseline.upstream
+    team.audit!.push({ actor: 'foreman', action: 'team_dispatch', at: Date.now(), tickets: [ticketId],
+      reason: requestId, taskKey: task.taskKey, planDigest: team.planDigest,
+      baseCommit: baseline.baseCommit, upstream: baseline.upstream })
+    return true
   }
 
   // The scheduler uses the same checks synchronously before acquiring a lease

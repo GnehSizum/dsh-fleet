@@ -4,6 +4,7 @@ import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import type { DeploymentConfig } from '../deployment.ts'
 import { signalProcessGroup } from '../executors/process.ts'
 import type { Report } from '../reports/schema.ts'
+import type { DependencyMount } from '../team/dependencies.ts'
 import { redact } from './redact.ts'
 import type { AcceptanceCheck } from './review.ts'
 
@@ -44,7 +45,8 @@ export function allowedCommand(command: string, allowed: string[]) {
 
 // Offline package-manager flags alone cannot confine repository scripts. Expose only
 // system tools, the host Node toolchain and the immutable, Git-free snapshot.
-function sandbox(cwd: string, argv: string[]) {
+function sandbox(cwd: string, argv: string[], mounts: DependencyMount[]) {
+  const caches = ['TMPDIR', 'XDG_CACHE_HOME', 'npm_config_cache', 'YARN_CACHE_FOLDER', 'PIP_CACHE_DIR']
   const modules = join(dirname(process.execPath), '../lib/node_modules')
   return [
     '--unshare-all', '--die-with-parent', '--new-session', '--json-status-fd', '3',
@@ -55,17 +57,24 @@ function sandbox(cwd: string, argv: string[]) {
     '--ro-bind-try', join(modules, 'pnpm'), '/tools/pnpm-lib',
     '--symlink', '/tools/pnpm-lib/bin/pnpm.mjs', '/tools/pnpm',
     '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+    ...caches.flatMap(key => ['--dir', '/tmp/' + key, '--setenv', key, '/tmp/' + key]),
     '--setenv', 'HOME', '/tmp', '--setenv', 'PATH', '/tools:/usr/local/bin:/usr/bin:/bin',
-    '--ro-bind', cwd, '/work', '--chdir', '/work', '--', ...argv,
+    '--ro-bind', cwd, '/work',
+    ...mounts.flatMap(({ path }, i) => ['--ro-bind-fd', String(4 + i), '/work/' + path]),
+    '--chdir', '/work', '--', ...argv,
   ]
 }
 
 function execute(cwd: string, command: string, timeoutMs: number, limit: number, signal: AbortSignal,
-  isolated: boolean): Promise<HostTest> {
+  isolated: boolean, mounts: DependencyMount[]): Promise<HostTest> {
+  if (isolated && process.platform !== 'linux') {
+    return Promise.resolve({ command, status: 'error', exitCode: null, durationMs: 0, outputHash: null, truncated: false,
+      output: 'Integration requires Linux and /usr/bin/bwrap' })
+  }
   const [file, ...args] = command.split(/ +/)
   const start = performance.now()
-  const child = spawn(isolated ? '/usr/bin/bwrap' : file, isolated ? sandbox(cwd, [file, ...args]) : args, {
-    cwd, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe', isolated ? 'pipe' : 'ignore'],
+  const child = spawn(isolated ? '/usr/bin/bwrap' : file, isolated ? sandbox(cwd, [file, ...args], mounts) : args, {
+    cwd, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe', isolated ? 'pipe' : 'ignore', ...mounts.map(m => m.handle.fd)],
     env: {
       PATH: process.env.PATH?.split(delimiter).filter(path =>
         isAbsolute(path) && path !== cwd && !path.startsWith(cwd + '/')).join(delimiter) || '/usr/bin:/bin',
@@ -105,7 +114,8 @@ function execute(cwd: string, command: string, timeoutMs: number, limit: number,
       signalProcessGroup(child, 'SIGKILL')
       // A sandbox setup/exec failure can itself return the expected nonzero code.
       if (isolated && status === 'completed' && (code === null || !lifecycle.includes('"exit-code"'))) status = 'error'
-      const safe = Buffer.from(redact(Buffer.concat(chunks).toString()))
+      const safe = Buffer.from(isolated && status === 'error' ? 'Linux /usr/bin/bwrap isolation or command startup failed'
+        : redact(Buffer.concat(chunks).toString()))
       resolve({
         command, status, exitCode: status === 'error' ? null : code,
         durationMs: Math.round(performance.now() - start),
@@ -117,7 +127,7 @@ function execute(cwd: string, command: string, timeoutMs: number, limit: number,
 }
 
 export async function runVerification(cwd: string, commands: string[], config: Settings, signal: AbortSignal,
-  checkTree: (() => Promise<void>) | 'isolated') {
+  checkTree: (() => Promise<void>) | 'isolated', mounts: DependencyMount[] = []) {
   const results: HostTest[] = []
   if (!config.enabled) return results
   const deadline = performance.now() + totalTimeoutMs
@@ -131,7 +141,7 @@ export async function runVerification(cwd: string, commands: string[], config: S
       continue
     }
     results.push(await execute(cwd, command, Math.min(config.timeoutMs, remaining), config.maxOutputBytes, signal,
-      checkTree === 'isolated'))
+      checkTree === 'isolated', mounts))
     // Keep completed evidence on cancellation. The private read-only mount
     // cannot change between checks, unlike an ordinary ticket worktree.
     if (checkTree === 'isolated') {

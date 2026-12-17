@@ -187,6 +187,8 @@ export interface TeamBinding {
   taskKey: string
   requestId: string
   planDigest: string
+  baseCommit?: string
+  upstream?: { taskKey: string; ticketId: string; baseCommit: string; fingerprint: string }[]
 }
 
 type NewTicket = Pick<Ticket, 'id' | 'title' | 'brief' | 'context' | 'kind' | 'repo' | 'cwd' | 'branch' |

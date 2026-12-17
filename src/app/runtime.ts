@@ -20,6 +20,7 @@ import {
 import { promptSections, type PromptSettings, type PromptSettingsConflict, type PromptSettingsUpdate, type PromptSettingsView } from '../prompt-settings.ts'
 import { sumTokens, tokens, type CostEvent } from '../store/cost.ts'
 import { TicketStore, type AnswerRequest, type ContinuationResult, type TeamBinding, type Ticket, type TicketQuery } from '../store/db.ts'
+import { recheckUpstream, verifyCheckout } from '../team/composition.ts'
 import { Foreman } from '../team/foreman.ts'
 import type { PlanInput } from '../team/plan.ts'
 import { teamReport } from '../team/report.ts'
@@ -190,7 +191,13 @@ export class FleetRuntime {
       ]),
       prepare: async (ticket, signal) => {
         const { repo, id: ticketId, title, baseCommit } = ticket
-        const spec = { repo, ticketId, slug: ticketSlug(title), baseCommit }
+        const marker = this.store.teamBinding(ticketId)
+        const binding: TeamBinding | undefined = marker === undefined ? undefined : JSON.parse(marker)
+        const startCommit = baseCommit ? undefined : binding?.baseCommit
+        if (marker !== undefined && (!binding?.baseCommit || !binding.upstream || (baseCommit && baseCommit !== binding.baseCommit))) {
+          throw new Error('Invalid static task base')
+        }
+        const spec = { repo, ticketId, slug: ticketSlug(title), baseCommit, startCommit }
         if (!baseCommit && (ticket.externalId || ticket.fallbackFrom || this.store.wasRecovered(ticketId) ||
             this.store.hasLaunched(ticketId))) {
           throw new Error('工作树缺失基准提交，请恢复原工单记录或重新派工')
@@ -201,7 +208,16 @@ export class FleetRuntime {
             throw new Error('工作树路径或分支记录不匹配，请恢复原工单记录后重试')
           }
         }
+        const rejectBaseline = (reason: string): never => {
+          signal.throwIfAborted()
+          this.store.appendAudit(ticketId, 'foreman', 'baseline_failed', reason)
+          throw new Error('Static task baseline rejected: ' + reason)
+        }
+        const changes = binding?.upstream?.length
+          ? await recheckUpstream(binding.upstream, this.store, this.worktrees, signal)
+            .catch(() => rejectBaseline('unsafe_or_changed_tree')) : undefined
         const { dir, branch, baseCommit: base } = await this.worktrees.create(spec, signal)
+        if (changes) await verifyCheckout(dir, changes, signal).catch(() => rejectBaseline('checkout_mismatch'))
         return { cwd: dir, branch, baseCommit: base }
       },
       checkTeamScope: async (ticket, signal) => {

@@ -9,7 +9,7 @@ export async function git(cwd: string, args: string[], signal?: AbortSignal): Pr
   return result.stdout
 }
 
-interface WorktreeInput { repo: string; ticketId: string; slug: string; baseCommit?: string | null }
+interface WorktreeInput { repo: string; ticketId: string; slug: string; baseCommit?: string | null; startCommit?: string }
 interface Worktree { dir: string; branch: string }
 
 export function ticketSlug(title: string): string {
@@ -26,21 +26,40 @@ export class WorktreeManager {
     return { dir: join(this.stateDir, 'work', ticketId), branch: `fleet/${ticketSlug(slug)}-${ticketId.slice(0, 8)}` }
   }
 
+  async resolveBase(repo: string, signal?: AbortSignal) {
+    if ((await readGit(repo, ['rev-parse', '--show-toplevel'], signal)).trim() !== repo) {
+      throw new Error('Team repo must be the Git worktree root')
+    }
+    const base = await readGit(repo, ['rev-parse', '--verify', '--end-of-options', `${this.baseRef}^{commit}`], signal)
+    return base.trim()
+  }
+
   async create(input: WorktreeInput, signal?: AbortSignal): Promise<Worktree & { baseCommit: string }> {
-    const { repo, baseCommit } = input
+    const { repo, baseCommit, startCommit } = input
     if (!isAbsolute(repo)) throw new Error('repo must be absolute')
     const location = this.location(input)
     const entry = await lstat(location.dir).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined
       throw error
     })
+    // startCommit is a new reservation. A saved checkpoint must never recreate a missing worktree.
+    if (startCommit !== undefined && (entry || baseCommit || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(startCommit))) {
+      throw new Error('Invalid initial worktree binding')
+    }
     if (entry || baseCommit) {
       if (!entry?.isDirectory()) throw new Error('工作树目录缺失或异常，请恢复原工作树后重试')
       return this.existing(repo, location, baseCommit, signal)
     }
     await mkdir(join(this.stateDir, 'work'), { recursive: true })
-    const base = (await git(repo, ['rev-parse', '--verify', '--end-of-options', `${this.baseRef}^{commit}`], signal)).trim()
-    await git(repo, ['worktree', 'add', '-b', location.branch, '--', location.dir, base], signal)
+    const base = startCommit ?? (await git(repo, ['rev-parse', '--verify', '--end-of-options', `${this.baseRef}^{commit}`], signal)).trim()
+    const args = ['worktree', 'add', '-b', location.branch, '--', location.dir, base]
+    if (startCommit) {
+      if (await readGit(repo, ['config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process)$'], signal)) {
+        throw new Error('Cannot safely check out filtered team worktree')
+      }
+      await readGit(repo, ['-c', 'submodule.recurse=false', '-c', 'core.sparseCheckout=false', ...args], signal)
+      if ((await readGit(location.dir, ['rev-parse', 'HEAD'], signal)).trim() !== base) throw new Error('Wrong team base')
+    } else await git(repo, args, signal)
     return { ...location, baseCommit: base }
   }
 
