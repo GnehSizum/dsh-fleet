@@ -32,7 +32,10 @@ function register<S extends z.ZodObject>(
       const parsed = schema.safeParse(args)
       if (!parsed.success && invalidArgsError) return { status: 400, error: invalidArgsError }
       if (!parsed.success) throw new ToolArgsError(parsed.error.issues.map(({ path, message }) => `${path.join('.')}: ${message}`))
-      return run(parsed.data, execution.signal)
+      const result = await run(parsed.data, execution.signal)
+      // DSH rejects tool outputs that are not lossless JSON; normalize optional
+      // undefined fields at the tool boundary without changing internal state.
+      return result === undefined ? result : JSON.parse(JSON.stringify(result))
     },
   }
   return agent.ctx.tools.register(tool)

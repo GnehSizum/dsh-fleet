@@ -19,7 +19,7 @@ export function teamSnapshot(team: Team, taskKey?: string) {
   return {
     status: 200, teamId: team.teamId, teamState: team.state, ...(taskKey && { taskKey }), state, summary: summarizeTeam(team),
     tasks: (task ? [task] : team.tasks).map(({ taskKey, state, waitReason, attempts }) => ({
-      taskKey, state, waitReason, attempts: attempts.map(({ initial, ...summary }) => summary),
+      taskKey, state, waitReason: waitReason ?? null, attempts: attempts.map(({ initial, ...summary }) => summary),
     })),
   }
 }

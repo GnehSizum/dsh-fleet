@@ -291,7 +291,7 @@ export function summarizeTeam(team: Team) {
   return {
     teamId: team.teamId, state: team.state, tasks: counts(team.tasks), attempts: counts(attempts),
     ...(isStatic(team) && {
-      planDigest: team.planDigest, stopReason: team.stopReason, totalBudgetTokens: team.totalBudgetTokens,
+      planDigest: team.planDigest, stopReason: team.stopReason ?? null, totalBudgetTokens: team.totalBudgetTokens,
       foreman: { halted: !!team.stopReason, stopReason: team.stopReason ?? null, state: team.state },
       integration: team.integrationResult ?? (!team.integration?.checks.length ? { status: 'skipped', reason: 'not_configured' }
         : team.stopReason ? { status: 'skipped', reason: team.stopReason } : { status: 'pending', reason: null }),
