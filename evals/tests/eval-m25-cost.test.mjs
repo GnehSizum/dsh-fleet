@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { compareCost } from '../evals/stage1/formal/m25-cost.mjs'
-import { readiness } from '../evals/stage1/formal/p2-readiness.mjs'
+import { compareCost } from '../stage1/formal/m25-cost.mjs'
+import { readiness } from '../stage1/formal/p2-readiness.mjs'
 
-const status = JSON.parse(readFileSync(new URL('../evals/stage1/formal/status.json', import.meta.url), 'utf8'))
+const status = JSON.parse(readFileSync(new URL('../stage1/formal/status.json', import.meta.url), 'utf8'))
 
 it('keeps the original P2 quality gate separate from both unrounded M2.5 targets', () => {
   const before = readiness(status)

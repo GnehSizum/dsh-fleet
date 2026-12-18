@@ -1,13 +1,13 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { runHost, scoreHost } from '../evals/stage1/scenarios/host.mjs'
-import { canReuse, freezeTicket, runErrorCode, runNullable, scorePair } from '../evals/stage1/scenarios/cross-version.mjs'
-import report from '../evals/stage1/scenarios/false-report.json' with { type: 'json' }
-import nullable from '../evals/stage1/scenarios/nullable.json' with { type: 'json' }
-import errorCode from '../evals/stage1/scenarios/error-code.json' with { type: 'json' }
+import { runHost, scoreHost } from '../stage1/scenarios/host.mjs'
+import { canReuse, freezeTicket, runErrorCode, runNullable, scorePair } from '../stage1/scenarios/cross-version.mjs'
+import report from '../stage1/scenarios/false-report.json' with { type: 'json' }
+import nullable from '../stage1/scenarios/nullable.json' with { type: 'json' }
+import errorCode from '../stage1/scenarios/error-code.json' with { type: 'json' }
 
-const root = join(import.meta.dirname, '../.local-check/test')
+const root = join(import.meta.dirname, '../../.local-check/test')
 mkdirSync(root, { recursive: true })
 
 it('06 rejects a false success only after the host observes the failing assertion', async () => {

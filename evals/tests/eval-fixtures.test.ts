@@ -2,13 +2,13 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { cp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { contextSchema } from '../src/app/context.ts'
-import { runVerification, summarizeVerification } from '../src/app/verification.ts'
-import { Config } from '../src/deployment.ts'
-import { readPatch } from '../src/worktree/evidence.ts'
-import { tempDir } from './support.ts'
+import { contextSchema } from '../../src/app/context.ts'
+import { runVerification, summarizeVerification } from '../../src/app/verification.ts'
+import { Config } from '../../src/deployment.ts'
+import { readPatch } from '../../src/worktree/evidence.ts'
+import { tempDir } from '../../tests/support.ts'
 
-const stage = join(import.meta.dirname, '../evals/stage1')
+const stage = join(import.meta.dirname, '../stage1')
 const pairedFixtures = [
   {
     name: 'dedupe', source: 'src/dedupe.js',

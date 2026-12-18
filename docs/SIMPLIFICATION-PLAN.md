@@ -1,6 +1,6 @@
 # dsh-fleet 插件精简计划（2026-12-17 三方评审）
 
-参与讨论：DeepSeek 主循环、Codex 工单 `#f0eca0bf`（plan 报告）、Agy 工单 `#f5af3eef`（完整评审见 [reviews/AGY-2026-12-17-SIMPLIFY.md](reviews/AGY-2026-12-17-SIMPLIFY.md)）。本文件只记录讨论结论与分阶段建议，P0 实施进度另行更新。
+参与讨论：DeepSeek 主循环、Codex 工单 `#f0eca0bf`（plan 报告）、Agy 工单 `#f5af3eef`（完整评审见 [reviews/AGY-2026-12-17-SIMPLIFY.md](archive/reviews/AGY-2026-12-17-SIMPLIFY.md)）。本文件只记录讨论结论与分阶段建议，P0 实施进度另行更新。
 
 ## 共识
 
@@ -32,7 +32,7 @@
 ## P3：模块化与仓库解耦
 
 - 可选 `dsh-fleet-team`、`dsh-discussion-room`、Agy 可选适配器；核心只保留 DEP。
-- `evals/` 与 `tests/eval-*` 迁独立 workspace/按需运行；docs 收敛为架构、验证、路线、运维四类活文档，历史归档。
+- **P3-A（已完成 2026-12-18）**：[评测测试](../evals/README.md)迁至 `evals/tests/`，通过 `pnpm check:eval` 按需运行。文档入口和历史归档见[路线](ROADMAP.md)。
 
 ## 明确反对
 

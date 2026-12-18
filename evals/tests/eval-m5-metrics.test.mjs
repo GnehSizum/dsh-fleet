@@ -2,12 +2,12 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { tempDir } from './support.ts'
-import { compareCost } from '../evals/stage1/formal/m25-cost.mjs'
-import { buildManifest } from '../evals/stage1/formal/m25-manifest.mjs'
-import { metrics, readMetrics, summary } from '../evals/stage1/formal/m5-metrics.mjs'
+import { tempDir } from '../../tests/support.ts'
+import { compareCost } from '../stage1/formal/m25-cost.mjs'
+import { buildManifest } from '../stage1/formal/m25-manifest.mjs'
+import { metrics, readMetrics, summary } from '../stage1/formal/m5-metrics.mjs'
 
-const formal = join(import.meta.dirname, '../evals/stage1/formal')
+const formal = join(import.meta.dirname, '../stage1/formal')
 function cli(...args) {
   return spawnSync(process.execPath, [join(formal, 'm5-metrics.mjs'), ...args], { encoding: 'utf8', env: {} })
 }

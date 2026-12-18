@@ -6,6 +6,8 @@
 
 ### Added
 
+- P3-A 将评测测试移至 `evals/tests/`，按需运行 [`pnpm check:eval`](evals/README.md)。`pnpm check` 保留核心检查与构建。[文档路线](docs/ROADMAP.md)汇总新入口与历史归档。
+
 - M5-C2 新增[隔离宿主试点执行器](evals/stage1/formal/m5-pilot-runner.mjs)，提供无模型调用的预检、逐位监督、会话绑定审批、预算停损、逐代取证和聚合报告。[v5 历史结果](evals/stage1/formal/M5-C2-RESULTS.md)仅对应冻结提交 `54c3ebe` 和协议摘要 `48ebb050…`。
 - M5-C1 新增[离线成本与质量报告](evals/stage1/formal/M5-METRICS.md)，区分已知用量与完整计量，按组列出单位成功成本、失败消耗、编排审查与重试返工占比。新增[单票及串行、双并发团队试点预检](evals/stage1/formal/M5-PILOT.md)，仅使用临时夹具与测试审批。保留原 M2.5 门槛与结论。
 - M5-B2 新建静态团队须引用宿主预批准文件并匹配部署哈希、会话、显式模型、完整模板、路径和 Git 基准。新增宿主脚本 `scripts/approve-team.ts`，一次性回执纳入账本、审计和报告。旧 v1/v2 仍可读取和恢复，团队默认关闭。

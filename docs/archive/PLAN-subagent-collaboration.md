@@ -1,6 +1,6 @@
 # Fleet × DSH Subagent 智能协作改进计划
 
-> 状态：P0 已实现（0.26.0）；独立 Gate 0 与 Verifier 已在 0.27.0–0.29.15 落地。当前执行路线统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)：先完成 M1/M2 的执行器与 Gate 可靠性及 M2.5 成本门，再进入 M3/M4 的团队基础与受限 Foreman。
+> 状态：P0 已实现（0.26.0）；独立 Gate 0 与 Verifier 已在 0.27.0–0.29.15 落地。当前执行路线统一见 [ROADMAP-cluster-implementation.md](../ROADMAP-cluster-implementation.md)：先完成 M1/M2 的执行器与 Gate 可靠性及 M2.5 成本门，再进入 M3/M4 的团队基础与受限 Foreman。
 > 本文保留双层协作模型与设计依据；Foreman、team ledger、fleet_wait 等后续范围以 ROADMAP 为准。
 
 ## 1. 结论
@@ -309,7 +309,7 @@ Foreman 不是替代 Fleet，而是用内置 subagent 承载“工头”角色�
 
 ## 14. 路线图
 
-当前执行路线、阶段目标、交付和退出条件统一见 [ROADMAP-cluster-implementation.md](ROADMAP-cluster-implementation.md)。
+当前执行路线、阶段目标、交付和退出条件统一见 [ROADMAP-cluster-implementation.md](../ROADMAP-cluster-implementation.md)。
 
 - P0 已实现：Context Pack、只读取证、结构化审查、原票返工；独立 Gate 0 与 Verifier 已落地。
 - M1/M2 先收口执行器默认关闸、超时治理、`ownedPaths` 租约与并发边界、反作弊分级和跨家族异构 Verifier；
@@ -329,5 +329,5 @@ Foreman 不是替代 Fleet，而是用内置 subagent 承载“工头”角色�
 ## 16. 参考
 
 - 分析工单：`07e7848c…`（本计划）、`f9a24d3b…`（DSH 源码核实）、`e1fe1866…`（首轮）；
-- 设计依据：[design.md](design.md)、[README.md](../README.md)、[PRESETS.md](PRESETS.md)；
+- 设计依据：[design.md](design.md)、[README.md](../../README.md)、[PRESETS.md](../PRESETS.md)；
 - DSH 参考：`dsh-subagent`、`dsh-subagent-spawn-in-process`、`dsh-subagent-fork-in-process`、`dsh-tool-subagent`、`dsh-tool-subagent-control`（0.3.0-rc.1）。

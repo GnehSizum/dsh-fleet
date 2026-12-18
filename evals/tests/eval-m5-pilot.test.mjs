@@ -2,8 +2,8 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { metrics } from '../evals/stage1/formal/m5-metrics.mjs'
-import { contractProbe, deployment, pilot, plan, preflight, protocolHash, recordSchema } from '../evals/stage1/formal/m5-pilot.mjs'
+import { metrics } from '../stage1/formal/m5-metrics.mjs'
+import { contractProbe, deployment, pilot, plan, preflight, protocolHash, recordSchema } from '../stage1/formal/m5-pilot.mjs'
 
 it('pins an unapproved three-slot protocol with a common DAG, independent files and no Agy fallback', () => {
   expect(protocolHash()).toBe('48ebb050e9031e5a352b9aa823a3fc1e13106a04ec6930016a97f7d5b2533629')
@@ -55,7 +55,7 @@ it.skipIf(!existsSync('/usr/bin/bwrap'))('uses ephemeral pinned approvals and ch
 }, 30_000)
 
 it('rejects real execution options even with an empty environment', () => {
-  const main = join(import.meta.dirname, '../evals/stage1/formal/m5-pilot.mjs')
+  const main = join(import.meta.dirname, '../stage1/formal/m5-pilot.mjs')
   const result = spawnSync(process.execPath, ['--import', './tests/support/register-ts.mjs', main, '--resume'],
     { env: {}, encoding: 'utf8' })
   expect(result.status).toBe(1)

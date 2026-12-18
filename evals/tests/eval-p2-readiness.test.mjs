@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
-import { readiness } from '../evals/stage1/formal/p2-readiness.mjs'
-import status from '../evals/stage1/formal/status.json' with { type: 'json' }
+import { readiness } from '../stage1/formal/p2-readiness.mjs'
+import status from '../stage1/formal/status.json' with { type: 'json' }
 
 it('counts only the eight fixed candidates and passes the revised readiness gate', () => {
   const report = readiness(status)

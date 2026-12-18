@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { batchId, buildManifest, frozen } from '../evals/stage1/formal/m25-manifest.mjs'
+import { batchId, buildManifest, frozen } from '../stage1/formal/m25-manifest.mjs'
 
 it('freezes the approved M2.5-B batch manifest and deterministic order', () => {
   const manifest = buildManifest()

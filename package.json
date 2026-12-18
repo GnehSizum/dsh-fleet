@@ -58,7 +58,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --exclude \"evals/**\"",
+    "check:eval": "tsc -p evals/tsconfig.json && vitest run evals/tests",
     "build": "tsdown",
     "check": "pnpm typecheck && pnpm test && pnpm build"
   },

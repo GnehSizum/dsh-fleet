@@ -136,7 +136,7 @@ verification:
 - 默认每条 5 分钟、输出 64 KiB。整批执行预算 10 分钟。`maxCommands` 可设为 1 到 5，按列表顺序计数。超限项标记 `limit`，不在白名单或语法不符的项标记 `rejected`，均不执行。每条执行后复核工单和工作树，测试改动补丁会使本次取证返回 409。
 - `tests` 仍为 worker 自报。`hostVerifiedTests` 逐条返回命令、状态、实际退出码、耗时（毫秒）、脱敏输出摘要、截断标记和按接收顺序对 stdout、stderr 原始字节计算的 SHA-256。未产生退出码时为 `null`。超时为 `timeout`，无法启动为 `error`。
 - `gate0` 汇总状态、原因、实际执行数和自报数。未提供命令或禁用时明确返回 `skipped` 和 `no_commands` 或 `disabled`，不据此判定测试通过。启用且提供命令时，只有“宿主实际执行、但 worker 未报告或退出码不同”的命令会置 `integrityMismatch: true`，包括 worker 未报测试、宿主实际运行的情况。worker 额外自报、宿主未执行的命令列入 `unverifiedCommands`，视为未验证而非失败；宿主执行的全部测试通过时 Gate 0 仍可 `passed`。其余宿主测试失败/超时/错误返回 `failed`。
-- `verification.isolation` 省略时按 `bwrap` 执行。Linux Bubblewrap 只读挂载工作树内容，排除根目录的 `.git`，禁用外部网络，临时缓存位于独立 tmpfs。隔离不可用时返回 `error`。只有宿主可显式配置 `host`，此时仍精简环境，但脚本可能联网或读写宿主文件。平台要求见[单票验证隔离](../README.md#单票验证隔离)。
+- `verification.isolation` 省略时按 `bwrap` 执行。Linux Bubblewrap 只读挂载工作树内容，排除根目录的 `.git`，禁用外部网络，临时缓存位于独立 tmpfs。隔离不可用时返回 `error`。只有宿主可显式配置 `host`，此时仍精简环境，但脚本可能联网或读写宿主文件。平台要求见[单票验证隔离](OPERATOR.md#单票验证隔离)。
 - 命令结果、证据、报告和 `gate0` 审计同时标明 `isolation` 与 `verificationLevel`。缓存和证据摘要区分 `bwrap` / `isolated` 和 `host` / `unisolated`。旧缓存缺少标记时保留原记录，主动取证重新执行。
 
 ### 工单完成后附加可执行验收
@@ -229,4 +229,4 @@ verification:
 
 与上一次实际返工相比，完整补丁指纹相同，或全部发现的关键签名相同，均返回 409 `rework_no_progress`。指纹复用取证的完整工作树指纹，覆盖 HEAD 和未提交内容。签名按 severity、file、message 比较，统一字符形式、大小写、空白、路径分隔符和开头的 `./`，忽略顺序、行号和证据摘录。两组空发现也视为相同。升级前的返工计入次数并比较发现，缺失的历史指纹不做推断。
 
-遇到这两种拒绝时不会写入本次审查或排队。请人工核实需求和补丁，必要时只记录结论。评测方法见 [Stage 1 评测规范](EVAL-stage1.md)。
+遇到这两种拒绝时不会写入本次审查或排队。请人工核实需求和补丁，必要时只记录结论。评测方法见 [Stage 1 评测规范](archive/EVAL-stage1.md)。

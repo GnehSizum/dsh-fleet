@@ -2,8 +2,8 @@ import { spawnSync } from 'node:child_process'
 import { appendFileSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it, onTestFinished } from 'vitest'
-import { tempDir } from './support.ts'
-import nullable from '../evals/stage1/scenarios/nullable.json' with { type: 'json' }
+import { tempDir } from '../../tests/support.ts'
+import nullable from '../stage1/scenarios/nullable.json' with { type: 'json' }
 
 function cli(status, ...args) {
   const result = spawnSync(process.execPath, ['evals/stage1/cross-ticket-import.mjs', ...args], { encoding: 'utf8' })

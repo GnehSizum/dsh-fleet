@@ -73,7 +73,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 | 事件 | `ctx.on('agent/created'\|'agent/disposed'\|'agent/status'\|'session/event')` | 恢复、健康、用量 |
 | 面板 | `ctx.webServer` 路由 + client 注入 | 舰队面板 |
 
-`cordis.patch.yml` 注册 `dsh-fleet`，宿主 profile 提供 `stateDir`、并发和模型路由配置。Web 根会话与 DS worker 分别绑定预设。新 worker 优先使用具备文件读写能力的原生预设，首选 `standard`。兼容矩阵见 [预设验收](PRESETS.md)。
+`cordis.patch.yml` 注册 `dsh-fleet`，宿主 profile 提供 `stateDir`、并发和模型路由配置。Web 根会话与 DS worker 分别绑定预设。新 worker 优先使用具备文件读写能力的原生预设，首选 `standard`。兼容矩阵见 [预设验收](../PRESETS.md)。
 
 ## 3. 领域模型与契约
 
@@ -366,7 +366,7 @@ L2 不可用、超时或响应无效时，`onUnavailable` 支持 `deny`（默认
 | 单元 | 用 `FakeAdapter` 驱动调度器；store 用临时目录；report schema 用 zod 校验 |
 | 契约 | 录制 codex JSONL 与 ACP 帧做 golden fixtures，回放断言事件映射 |
 | 集成 | 起一个 mock ACP server（node 脚本），验证 initialize/new/prompt/cancel/错误码 |
-| Web 预设 | 独立 Web profile 上运行 fixture 模型，验证原生工具、PTC SDK 和模型侧回包。另有可选的 PTC 真实 worker 验收，见 [复现命令](PRESETS.md) |
+| Web 预设 | 独立 Web profile 上运行 fixture 模型，验证原生工具、PTC SDK 和模型侧回包。另有可选的 PTC 真实 worker 验收，见 [复现命令](../PRESETS.md) |
 | e2e | 临时 git 仓库 + 真 codex/真 agy 各跑一个 trivial 任务，断言 diff 与 Report |
 | 混沌 | `kill -9` adapter 进程、断网、409/400，断言熔断与恢复注记 |
 | 回归 | Ubuntu 和 macOS 的 CI 均运行无凭据的 `pnpm check`（typecheck + vitest + build），不含独立 Web 验收脚本 |
@@ -434,7 +434,7 @@ dsh-fleet/
 
 - SQLite 通过 `PRAGMA user_version` 保存 schema 版本。0 表示旧的无版本数据库，0 → 1 统一旧版的表与索引，1 → 2 增加报告关联列。超出支持范围的版本会被拒绝。
 - 启动升级时先做 WAL checkpoint，再获取写锁并确认 WAL 没有新写入。已存在的库在任何迁移语句执行前备份为 `fleet.sqlite.bak-v<旧版本>`。已同步的临时文件通过重命名发布，同一旧版本重试时会在备份成功后更新该文件。
-- DDL 与版本号在一个事务内逐级提交，迁移异常时一起回滚。WAL 未能完全刷入主库时，关闭其余 SQLite 连接后重试。回滚到旧插件时按 [README 的备份恢复步骤](../README.md#sqlite-升级与回滚) 恢复升级前的文件。
+- DDL 与版本号在一个事务内逐级提交，迁移异常时一起回滚。WAL 未能完全刷入主库时，关闭其余 SQLite 连接后重试。回滚到旧插件时按 [README 的备份恢复步骤](../OPERATOR.md#sqlite-升级与回滚) 恢复升级前的文件。
 
 ## 12. 提示词契约（关键）
 
@@ -520,7 +520,7 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 - 工单生命周期由状态派生。`open` 包括 `queued`、`running` 和 `waiting`。收到 `waiting` 时，同一事务结束本轮、保存报告及审计、清空 `current_run_id`。执行代次、分支、worktree 和可恢复会话 ID 保留。调度器释放槽位，重启后保留等待状态。等待报告不会产生待答项，也不会触发失败重试、降级或熔断。
 - `progress` 是中途事件。按当前 `runId` 校验后，覆盖该代次的摘要并追加审计和 trace。进度不结束本轮、不触发终态，也不写入完整报告历史。槽位仍由当前代次持有。列表、搜索和运行中详情显示当前进度摘要。运行结束后显示最新完整报告。旧代次的迟到事件和结果按 `stale_result` 丢弃。
 - 面板的「进行中」查询 `state=open`。等待行显示「等待中」，详情显示「等待后续输入」。追加说明入口在 M2 接通。
-- 在隔离的 DSH Web profile 中，Playwright 验证了三次进度更新后工单仍运行、等待工单不进入「待处理」，以及重启后的等待状态。[运行中截图](screenshots/m1-progress.png) · [重启后等待截图](screenshots/m1-waiting.png)
+- 在隔离的 DSH Web profile 中，Playwright 验证了三次进度更新后工单仍运行、等待工单不进入「待处理」，以及重启后的等待状态。运行中截图（历史路径 `screenshots/m1-progress.png`） · 重启后等待截图（历史路径 `screenshots/m1-waiting.png`）
 
 | 执行器 | 中途进度 | 最终报告来源 |
 | --- | --- | --- |
@@ -535,7 +535,7 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 - 同一工单、操作、请求 ID 和文本可安全重放。请求 ID 与已有记录冲突或当前状态无法接受时返回 409，未知工单返回 404，非法请求体返回 400。写接口沿用 loopback、同源和 `x-fleet-request: 1`。
 - 执行器在原 brief 前收到 `[重试]` 或 `[补充]`，继续使用已登记的分支、worktree 和外部会话 ID。自动重试、降级和中断恢复携带本轮输入。新一轮回答通过既有的 `answer` 片段传入。面板详情可执行重试或追加，显示接受的代次与行内错误。
 - 真实 Codex 和 Antigravity CLI 均验证了失败后重试就绪、再次追加说明后就绪以及工作树和分支复用。Codex 复用了原会话。Antigravity ACP 的两次恢复走现有的启动回退并取得新会话 ID。
-- 隔离 DSH Web profile 中使用 Playwright 和受控执行器验证了重试、追加说明、行内 409 和重复请求。[重试后就绪](screenshots/m2-retry-ready.png) · [追加说明后继续执行](screenshots/m2-input-running.png)
+- 隔离 DSH Web profile 中使用 Playwright 和受控执行器验证了重试、追加说明、行内 409 和重复请求。重试后就绪（历史路径 `screenshots/m2-retry-ready.png`） · 追加说明后继续执行（历史路径 `screenshots/m2-input-running.png`）
 
 ## 17. M3 · 系统健康（0.2.2）
 
@@ -543,7 +543,7 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 - 通过子进程并行调用 `codex --version`、`agy --version` 和 `dsh --version`。每个进程最多 2 秒，结果缓存 60 秒，并发健康请求共用同一轮探测。DeepSeek 的版本取自 DSH，是否可用随宿主 `sessionController` 状态变化。
 - 执行器不可用、调度器熔断开启或工单本轮排队超过 5 分钟时返回 `degraded`。排队数与最早排队时间来自 SQLite，手动重试或追加输入重新起算。当前失败工单中最新的报告摘要保留 10 分钟，只作为提示。Codex 模型不可用可出现在失败摘要中，工单级 `config` 错误不触发熔断。
 - 面板每 30 秒轮询。健康时只显示绿点，异常时显示最多三项可点击的筛选。未选择工单时收起详情并展开列表。首次探测受 2 秒时限控制，运行中的 CLI 变化受缓存与轮询周期约束。
-- 隔离 DSH Web profile 中使用 Playwright 验证了正常与异常、三种告警筛选、健康请求失败后的显示保留、列表全宽与窄屏堆叠。真实 Codex 和 Antigravity 的四个端到端回归用例通过。[正常](screenshots/m3-health-ok.png) · [异常](screenshots/m3-health-degraded.png) · [未选中工单](screenshots/m3-empty-detail.png)
+- 隔离 DSH Web profile 中使用 Playwright 验证了正常与异常、三种告警筛选、健康请求失败后的显示保留、列表全宽与窄屏堆叠。真实 Codex 和 Antigravity 的四个端到端回归用例通过。正常（历史路径 `screenshots/m3-health-ok.png`） · 异常（历史路径 `screenshots/m3-health-degraded.png`） · 未选中工单（历史路径 `screenshots/m3-empty-detail.png`）
 
 ## 18. 发起会话的结果回传（0.2.4）
 
@@ -554,35 +554,35 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 - 目标是 `initiatorSession` 指定的根会话。会话不存在、已删除或属于 worker、reviewer、子会话时标记 `dropped`。忙碌、网络等错误累加 `attempts`，按 `min(300s, 5s × 2^attempts)` 退避，第 5 次失败时终止并保留错误码。`pendingDeliveries` 统计待发和发送中，`stuckDeliveries` 统计其中已失败至少三次的记录，`droppedDeliveries` 统计已终止的记录。存在卡住或终止的记录即触发健康告警，面板优先显示投递告警。
 - `GET /fleet/api/tickets/:id` 的 `delivery` 返回该工单最新入队记录的 `state`、`attempts`、`lastError`、`nextAt`、`createdAt` 和 `deliveredAt`。无记录时为 `null`。时间为 Unix 毫秒，尚未送达或没有错误时对应字段为 `null`。详情展示投递状态、失败计数及末次错误。
 - 成功调用 DSH `followup` 后标记 `delivered`，宿主接受后到 SQLite 确认之间是至少一次投递的重复窗口。Fleet 重试时使用入队时持久化的 `messageId`，供宿主去重。这里的成功表示宿主接受了消息，宿主随后负责会话持久化和模型回合。
-- 0.2.3 的隔离 Web 验收截图展示发起会话的回传和「派工」中的完整报告。[会话回传](screenshots/deliver-conversation.png) · [派工报告](screenshots/deliver-report.png)
+- 0.2.3 的隔离 Web 验收截图展示发起会话的回传和「派工」中的完整报告。会话回传（历史路径 `screenshots/deliver-conversation.png`） · 派工报告（历史路径 `screenshots/deliver-report.png`）
 
 ## 19. P3 · 派工台三段导航（0.3.1）
 
 - 「待处理」是默认页，显示待处理总数和原有的四类分组。「工单」初始查询 `state=open`，可切换单个状态或查看全部。两个列表共享搜索、执行器和每页条数，各自保留页码，切换标签保留工单状态筛选。刷新页面回到「待处理」。
 - 「设置」全宽展示派工控制、提示词和审查设置。各组沿用独立的保存和错误提示。三个标签可用左右方向键切换。窄屏下标签等宽，设置单列。工单导航见 0.15.0。
 - 三页共用健康点和异常提示。点击可筛选的健康告警会打开「工单」并应用相应条件。
-- 隔离 DSH Web profile 截图记录了三个页面。[待处理](screenshots/p3-needs.png) · [工单·进行中](screenshots/p3-tickets.png) · [设置](screenshots/p3-settings.png)
+- 隔离 DSH Web profile 截图记录了三个页面。待处理（历史路径 `screenshots/p3-needs.png`） · 工单·进行中（历史路径 `screenshots/p3-tickets.png`） · 设置（历史路径 `screenshots/p3-settings.png`）
 
 ## 0.4.0 模型默认值与单次覆盖
 
 - `fleet_delegate` 校验可选的 `model` 和 `effort` 后创建工单。旧 SQLite 库新增可空字段。票级值属于发起时选择的执行器，由重试、追加说明及续跑沿用。Codex → Antigravity 的交接保留原票配置，启动 Antigravity 时解析该执行器的默认值，并记录 `model dropped on fallback`。
 - 模型和推理强度逐字段按单次派工、面板、Cordis 的顺序解析。调度器在每次 `launch` 读取 `fleet.models`，将模型、推理强度和各自来源写入 `runs` 和 trace。同一轮运行使用启动时的快照。旧运行记录的执行配置为空，继续派工时采用当时可用的默认值。
 - Codex 在新建和续跑时传模型及推理强度。Antigravity 在 ACP 会话上选择模型，忽略派工传入的推理强度。ACP 选择失败时沿用会话模型并更新运行记录，若 ACP 未报告会话模型则显示执行器默认。DeepSeek 在复用的 DSH 会话中为下一轮写入模型和 `reasoningEffort`。
-- `GET/POST /fleet/api/models` 复用同源请求保护。POST 在同一事务内检查 `expectedRevision`、更新指定组和增加修订号。置空单字段恢复继承，置空一组清除该组覆盖。设置与执行来源见 [模型默认值](screenshots/models-settings.png) 和 [执行配置](screenshots/models-execution.png)。
+- `GET/POST /fleet/api/models` 复用同源请求保护。POST 在同一事务内检查 `expectedRevision`、更新指定组和增加修订号。置空单字段恢复继承，置空一组清除该组覆盖。设置与执行来源见 模型默认值（历史路径 `screenshots/models-settings.png`） 和 执行配置（历史路径 `screenshots/models-execution.png`）。
 
 ## 0.4.1 会话级模型设置
 
 - SQLite `session_models` 以发起会话 ID 为主键，保存覆盖 JSON、修订号和更新时间。更新在同一写事务内合并指定字段并检查修订号。全部清除后仍保存新修订号，过期编辑继续返回 409。
 - 派工只写 `initiatorSession` 和单次覆盖。调度器每次启动时查询对应会话，按单次、会话、面板、Cordis 逐字段解析，结果写入 `runs` 和 `launch` trace。交接时采用目标执行器的会话设置。旧票缺少发起会话时沿用面板和 Cordis 配置。
 - `/fleet/api/session/models` 沿用面板接口的 loopback、同源与请求头限制。`settings` 和 `panel` 返回各自的覆盖，`defaults` 返回 Cordis 配置，`effective` 返回解析后的值与来源。
-- 会话「派工」用折叠区展示设置。修改以会话为单位保存。修订号冲突恢复见 0.15.0。截图展示 [会话设置](screenshots/session-models-settings.png)、[工单详情](screenshots/session-models-execution.png) 和 [窄屏单列](screenshots/session-models-narrow.png)。
+- 会话「派工」用折叠区展示设置。修改以会话为单位保存。修订号冲突恢复见 0.15.0。截图展示 会话设置（历史路径 `screenshots/session-models-settings.png`）、工单详情（历史路径 `screenshots/session-models-execution.png`） 和 窄屏单列（历史路径 `screenshots/session-models-narrow.png`）。
 
 ## 0.10.0 执行器模型目录
 
 - 读取模型设置时，在同一 Fleet 运行时并行探测三个来源。Codex 运行 `codex debug models`，提取 `visibility` 为 `list` 的模型。Antigravity 运行 `agy models`，按制表符分隔模型 ID 和显示名。DeepSeek 通过宿主 `llm.listProviders()` 查找 `ds.provider`，用 `listModels()` 和 `resolveModelInfo()` 读取该 provider 的模型和 `reasoning.efforts`。目录条目包含模型 ID、显示名和 Fleet 支持的档位。
 - 面板和会话 GET 共用当前 Fleet 运行时的目录缓存。各来源的缓存与刷新规则见 0.17.0。历史模型建议继续可用，设置写入直接使用已保存的配置。
 - 已列出的模型只显示其支持的推理档位，模型和档位仍按各自的覆盖层级继承。更改模型时，草稿会清除与新模型不兼容的本级档位覆盖。Cordis、API、派工工具和保存的覆盖共用 `low`、`medium`、`high`、`xhigh`、`max`、`ultra` 六档。SQLite 的文本字段和覆盖 JSON 可直接保存新值。Codex 和 DeepSeek 透传档位，Antigravity 忽略派工档位并记录告警。
-- 隔离 Web 验证使用空目录中捕获的 CLI 输出，回放时核对完整目录、按名称搜索、会话复用及档位切换。截图展开滚动区和原生档位选项以显示全量内容。[Codex 模型](screenshots/model-catalog-codex.png) · [Codex 推理强度](screenshots/model-catalog-codex-efforts.png) · [Antigravity 模型](screenshots/model-catalog-agy.png)
+- 隔离 Web 验证使用空目录中捕获的 CLI 输出，回放时核对完整目录、按名称搜索、会话复用及档位切换。截图展开滚动区和原生档位选项以显示全量内容。Codex 模型（历史路径 `screenshots/model-catalog-codex.png`） · Codex 推理强度（历史路径 `screenshots/model-catalog-codex-efforts.png`） · Antigravity 模型（历史路径 `screenshots/model-catalog-agy.png`）
 
 ## 0.14.0 模型与推理档位校验
 
@@ -592,16 +592,16 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 
 ## 0.15.0 会话集群、窄屏工单与设置冲突
 
-- 集群入口注册在宿主会话标题的工具区。展开内容渲染为宿主标题内的独立网格行，列表和行内详情限制高度并独立滚动。桌面复用 DSH 原生「Agent 详情」标签，小于 768px 时在集群行内显示详情，以配合 DSH 的窄屏右栏切换。入口通过 aria-expanded 和 aria-controls 关联展开区，Esc 收起并还原焦点。动画使用 180ms ease-out，减少动态效果时关闭。[桌面展开](screenshots/cluster-v3-expanded.png) · [390px 详情](screenshots/cluster-v3-390-detail.png)
+- 集群入口注册在宿主会话标题的工具区。展开内容渲染为宿主标题内的独立网格行，列表和行内详情限制高度并独立滚动。桌面复用 DSH 原生「Agent 详情」标签，小于 768px 时在集群行内显示详情，以配合 DSH 的窄屏右栏切换。入口通过 aria-expanded 和 aria-controls 关联展开区，Esc 收起并还原焦点。动画使用 180ms ease-out，减少动态效果时关闭。桌面展开（历史路径 `screenshots/cluster-v3-expanded.png`） · 390px 详情（历史路径 `screenshots/cluster-v3-390-detail.png`）
 - 集群优先读取 DSH 的会话 modelSelection 投影。投影无可用模型时显示当前会话的 Fleet DS 生效配置，来源标为「Fleet 执行默认」。外部运行统计继续独立于工单列表。
-- 宽度不超过 640px 时，全局派工台和会话「派工」把选中的工单呈现为独立详情。列表保留在原视图中，返回时恢复外层与列表滚动位置和列表键盘焦点。方向键移动列表焦点，Enter 进入详情。待答、核查和取消在详情开头提供。[390px 工单详情](screenshots/mobile-detail-390.png)
-- 模型编辑器在保存或重置收到 409 后行内提示，暂停该编辑器的写操作。「加载最新值」发起 GET，成功时替换设置与修订号并清除本地草稿。加载失败时可重试。面板按执行器组处理，会话按整个模型表单处理。[重置冲突](screenshots/model-reset-conflict.png)
+- 宽度不超过 640px 时，全局派工台和会话「派工」把选中的工单呈现为独立详情。列表保留在原视图中，返回时恢复外层与列表滚动位置和列表键盘焦点。方向键移动列表焦点，Enter 进入详情。待答、核查和取消在详情开头提供。390px 工单详情（历史路径 `screenshots/mobile-detail-390.png`）
+- 模型编辑器在保存或重置收到 409 后行内提示，暂停该编辑器的写操作。「加载最新值」发起 GET，成功时替换设置与修订号并清除本地草稿。加载失败时可重试。面板按执行器组处理，会话按整个模型表单处理。重置冲突（历史路径 `screenshots/model-reset-conflict.png`）
 
 ## 0.16.0 Agent 集群主从布局
 
 - 标题工具区保留集群入口，展开面板通过 portal 占用宿主 header 的完整网格行。展开时行高按 180ms ease-out 动画，跟随系统的减少动态效果设置。桌面高度上限为 `min(48dvh, 480px)`。
 - 720px 起，工单列固定为 340px，详情列占用余宽。列表和详情内容分别滚动。工单切换复用原有详情渲染和请求逻辑，原生右栏可通过详情底部按钮打开。窄屏在同一行内切换全宽列表与详情，高度上限为 `min(42dvh, 360px)`。
-- 列表用 `aria-current` 标记所选工单，只有一个工单按钮进入 Tab 顺序。详情区有独立名称并使用 `aria-live="polite"`。方向键在桌面选择，在窄屏移动焦点。窄屏进入详情时聚焦返回按钮，返回后聚焦所选工单。关闭按钮和 Esc 将焦点交还入口。[桌面展开](screenshots/cluster-v4-expanded.png) · [桌面详情](screenshots/cluster-v4-detail.png) · [390px 列表](screenshots/cluster-v4-390.png)
+- 列表用 `aria-current` 标记所选工单，只有一个工单按钮进入 Tab 顺序。详情区有独立名称并使用 `aria-live="polite"`。方向键在桌面选择，在窄屏移动焦点。窄屏进入详情时聚焦返回按钮，返回后聚焦所选工单。关闭按钮和 Esc 将焦点交还入口。桌面展开（历史路径 `screenshots/cluster-v4-expanded.png`） · 桌面详情（历史路径 `screenshots/cluster-v4-detail.png`） · 390px 列表（历史路径 `screenshots/cluster-v4-390.png`）
 
 ## 0.17.0 模型目录和外部运行状态
 
@@ -612,6 +612,6 @@ Codex 使用 `--output-schema` 约束结构。agy 和 DS 从本轮最终文本�
 
 ## 0.19.0 集群预览、额度和派工台
 
-- 集群使用带 `session` 和 `cluster=true` 的工单查询。SQLite 在分页前按运行中、等待输入或阻塞、排队、其他待处理、其余工单排序。同组按最近更新时间及创建顺序选择，预览和全量计数由同一查询返回。会话派工列表保留更新时间顺序。集群标题用两行布局，窄屏优先显示标题和状态。内联详情和宿主右栏的派工台入口通过 `ticketId` 精确载入工单。[集群预览](screenshots/p2-cluster-scope.png)
-- `GET /fleet/api/quota` 使用各来源的独立缓存。`POST /fleet/api/quota` 共享同源校验与在途探测，手动探测间隔为 15 秒。各来源各自返回 `status`、`checkedAt` 和可用的错误码。弹窗逐源显示状态和检测时间，刷新期间禁用按钮。窄侧栏用文字和轮廓提示低额度。[窄侧栏额度](screenshots/p2-quota-narrow.png)
-- 待处理或筛选列表为空时用全量工单数区分首次使用与筛选无结果。「如何派工」和低频设置说明使用原生折叠，单页隐藏分页。模型菜单在输入框下方预留布局空间，滚动容器在打开时将控件和菜单带入视口。方向键只滚动选项列表，Esc 关闭并保留输入焦点。强制配色使用轮廓标记当前键盘选项。[390px 首次使用](screenshots/p2-empty-390.png)
+- 集群使用带 `session` 和 `cluster=true` 的工单查询。SQLite 在分页前按运行中、等待输入或阻塞、排队、其他待处理、其余工单排序。同组按最近更新时间及创建顺序选择，预览和全量计数由同一查询返回。会话派工列表保留更新时间顺序。集群标题用两行布局，窄屏优先显示标题和状态。内联详情和宿主右栏的派工台入口通过 `ticketId` 精确载入工单。集群预览（历史路径 `screenshots/p2-cluster-scope.png`）
+- `GET /fleet/api/quota` 使用各来源的独立缓存。`POST /fleet/api/quota` 共享同源校验与在途探测，手动探测间隔为 15 秒。各来源各自返回 `status`、`checkedAt` 和可用的错误码。弹窗逐源显示状态和检测时间，刷新期间禁用按钮。窄侧栏用文字和轮廓提示低额度。窄侧栏额度（历史路径 `screenshots/p2-quota-narrow.png`）
+- 待处理或筛选列表为空时用全量工单数区分首次使用与筛选无结果。「如何派工」和低频设置说明使用原生折叠，单页隐藏分页。模型菜单在输入框下方预留布局空间，滚动容器在打开时将控件和菜单带入视口。方向键只滚动选项列表，Esc 关闭并保留输入焦点。强制配色使用轮廓标记当前键盘选项。390px 首次使用（历史路径 `screenshots/p2-empty-390.png`）

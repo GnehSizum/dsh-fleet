@@ -1,0 +1,34 @@
+# 执行架构
+
+根会话负责拆分、授权和最终决策。Fleet 的持久执行平面（DEP）接收单票，在独立 Git worktree 中运行执行器，保存报告、证据与审查记录。它不自动合并或推送。
+
+## 运行路径
+
+工具与 HTTP 在[请求边界](../src/app/requests.ts)校验输入。独立工作树隔离变更，路径租约协调并发，执行器自身的沙箱和工具策略约束实际权限。未确认进程退出前不能把写权限交给下一执行器。
+
+维护单票与团队行为时，沿用三个入口。每个运行时只创建一个调度器，工单与团队共用同一 SQLite 连接。
+
+- [FleetRuntime](../src/app/runtime.ts) 组装宿主服务。单票和团队共用[工作树双遍取证](../src/worktree/evidence.ts)与[证据绑定](../src/app/evidence-binding.ts)。团队按缓存重建摘要，[团队门禁](../src/team/verification.ts)另行校验必选检查和独立审查回执。
+- [Scheduler](../src/app/scheduler.ts) 负责队列、并发和取消。[执行与结算](../src/app/scheduler-execution.ts)在同一任务上处理重试及显式启用的交接，等待重新准入时保留路径租约。
+- [TicketStore](../src/store/db.ts) 通过[运行与租约](../src/store/runs.ts)及[记录与事务](../src/store/records.ts)操作同一账本。[成本汇总](../src/store/cost.ts)保留两种预算口径。单票按步骤优先使用已报总数，团队逐次取总数与已知分项之和的较大值，并计入验收、通知等用量。缺测与实测零值分开记录。
+
+## 验收与恢复
+
+实现报告进入 ready 后，Gate 0 在宿主控制的隔离环境运行检查，Gate 1 对绑定到当前代次的证据作独立审查。变更证据后须重新取证。详见[验证契约](VERIFIER.md)。结果回传失败由补发队列处理，排查时先核对账本、trace 与会话归属，见[运维手册](OPERATOR.md#结果回传与补发队列)。
+
+## 决策和扩展边界
+
+- [ADR 索引](adr/README.md)记录 DEP 命名、单一执行主权、单一拆分责任方及默认关闭厂商编排的约束。
+- [集群架构](CLUSTER-ARCHITECTURE.md)描述协作设计。当前静态团队由宿主审批，默认关闭，旧 v1/v2 JSON 只读导入 SQLite v15。当前注册条件见[预设](PRESETS.md)。
+- [路线](ROADMAP.md)区分已交付能力与后续模块。早期[设计记录](archive/design.md)仅供追溯。
+
+## 开发验证
+
+推送和 PR 的 [CI](../.github/workflows/ci.yml) 在 Linux 和 macOS 执行核心检查。手动触发还运行 [评测测试](../evals/README.md)。真实 CLI 用例会使用模型和额度，仅在获得授权后开启。
+
+```sh
+pnpm check
+RUN_E2E=1 RUN_E2E_AGY=1 pnpm check
+```
+
+`pnpm check` 做类型检查、核心 Vitest 和构建。两个环境变量分别打开 Codex（含 resume）与 Antigravity（含 ACP permission gate）的真实 CLI 用例。运行前确认 CLI 登录、可用模型及额度。需要单独执行时，分别用 `RUN_E2E=1 pnpm test tests/e2e.test.ts tests/resume-e2e.test.ts` 和 `RUN_E2E_AGY=1 pnpm test tests/agy-e2e.test.ts tests/agy-gate-e2e.test.ts`。设置 `FLEET_E2E_CODEX_MODEL` 可让 Codex 新建与续跑用例显式指定测试模型。

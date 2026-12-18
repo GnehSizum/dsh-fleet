@@ -3,15 +3,15 @@ import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writ
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it } from 'vitest'
-import { migrateDatabase } from '../src/store/schema.ts'
-import { insertCost } from '../src/store/cost.ts'
-import { tempDir } from './support.ts'
-import { atomicJson, directory, selection } from '../evals/stage1/formal/m25-environment.mjs'
-import { account, Observer, RootMeter } from '../evals/stage1/formal/m25-observe.mjs'
-import { openFleet, waitForTicket } from '../evals/stage1/formal/m25-wait.mjs'
+import { migrateDatabase } from '../../src/store/schema.ts'
+import { insertCost } from '../../src/store/cost.ts'
+import { tempDir } from '../../tests/support.ts'
+import { atomicJson, directory, selection } from '../stage1/formal/m25-environment.mjs'
+import { account, Observer, RootMeter } from '../stage1/formal/m25-observe.mjs'
+import { openFleet, waitForTicket } from '../stage1/formal/m25-wait.mjs'
 import {
   budget, drive, entries, pending, plan, Protocol, readRecords, summarize, validateManifest,
-} from '../evals/stage1/formal/m25-runner.mjs'
+} from '../stage1/formal/m25-runner.mjs'
 
 const manifest = validateManifest()
 const slots = entries(manifest)
@@ -216,8 +216,8 @@ it.each(['result', 'status'])('reports a budget lock from %s before preflight an
   // Give the CLI and the synthetic batch separate roots, as required by --resume.
   const repo = await workspace()
   const formal = join(repo, 'evals/stage1/formal')
-  cpSync(join(import.meta.dirname, '../evals/stage1/formal'), formal, { recursive: true })
-  symlinkSync(join(import.meta.dirname, '../src'), join(repo, 'src'), 'dir')
+  cpSync(join(import.meta.dirname, '../stage1/formal'), formal, { recursive: true })
+  symlinkSync(join(import.meta.dirname, '../../src'), join(repo, 'src'), 'dir')
   const file = 'M25-BATCH-MANIFEST.json'
   writeFileSync(join(workDir, file), readFileSync(join(formal, file)))
   const path = join(directory(join(workDir, 'results')), '001.json')
