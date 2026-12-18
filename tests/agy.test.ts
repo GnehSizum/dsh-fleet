@@ -466,7 +466,8 @@ it.each(['L2', 'L3'] as const)('rejects a stale %s allow through ACP request_per
       mock.send(mock.message(text), { id: promptId, result: { stopReason: 'end_turn' } })
     }
   })
-  const currentRevision = () => store.getVersionedSetting('fleet.judge').revision
+  let policyRevision = 0
+  const currentRevision = () => policyRevision
   const judge: ToolJudge = {
     currentRevision,
     async review(_request, _worktree, _action, stage = 'L2') {
@@ -481,9 +482,7 @@ it.each(['L2', 'L3'] as const)('rejects a stale %s allow through ACP request_per
   const pending = schedule(new AgyAdapter(store, () => server.transport, judge)).enqueue(target)
   await waiting.promise
   expect(executed).not.toHaveBeenCalled()
-  store.updateVersionedSetting('fleet.judge', () => ({
-    value: '{"enabled":false}', actor: 'panel', action: 'judge.settings', before: {}, after: { enabled: false },
-  }))
+  policyRevision++
   release.resolve()
   expect(await pending).toMatchObject({ ok: true })
   expect(executed).not.toHaveBeenCalled()

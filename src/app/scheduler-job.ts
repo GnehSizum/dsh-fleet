@@ -4,15 +4,10 @@ import type { RunResult, StartSpec } from '../executors/adapter.ts'
 import type { ProcessStop } from '../executors/process.ts'
 import type { Report } from '../reports/schema.ts'
 import type { Ticket, TicketStore } from '../store/db.ts'
-import type { createModelCatalog } from './model-catalog.ts'
-import type { ModelOverrides } from './model-settings.ts'
-import type { PromptSettings } from './prompt-settings.ts'
-import type { createQuotaService } from './quota.ts'
+import type { HostQuota } from './quota.ts'
 import type { TraceEntry } from './trace.ts'
 
 export type AdapterDefaults = Pick<StartSpec, 'sandbox' | 'model' | 'effort' | 'timeoutMs' | 'idleTimeoutMs' | 'autoReview'>
-
-type Catalog = ReturnType<typeof createModelCatalog>
 
 export interface SchedulerOptions {
   maxConcurrent: number
@@ -22,13 +17,10 @@ export interface SchedulerOptions {
   pools?: Readonly<Record<AgentKind, number>>
   fallback?: DeploymentConfig['fallback']
   budget?: DeploymentConfig['budget']
-  quota?: ReturnType<typeof createQuotaService>
+  quota?: HostQuota
   defaults: ReadonlyMap<AgentKind, AdapterDefaults>
-  modelCatalog?: Pick<Catalog, 'current' | 'refresh'> & Partial<Pick<Catalog, 'status'>>
-  modelSettings?(): ModelOverrides
-  sessionModelSettings?(sessionId: string): ModelOverrides
-  judgeRevision?(): number
-  promptSettings?(): PromptSettings
+  judgeRevision?: number
+  prompt?: DeploymentConfig['prompt']
   prepare?(ticket: Ticket, signal: AbortSignal): Promise<Pick<Ticket, 'cwd' | 'branch' | 'baseCommit'>>
   checkTeamScope?(ticket: Ticket, signal: AbortSignal): Promise<boolean>
   artifacts?(ticket: Ticket, signal: AbortSignal, runId: string): Promise<Report['artifacts']>

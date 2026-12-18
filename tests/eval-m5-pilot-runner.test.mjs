@@ -6,7 +6,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, expect, it, vi } from 'vitest'
 import { tempDir } from './support.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
-import { createModelCatalog } from '../src/app/model-catalog.ts'
 import { CodexAdapter } from '../src/executors/codex.ts'
 import { waitForChange } from '../src/team/wait.ts'
 import { approvedPlan } from '../src/team/approval.ts'
@@ -549,8 +548,7 @@ it.each(pilot.order)('binds %s evidence through the actual Fleet tools and read-
     get: name => name === 'subagents' ? subagents : undefined,
     on(name, callback) { if (name === 'session/event') sessionEvent = callback },
     effect(setup) { close = setup() } }
-  const catalog = createModelCatalog(ctx, 'mock', async () => '{"models":[]}')
-  const fleet = new FleetRuntime(ctx, host.config, undefined, catalog)
+  const fleet = new FleetRuntime(ctx, host.config)
   const fake = async ({ cwd, title }) => {
     const task = host.frozen?.tasks.find(t => t.title === title) ?? host.input
     for (const path of task.context.ownedPaths) writeFileSync(join(cwd, path), path.startsWith('clamp')

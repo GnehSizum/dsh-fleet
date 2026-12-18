@@ -20,11 +20,6 @@ export function staleRun(ticket: Ticket, expected: ExpectedRun): boolean {
 }
 
 export abstract class RunStore extends TicketRecords {
-  recentRunModels(limit: number): Pick<ExecutionRun, 'kind' | 'model'>[] {
-    return this.db.prepare(`SELECT kind, model FROM runs WHERE started_at IS NOT NULL
-      ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(limit) as Pick<ExecutionRun, 'kind' | 'model'>[]
-  }
-
   getRun(runId: string): ExecutionRun | undefined {
     const row = this.db.prepare(`SELECT run_id AS runId, ticket_id AS ticketId, generation, kind,
       external_id AS externalId, host_id AS hostId, pid, pid_start AS pidStart,

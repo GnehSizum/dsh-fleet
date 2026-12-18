@@ -42,5 +42,6 @@
       l3:
         enabled: true
         timeoutMs: 15000
-    # Set prompt overrides in Agent Fleet → Settings → Prompts.
-    # Boundary, verification, and team notes are stored in Fleet's SQLite database.
+    # Optional static prompt text. Restart Fleet after changing this profile.
+    # prompt:
+    #   teamNotes: Keep changes focused and follow repository conventions.

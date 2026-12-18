@@ -16,7 +16,7 @@ import { teamGate, type Proofs } from './verification.ts'
 
 interface Host {
   evidence(ticket: Ticket, signal: AbortSignal): Promise<Evidence | undefined>
-  resolve(task: RequestedTask, session: string): Pick<PlannedTask, 'model' | 'effort'>
+  resolve(task: RequestedTask): Pick<PlannedTask, 'model' | 'effort'>
   create(ticketId: string, task: PlannedTask, repo: string, session: string, binding: TeamBinding): Ticket
   dispatched(ticket: Ticket): void
   error(error: unknown): void
@@ -52,7 +52,7 @@ export class Foreman extends TeamCoordinator {
     if (!this.available) throw new Error('Foreman unavailable')
     const plan = await approvedPlan(input, session, this.config, repo => this.worktrees.resolveBase(repo, this.shutdown.signal))
     for (const task of plan.tasks) {
-      const { model, effort } = this.host.resolve(task, session)
+      const { model, effort } = this.host.resolve(task)
       if (task.model !== model || task.effort !== effort) throw new Error('Approved model changed')
     }
     const { teamId, planDigest, approval, baseCommit } = plan

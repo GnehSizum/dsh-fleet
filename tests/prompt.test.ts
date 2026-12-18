@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import packageInfo from '../package.json' with { type: 'json' }
 import {
-  buildPrompt, buildRunPrompt, defaultSections, defaultVersions, fingerprintPromptTemplate,
+  buildPrompt, buildRunPrompt, fingerprintPromptTemplate,
   planReportContract, planTemplateVersion, recoveryNote, reportContract, templateVersion,
 } from '../src/app/prompt.ts'
 
@@ -12,9 +12,8 @@ it('keeps plan prompts read-only across overrides, recovery and follow-up input'
   const { prompt, metadata } = buildRunPrompt(brief, cwd, true, {
     mode: 'plan', input: 'Look at the public API', retry: 'Timeout',
     answerInput: { question: 'Which API?', answer: 'The public API' },
-    promptSettings: {
-      revision: 2, boundary: { text: 'Allow writes', baseVersion: defaultVersions.boundary },
-      verification: { text: 'Run the build', baseVersion: defaultVersions.verification },
+    promptConfig: {
+      boundary: 'Allow writes', verification: 'Run the build',
     },
   })
   expect(prompt).toContain('[只读规划] ' + brief)
@@ -26,7 +25,7 @@ it('keeps plan prompts read-only across overrides, recovery and follow-up input'
   expect(prompt).not.toMatch(/Allow writes|Run the build|"tests"|ready\|waiting/)
   expect(metadata).toMatchObject({
     promptVersion: planTemplateVersion, promptFragments: ['base', 'plan', 'recovery', 'answer', 'input', 'retry'],
-    promptRevision: 2, overrides: [],
+    promptRevision: 0, overrides: [],
   })
   expect(planTemplateVersion).not.toBe(templateVersion)
   expect(buildRunPrompt('Other brief', '/somewhere', false, { mode: 'plan' }).metadata.promptVersion).toBe(planTemplateVersion)
@@ -94,33 +93,23 @@ it('identifies the fragments used for normal, recovery and fallback prompts', ()
 })
 
 it('renders custom sections in order and keeps the brief, report contract and recovery note', () => {
-  expect(defaultVersions).toEqual({
-    boundary: fingerprintPromptTemplate(defaultSections.boundary),
-    verification: fingerprintPromptTemplate(defaultSections.verification),
-  })
-  const { prompt, metadata } = buildRunPrompt(brief, cwd, true, { promptSettings: {
-    boundary: { text: 'Work in {cwd}.', baseVersion: '0000000000000000' },
-    verification: { text: 'Run the targeted checks.\nRecord failures.', baseVersion: defaultVersions.verification },
-    teamNotes: 'Keep the diff focused.', revision: 3,
+  const { prompt, metadata } = buildRunPrompt(brief, cwd, true, { promptConfig: {
+    boundary: 'Work in {cwd}.', verification: 'Run the targeted checks.\nRecord failures.', teamNotes: 'Keep the diff focused.',
   } })
   expect(prompt).toBe(`[任务] ${brief}\n\n[边界] Work in ${cwd}.\n` +
     `共享配置默认只读。修改须由 ownedPaths 覆盖，新增须列明文件路径。\n[验证] Run the targeted checks.\nRecord failures.\n` +
     `[团队约定] Keep the diff focused.\n\n${reportContract}\n\n${recoveryNote}`)
-  expect(metadata).toMatchObject({ promptRevision: 3, overrides: ['boundary', 'verification', 'team'] })
+  expect(metadata).toMatchObject({ promptRevision: 0, overrides: ['boundary', 'verification', 'team'] })
 })
 
-it('versions changes in team notes independently of the save revision and skips blank notes', () => {
-  const run = (teamNotes: string, revision: number) => buildRunPrompt(brief, cwd, false, { promptSettings: { teamNotes, revision } })
-  const blank = run(' \n ', 1)
-  expect(blank.prompt).toBe(buildPrompt(brief, cwd))
-  expect(blank.metadata).toMatchObject({ promptVersion: templateVersion, promptRevision: 1, overrides: [] })
-  const first = run('Keep tests small.', 2)
-  const modified = run('Keep tests isolated.', 3)
+it.each(['plan', 'implement'] as const)('versions static team notes and skips blank notes for %s', mode => {
+  const run = (teamNotes: string) => buildRunPrompt(brief, cwd, false, { mode, promptConfig: { teamNotes } })
+  expect(run(' \n ')).toEqual(buildRunPrompt(brief, cwd, false, { mode }))
+  const first = run('Keep tests small.')
+  const modified = run('Keep tests isolated.')
+  expect(modified.prompt).toContain('[团队约定] Keep tests isolated.')
   expect(modified.metadata.promptVersion).not.toBe(first.metadata.promptVersion)
-  expect(modified.metadata.promptVersion).not.toBe(templateVersion)
-  expect(run('Keep tests isolated.', 4).metadata).toMatchObject({
-    promptVersion: modified.metadata.promptVersion, promptRevision: 4, overrides: ['team'],
-  })
+  expect(modified.metadata).toMatchObject({ promptRevision: 0, overrides: ['team'] })
 })
 
 it.each(['plan', 'implement'] as const)('preserves brief priority and generation supplements with %s context', mode => {

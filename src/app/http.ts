@@ -4,15 +4,11 @@ import { z } from 'zod'
 import { defaultTicketLimit, maxTicketLimit, ticketStateFilters } from '../store/db.ts'
 import { maxBatchReadSize } from '../contracts.ts'
 import { controlUpdateSchema } from './control.ts'
-import { judgeSettingsUpdateSchema } from './judge-settings.ts'
-import { modelRevisionSchema, modelSettingsUpdateSchema, sessionIdSchema, sessionModelSettingsUpdateSchema } from './model-settings.ts'
-import { promptResetSchema, promptUpdateSchema } from './prompt-settings.ts'
 import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
-type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' |
-  'acknowledge' | 'markBatchRead' | 'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
-  'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>
+type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
+  'acknowledge' | 'markBatchRead'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
 const acknowledgeBody = z.strictObject({ acknowledged: z.boolean() })
@@ -20,16 +16,13 @@ const batchReadBody = z.strictObject({
   ticketIds: z.array(trimmedText.max(128)).min(1).max(maxBatchReadSize),
 })
 const redeliverBody = z.strictObject({ runKey: trimmedText.max(256) })
-const resetBody = z.strictObject({})
-const sessionModelsPath = '/fleet/api/session/models'
-const optionalKind = executorKind.optional()
 const ticketQuery = z.object({
   state: z.enum(ticketStateFilters).optional(),
   cluster: z.literal('true').transform(() => true as const).optional(),
   ticketId: ticketIdSchema.max(128).optional(),
   deliveryIssues: z.literal('true').transform(() => true as const).optional(),
   needs: z.literal('true').transform(() => true as const).optional(),
-  kind: optionalKind,
+  kind: executorKind.optional(),
   repo: z.string().min(1).max(4096).startsWith('/').regex(/^[^\0]+$/).optional(),
   includeRepos: z.literal('true').transform(() => true as const).optional(),
   q: z.string().max(200).optional(),
@@ -60,12 +53,6 @@ function json(res: ServerResponse, status: number, value: unknown): void {
     'x-content-type-options': 'nosniff',
   })
   res.end(JSON.stringify(value))
-}
-
-function settingsResult(res: ServerResponse, result: { status: 200; body: unknown } |
-  { status: 409; body: { error: string } }): void {
-  const { status, body } = result
-  json(res, status, status === 409 ? { ...body, code: body.error, ticketId: null } : body)
 }
 
 async function readBody(req: IncomingMessage, empty?: unknown): Promise<unknown> {
@@ -108,15 +95,6 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
       try {
         if (req.method === 'GET' && pathname === '/fleet/api/health') {
           json(res, 200, await fleet.health())
-        } else if (pathname === '/fleet/api/quota' && (req.method === 'GET' || req.method === 'POST')) {
-          const sources = url.searchParams.getAll('source')
-          const source = optionalKind.safeParse(sources[0])
-          if (sources.length > 1 || !source.success) {
-            json(res, 400, { error: 'Invalid quota source' })
-            return
-          }
-          const force = req.method === 'POST'
-          json(res, 200, source.data ? await fleet.quota(force, source.data) : await fleet.quota(force))
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {
           json(res, 200, fleet.control())
         } else if (req.method === 'POST' && pathname === '/fleet/api/control') {
@@ -129,81 +107,6 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
             return
           }
           json(res, 200, fleet.control(body))
-        } else if (req.method === 'GET' && pathname === '/fleet/api/judge') {
-          json(res, 200, fleet.judgeSettings())
-        } else if (req.method === 'POST' && (pathname === '/fleet/api/judge' || pathname === '/fleet/api/judge/reset')) {
-          const reset = pathname.endsWith('/reset')
-          let body: z.output<typeof judgeSettingsUpdateSchema>
-          try {
-            const raw = await readBody(req, reset ? {} : undefined)
-            body = reset ? resetBody.parse(raw) : judgeSettingsUpdateSchema.parse(raw)
-          } catch {
-            req.resume()
-            json(res, 400, { error: 'Invalid Fleet judge body' })
-            return
-          }
-          json(res, 200, reset ? fleet.resetJudgeSettings() : fleet.updateJudgeSettings(body))
-        } else if (req.method === 'GET' && pathname === '/fleet/api/prompt') {
-          json(res, 200, fleet.promptSettings())
-        } else if (req.method === 'POST' && (pathname === '/fleet/api/prompt' || pathname === '/fleet/api/prompt/reset')) {
-          const reset = pathname.endsWith('/reset')
-          let body: z.output<typeof promptUpdateSchema>
-          try {
-            const raw = await readBody(req, reset ? {} : undefined)
-            body = reset ? promptResetSchema.parse(raw) : promptUpdateSchema.parse(raw)
-          } catch {
-            req.resume()
-            json(res, 400, { error: 'Invalid Fleet prompt body' })
-            return
-          }
-          settingsResult(res, fleet.updatePromptSettings(body, reset))
-        } else if (req.method === 'GET' && pathname === '/fleet/api/models') {
-          await fleet.modelCatalog.refresh()
-          json(res, 200, fleet.modelSettings())
-        } else if (req.method === 'POST' && pathname === '/fleet/api/models') {
-          let body: z.output<typeof modelSettingsUpdateSchema>
-          try {
-            body = modelSettingsUpdateSchema.parse(await readBody(req))
-          } catch {
-            req.resume()
-            json(res, 400, { error: 'Invalid Fleet models body' })
-            return
-          }
-          settingsResult(res, fleet.updateModelSettings(body))
-        } else if ((req.method === 'GET' && pathname === sessionModelsPath) ||
-          (req.method === 'POST' && pathname === sessionModelsPath + '/reset')) {
-          const sessions = url.searchParams.getAll('session')
-          const session = sessionIdSchema.safeParse(sessions.length === 1 ? sessions[0] : undefined)
-          if (!session.success) {
-            req.resume()
-            json(res, 400, { error: 'Invalid Fleet session id' })
-            return
-          }
-          if (req.method === 'GET') {
-            await fleet.modelCatalog.refresh()
-            json(res, 200, fleet.sessionModelSettings(session.data))
-            return
-          }
-          let body: z.output<typeof modelRevisionSchema>
-          try {
-            body = modelRevisionSchema.parse(await readBody(req, {}))
-          } catch {
-            req.resume()
-            json(res, 400, { error: 'Invalid Fleet session models body' })
-            return
-          }
-          settingsResult(res, fleet.updateSessionModelSettings(session.data, body, true))
-        } else if (req.method === 'POST' && pathname === sessionModelsPath) {
-          let body: z.output<typeof sessionModelSettingsUpdateSchema>
-          try {
-            body = sessionModelSettingsUpdateSchema.parse(await readBody(req))
-          } catch {
-            req.resume()
-            json(res, 400, { error: 'Invalid Fleet session models body' })
-            return
-          }
-          const { session, ...changes } = body
-          settingsResult(res, fleet.updateSessionModelSettings(session, changes))
         } else if (req.method === 'GET' && pathname === '/fleet/api/tickets') {
           const query = ticketQuery.safeParse(Object.fromEntries(url.searchParams))
           if (!query.success || url.searchParams.getAll('session').length > 1 || url.searchParams.getAll('repo').length > 1 ||

@@ -357,11 +357,14 @@ it('backs up v14 and adds empty team indexes without rewriting old settings, tic
   const old = new TicketStore(path)
   const ticket = old.createTicket({ id: 'member', title: 'Old', brief: 'Task', kind: 'codex', repo: dir, cwd: dir, branch: 'old' })
   old.setSetting('team.approval.old', 'used')
+  old.setSetting('fleet.prompt', 'legacy-invalid-json')
   old.appendAudit(ticket.id, 'foreman', 'team_dispatch', 'original')
   const run = old.beginRun(ticket, 'host')!
+  old.updateRun(run, { model: 'prior', modelSource: 'session', effort: 'low', effortSource: 'panel', promptRevision: 4 })
   old.finishRun(run, 'ready', { state: 'ready', summary: 'done', usage: { totalTokens: 17 } }, 'done')
   old.close()
   using db = new DatabaseSync(path)
+  db.exec("INSERT INTO session_models VALUES ('root', '{}', 3, 210)")
   db.exec(`DROP VIEW team_denied; DROP TABLE team_imports; DROP TABLE team_attempts;
     DROP TABLE team_tasks; DROP TABLE teams; PRAGMA user_version = 14`)
   const upgraded = new TicketStore(path)
@@ -373,9 +376,27 @@ it('backs up v14 and adds empty team indexes without rewriting old settings, tic
     for (const table of ['teams', 'team_tasks', 'team_attempts', 'team_imports']) {
       expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([])
     }
+    expect(upgraded.hasLegacyOverrides()).toBe(true)
+    expect(upgraded.getSetting('fleet.prompt')).toBe('legacy-invalid-json')
+    expect(db.prepare('SELECT * FROM session_models').all()).toEqual(backup.prepare('SELECT * FROM session_models').all())
+    expect(upgraded.getRun(run)).toMatchObject({
+      model: 'prior', modelSource: 'session', effort: 'low', effortSource: 'panel', promptRevision: 4,
+    })
     expect(upgraded.getSetting('team.approval.old')).toBe('used')
     expect(upgraded.teamBinding(ticket.id)).toBe('original')
     expect(upgraded.getTicket(ticket.id)?.currentRunId).toBe(run)
     expect(upgraded.costSummary(ticket.id)?.total.totalTokens).toBe(17)
   } finally { upgraded.close() }
+})
+
+it('can open a v15 database without the retired session settings table', () => {
+  new TicketStore(path).close()
+  using db = new DatabaseSync(path)
+  db.exec('DROP TABLE session_models')
+  const reopened = new TicketStore(path)
+  try {
+    expect(reopened.hasLegacyOverrides()).toBe(false)
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'session_models'").get()).toBeUndefined()
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 15 })
+  } finally { reopened.close() }
 })

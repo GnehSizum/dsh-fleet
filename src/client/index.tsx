@@ -39,9 +39,9 @@ const zh = {
   review: '审查', unreviewed: '未审查', passed: '通过', changes_requested: '需修改', insufficient_evidence: '证据不足',
   debugPass: '调试降级通过（非生产）', legacyPass: '历史通过（未核实模型）',
   needsFix: '需修复', reviewedGeneration: '审查代次 {generation}', blocker: '阻断', major: '严重', minor: '轻微',
-  modelRetryConflict: '模型与推理档位不兼容，请按最新目录调整。',
+  modelRetryConflict: '模型与推理档位不兼容，请检查工单和部署配置。',
   slots: '全局占用 {used}/{limit}，剩余 {free} 槽', queueCounts: '排队 {queued} · 退避 {backoff}',
-  selected: '已选中', queuePaused: '已暂停', queueCatalog: '等待模型目录', queueGlobal: '全局已满', queuePool: '{kind} 池已满',
+  selected: '已选中', queuePaused: '已暂停', queueGlobal: '全局已满', queuePool: '{kind} 池已满',
   queueDispatch: '等待派工', transient: '临时错误',
   limitsHint: '默认全局 4 槽，各池最多 2 槽。例如 Codex 和 DeepSeek 各占 2 槽时，Antigravity 也要等待。暂停或调低上限不会中断在途任务，只限制后续启动。',
   repoLimitHint: '部署配置 schedule.repoConcurrency 默认为 0。设为正整数后，各仓库轮流派工，每个仓库最多同时运行该数量的工单。',
@@ -110,7 +110,7 @@ const zh = {
   deliveryAttempts: '失败计数 {count}', deliveryLastError: '末次错误',
   controlLoadError: '无法加载派工控制。',
   controlSaveError: '无法更新派工控制。', invalidLimits: '并发上限须为大于等于 1 的整数。',
-  settings: '设置', settingsIntro: '暂停和并发上限对所有会话生效。模型、提示词和审查策略请通过配置或 API 管理。', dispatchControl: '派工控制', saved: '已保存',
+  settings: '设置', settingsIntro: '暂停和并发上限对所有会话生效。模型、提示词和审查策略请通过部署配置管理。', dispatchControl: '派工控制', saved: '已保存',
   model: '模型', effort: '推理强度', modelDefault: '执行器默认', executionConfig: '执行配置', noExecutionConfig: '暂无记录',
   ticket: '单次', panelSource: '全局覆盖', sessionSource: '会话', config: '配置', warning: '警告', model_reported: '执行器报告模型',
   revision: '修订号 {revision}', runGeneration: '代次',
@@ -140,9 +140,9 @@ const en: Record<keyof typeof zh, string> = {
   review: 'Review', unreviewed: 'Not reviewed', passed: 'Passed', changes_requested: 'Changes requested', insufficient_evidence: 'Insufficient evidence',
   debugPass: 'Debug override (non-production)', legacyPass: 'Historical pass (models unverified)',
   needsFix: 'Needs fix', reviewedGeneration: 'Reviewed generation {generation}', blocker: 'Blocker', major: 'Major', minor: 'Minor',
-  modelRetryConflict: 'Model and effort are incompatible. Check the latest catalog.',
+  modelRetryConflict: 'Model and effort are incompatible. Check the ticket and deployment configuration.',
   slots: 'Global slots {used}/{limit} · {free} free', queueCounts: 'Queued {queued} · Backing off {backoff}',
-  selected: 'Selected', queuePaused: 'Paused', queueCatalog: 'Waiting for catalog', queueGlobal: 'Global limit reached', queuePool: '{kind} pool full',
+  selected: 'Selected', queuePaused: 'Paused', queueGlobal: 'Global limit reached', queuePool: '{kind} pool full',
   queueDispatch: 'Awaiting dispatch', transient: 'Transient error',
   limitsHint: 'By default there are 4 shared slots and a limit of 2 per pool. If Codex and DeepSeek each use 2, Antigravity must wait. Pausing or lowering limits leaves active tasks running and limits new starts.',
   repoLimitHint: 'The deployment setting schedule.repoConcurrency defaults to 0. Set a positive integer to rotate between repositories and cap concurrent tickets per repository.',
@@ -212,7 +212,7 @@ const en: Record<keyof typeof zh, string> = {
   deliveryAttempts: '{count} recorded failures', deliveryLastError: 'Last error',
   controlLoadError: 'Could not load dispatch controls.',
   controlSaveError: 'Could not update dispatch controls.', invalidLimits: 'Limits must be whole numbers of at least 1.',
-  settings: 'Settings', settingsIntro: 'Pause and concurrency limits apply to all sessions. Manage models, prompts and review policies through configuration or the API.', dispatchControl: 'Dispatch controls', saved: 'Saved',
+  settings: 'Settings', settingsIntro: 'Pause and concurrency limits apply to all sessions. Manage models, prompts and review policies through the deployment configuration.', dispatchControl: 'Dispatch controls', saved: 'Saved',
   model: 'Model', effort: 'Reasoning effort', modelDefault: 'Executor default', executionConfig: 'Execution configuration', noExecutionConfig: 'No launch data',
   ticket: 'Dispatch', panelSource: 'Global override', sessionSource: 'Session', config: 'Configuration', warning: 'Warning', model_reported: 'Executor reported model',
   revision: 'Revision {revision}', runGeneration: 'Generation',
@@ -518,7 +518,7 @@ function DispatchLoad({ t, data: { load, pressure, limits } }: { t: T; data: Con
   if (!pressure) return null
   const { reasons, backoff, remaining, circuit } = pressure
   const queue = [
-    [t('queuePaused'), reasons.paused], [t('queueCatalog'), reasons.catalog], [t('queueGlobal'), reasons.global],
+    [t('queuePaused'), reasons.paused], [t('queueGlobal'), reasons.global],
     ...executorKinds.map(kind => [t('queuePool', { kind: agentLogos[kind].name }), reasons[kind]]), [t('queueDispatch'), reasons.dispatch],
   ]
   return <div className="fleet-wrap">

@@ -17,7 +17,6 @@ export { maxAttempts } from './scheduler-policy.ts'
 
 interface Dispatch {
   job: Job
-  catalog?: 'pending' | 'ready'
   resume?: () => void
 }
 
@@ -147,9 +146,9 @@ export class Scheduler extends SchedulerExecution {
 
   pressure() {
     const { maxConcurrent, pools } = this.limits
-    const reasons = { paused: 0, catalog: 0, global: 0, codex: 0, agy: 0, ds: 0, dispatch: 0 }
-    for (const { job: { ticket: { kind } }, catalog } of this.queue) {
-      const reason = this.paused ? 'paused' : catalog === 'pending' ? 'catalog' : this.active >= maxConcurrent ? 'global'
+    const reasons = { paused: 0, global: 0, codex: 0, agy: 0, ds: 0, dispatch: 0 }
+    for (const { job: { ticket: { kind } } } of this.queue) {
+      const reason = this.paused ? 'paused' : this.active >= maxConcurrent ? 'global'
         : this.activeByKind[kind] >= pools[kind] ? kind : 'dispatch'
       reasons[reason]++
     }
@@ -318,8 +317,8 @@ export class Scheduler extends SchedulerExecution {
   }
 
   private nextDispatch(skipped: Set<Dispatch>): number {
-    const available = ({ job: { slot, ticket: { id, kind } }, catalog }: Dispatch) =>
-      !this.frozen.has(id) && catalog !== 'pending' && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind]
+    const available = ({ job: { slot, ticket: { id, kind } } }: Dispatch) =>
+      !this.frozen.has(id) && slot === undefined && this.activeByKind[kind] < this.limits.pools[kind]
     const limit = this.options.repoConcurrency
     if (!limit) return this.queue.findIndex(entry => !skipped.has(entry) && available(entry))
 
@@ -366,20 +365,6 @@ export class Scheduler extends SchedulerExecution {
         this.queue.splice(index, 1)
         this.settle(job, failure('cancelled', 'Static dispatch stopped'))
         continue
-      }
-      const settings = this.options.defaults.get(kind)
-      if (!resume && !entry.catalog && kind !== 'agy' && this.options.modelCatalog && settings) {
-        // Leave the slot available to unrelated jobs while the first lookup is pending.
-        const waiting = this.policy.resolveConfig(job, settings).model && this.resources.refreshCatalog(job)
-        if (waiting) {
-          entry.catalog = 'pending'
-          void waiting.then(() => {
-            entry.catalog = 'ready'
-            this.pump()
-          })
-          continue
-        }
-        entry.catalog = 'ready'
       }
       try {
         if (!this.resources.acquireLease(job)) {

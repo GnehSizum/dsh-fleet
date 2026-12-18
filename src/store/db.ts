@@ -6,7 +6,7 @@ import {
   type ReviewRequest, type ReviewSummary,
 } from '../app/review.ts'
 import { redact } from '../app/redact.ts'
-import type { RetryModel } from '../app/model-settings.ts'
+import { retryModelSchema, type RetryModel } from '../app/model-settings.ts'
 import type { AnswerRequest, AppendInputRequest, RetryRequest } from '../app/requests.ts'
 import {
   type Ticket, type AnswerResult, reviewMetadata, type ContinuationResult, type TicketInput,
@@ -62,9 +62,8 @@ export class TicketStore extends RunStore {
       ORDER BY attention.generation DESC LIMIT 1`).get(runId) as { question: string; answer: string } | undefined
   }
 
-  retryTicket(ticketId: string, request: RetryRequest,
-    validate?: (ticket: Ticket, overrides: RetryModel) => string | undefined): ContinuationResult {
-    return this.write(() => this.continueTicket(ticketId, request, 'retry', undefined, request.overrides, validate))
+  retryTicket(ticketId: string, request: RetryRequest): ContinuationResult {
+    return this.write(() => this.continueTicket(ticketId, request, 'retry', undefined, request.overrides))
   }
 
   appendInput(ticketId: string, request: AppendInputRequest): ContinuationResult {
@@ -72,8 +71,7 @@ export class TicketStore extends RunStore {
   }
 
   private continueTicket(ticketId: string, request: RetryRequest, kind: TicketInput['kind'], text?: string,
-    overrides?: RetryModel, validate?: (ticket: Ticket, overrides: RetryModel) => string | undefined,
-    teamRework?: TeamBinding): ContinuationResult {
+    overrides?: RetryModel, teamRework?: TeamBinding): ContinuationResult {
     const { requestId } = request
     const ticket = this.getTicket(ticketId)
     if (!ticket) return { status: 404 }
@@ -98,11 +96,10 @@ export class TicketStore extends RunStore {
 
     const generation = ticket.generation + 1
     if (overrides) {
-      if (request.expectedGeneration === undefined || (ticket.kind === 'agy' && overrides.effort != null)) {
+      if (!retryModelSchema.safeParse(overrides).success || request.expectedGeneration === undefined ||
+          (ticket.kind === 'agy' && overrides.effort != null)) {
         return { status: 409, code: 'invalid_retry_model' }
       }
-      const code = validate?.(ticket, overrides)
-      if (code) return { status: 409, code }
       this.db.prepare('UPDATE tickets SET model = ?, effort = ?, model_kind = kind WHERE id = ?')
         .run(overrides.model?.trim() ?? null, overrides.effort ?? null, ticketId)
     }
@@ -250,7 +247,7 @@ export class TicketStore extends RunStore {
           findingSignature(JSON.parse(String(last.findings))) === findingSignature(review.findings))) return
       const checks = this.evidenceChecks({ ticketId: id, generation, runId: currentRunId, reportId: review.reportId, head: review.head })
       const request = { requestId: binding.requestId, expectedGeneration: generation, expectedRunId: currentRunId }
-      const result = this.continueTicket(id, request, 'input', reworkText(review, checks), undefined, undefined, binding)
+      const result = this.continueTicket(id, request, 'input', reworkText(review, checks), undefined, binding)
       if (result.status !== 200 || !result.queued) return
       this.db.prepare('UPDATE reviews SET rework = 1 WHERE request_id = ?').run(reviewRequestId)
       return result.queued

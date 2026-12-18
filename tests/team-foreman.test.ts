@@ -8,7 +8,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { approve } from '../scripts/approve-team.ts'
 import { fileHash } from '../src/team/approval.ts'
-import { createModelCatalog } from '../src/app/model-catalog.ts'
 import { matchesEvidence, matchesReview, matchesTree } from '../src/app/evidence-binding.ts'
 import { summarizeChecks, summarizeVerification } from '../src/app/verification.ts'
 import { recordedTree } from '../src/team/snapshot.ts'
@@ -112,14 +111,13 @@ async function mount(maxConcurrency = 2, enabled = true, degraded = false) {
     get: (name: string) => name === 'subagents' ? { startActivation: runVerifier } : undefined,
     effect: (setup: () => () => Promise<void>) => { close = setup() },
   } as unknown as Context
-  const catalog = createModelCatalog(ctx, 'mock', async () => '{"models":[]}')
   const config = Config({ stateDir: dir, team: { enabled, maxConcurrency }, deliver: { enabled: false },
     verification: { allowedCommands: [...allowedCommands], maxOutputBytes: 128 } })
   if (degraded) Object.assign(config.review, { requireCrossFamily: false, degradationReason: 'test', degradationScope: 'local' })
   hashes = []
   config.team.approvalHashes = hashes
   verification = config.verification
-  fleet = new FleetRuntime(ctx, config, undefined, catalog)
+  fleet = new FleetRuntime(ctx, config)
   fleet.mount()
   await fleet.whenRecovered()
 }
@@ -168,8 +166,6 @@ it('validates approval, fixed DAG, model constraints, confinement and limits bef
       { model: ' ' }, { model: 'bad model' }, { effort: 'auto' }, { context: { ownedPaths: ['b'] } },
     ].map(patch => ({ tasks: [{ ...a, ...patch }] })),
   ]) expect(await submit({ ...valid, ...change })).toMatchObject({ status: 400 })
-  vi.spyOn(fleet.modelCatalog, 'current').mockReturnValue({ codex: [{ id: 'm', name: 'm', efforts: ['low'] }], ds: [], agy: [] })
-  expect(await start(plan({ ...a, model: 'm', effort: 'high' }))).toMatchObject({ status: 400 })
   await close()
   await mount(1)
   expect(await start(plan(a))).toMatchObject({ status: 400 })
@@ -344,7 +340,6 @@ it('claims an approval once under concurrent starts, persists its audit and refu
 
 it('binds the approval to the initiating session, freezes explicit models and closes all v1 mutation paths', async () => {
   fleet.control({ paused: true })
-  fleet.updateModelSettings({ codex: { model: 'approved-model', effort: 'high' } })
   const input = await authorize(plan({ ...task('a', ['./a/']), model: 'approved-model', effort: 'high', context: { goal: 'keep this' } }))
   const response = await submit(input)
   expect(response).toMatchObject({ status: 200, teamId, planDigest: expect.stringMatching(/^[a-f0-9]{64}$/) })
@@ -355,7 +350,7 @@ it('binds the approval to the initiating session, freezes explicit models and cl
   expect(tasks[0]).toMatchObject({ model: 'approved-model', effort: 'high', ownedPaths: ['a'] })
   for (const method of ['createTeam', 'addTask', 'transitionTask', 'startAttempt', 'transitionAttempt',
     'recordAttemptResult', 'finalizeAttempt']) expect(fleet.teams).not.toHaveProperty(method)
-  fleet.updateModelSettings({ codex: { model: 'changed', effort: 'low' } })
+  store.setSetting('fleet.models', JSON.stringify({ codex: { model: 'changed', effort: 'low' }, revision: 1 }))
   fleet.control({ paused: false })
   await launched('a')
   const { spec } = workers.get('a')!
@@ -1374,8 +1369,11 @@ it('loads an earlier v2 terminal ledger without synthesizing provenance or repla
     delete entry.upstream
     if (entry.planDigest) entry.planDigest = legacy.planDigest
   }
-  await legacySnapshot(JSON.stringify(legacy))
+  const bytes = JSON.stringify(legacy)
+  await legacySnapshot(bytes)
+  store.setSetting('fleet.models', 'invalid legacy JSON')
   await mount()
+  expect(await readFile(ledgerPath(), 'utf8')).toBe(bytes)
   expect(await report()).toMatchObject({ baseCommit: null, state: 'succeeded', tasks: [
     { upstream: null, attempts: [{ upstream: null }], baselineConflicts: null },
   ] })

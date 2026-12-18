@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto'
 import { renderContext, type ContextPack } from './context.ts'
 import packageInfo from '../../package.json' with { type: 'json' }
 import type { TicketMode } from '../executors/adapter.ts'
-import { promptSections, type PromptSection } from '../contracts.ts'
-import type { PromptSettings } from './prompt-settings.ts'
+import type { DeploymentConfig } from '../deployment.ts'
+
+type PromptConfig = Partial<DeploymentConfig['prompt']>
+const promptSections = ['boundary', 'verification'] as const
 
 export const defaultSections = {
   boundary: '只允许修改 {cwd}。不 push、不 merge、不安装全局依赖、不读取或输出凭据、不改任务无关文件。',
@@ -45,16 +47,16 @@ interface PromptOptions {
   answerInput?: { question: string; answer: string }
   input?: string
   retry?: string
-  promptSettings?: PromptSettings
+  promptConfig?: PromptConfig
 }
 
 export function buildPrompt(brief: string, cwd: string, recovered = false, options: PromptOptions = {}): string {
-  const { mode, fallbackFrom, failure, answerInput, input, retry, promptSettings } = options
+  const { mode, fallbackFrom, failure, answerInput, input, retry, promptConfig } = options
   const context = options.context ? `\n\n${renderContext(options.context)}` : ''
   const answerNote = answerInput
     ? `[补充] 上一轮的问题：${answerInput.question}\n[补充] 用户回答：${answerInput.answer}\n`
     : ''
-  const teamNotes = promptSettings?.teamNotes
+  const teamNotes = promptConfig?.teamNotes
   if (mode === 'plan') {
     const inputNote = input === undefined ? '' : `[补充] ${input}\n`
     const retryNote = retry === undefined ? '' : `[重试] 上一轮失败：${retry}。\n`
@@ -73,8 +75,8 @@ ${planReportContract}`
   const retryNote = retry === undefined
     ? ''
     : `[重试] 上一次失败：${retry}。先检查 worktree 已有改动，不要重做已完成部分。\n`
-  const boundary = (promptSettings?.boundary?.text ?? defaultSections.boundary).replaceAll('{cwd}', () => cwd)
-  const verification = promptSettings?.verification?.text ?? defaultSections.verification
+  const boundary = (promptConfig?.boundary ?? defaultSections.boundary).replaceAll('{cwd}', () => cwd)
+  const verification = promptConfig?.verification ?? defaultSections.verification
   return `${fallbackNote}${answerNote}${inputNote}${retryNote}[任务] ${brief}${context}
 
 [边界] ${boundary}
@@ -88,16 +90,11 @@ export function fingerprintPromptTemplate(template: string): string {
   return createHash('sha256').update(template).digest('hex').slice(0, 16)
 }
 
-export const defaultVersions = {
-  boundary: fingerprintPromptTemplate(defaultSections.boundary),
-  verification: fingerprintPromptTemplate(defaultSections.verification),
-}
-
 // Render every static fragment with fixed placeholders for all runtime inputs.
-function versionOf(promptSettings?: PromptSettings, mode: TicketMode = 'implement', withContext = false): string {
+function versionOf(promptConfig?: PromptConfig, mode: TicketMode = 'implement', withContext = false): string {
   return fingerprintPromptTemplate(buildPrompt('<brief>', '{cwd}', true, {
     fallbackFrom: '<executor>', failure: '<failure>', answerInput: { question: '<question>', answer: '<answer>' },
-    input: '<input>', retry: '<reason>', promptSettings, mode,
+    input: '<input>', retry: '<reason>', promptConfig, mode,
     context: withContext ? { goal: '<context>' } : undefined,
   }))
 }
@@ -110,11 +107,11 @@ export interface PromptMetadata {
   promptFragments: string[]
   packageVersion: string
   promptRevision: number
-  overrides: (PromptSection | 'team')[]
+  overrides: (typeof promptSections[number] | 'team')[]
 }
 
 export function buildRunPrompt(brief: string, cwd: string, recovered: boolean, options: PromptOptions = {}) {
-  const { mode = 'implement', promptSettings } = options
+  const { mode = 'implement', promptConfig } = options
   const planning = mode === 'plan'
   const promptFragments = planning ? ['base', 'plan'] : ['base']
   if (options.context) promptFragments.push('context')
@@ -123,12 +120,12 @@ export function buildRunPrompt(brief: string, cwd: string, recovered: boolean, o
   if (options.answerInput) promptFragments.push('answer')
   if (options.input !== undefined) promptFragments.push('input')
   if (options.retry !== undefined) promptFragments.push('retry')
-  const overrides: PromptMetadata['overrides'] = planning ? [] : promptSections.filter((section) => promptSettings?.[section])
-  if (promptSettings?.teamNotes?.trim()) overrides.push('team')
+  const overrides: PromptMetadata['overrides'] = planning ? [] : promptSections.filter((section) => promptConfig?.[section])
+  if (promptConfig?.teamNotes?.trim()) overrides.push('team')
   const metadata: PromptMetadata = {
     promptVersion: overrides.length || options.context
-      ? versionOf(promptSettings, mode, !!options.context) : planning ? planTemplateVersion : templateVersion,
-    promptFragments, packageVersion: packageInfo.version, promptRevision: promptSettings?.revision ?? 0, overrides,
+      ? versionOf(promptConfig, mode, !!options.context) : planning ? planTemplateVersion : templateVersion,
+    promptFragments, packageVersion: packageInfo.version, promptRevision: 0, overrides,
   }
   return { prompt: buildPrompt(brief, cwd, recovered, options), metadata }
 }

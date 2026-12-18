@@ -1,9 +1,9 @@
-import { modelEffortConflict, type AgentKind } from '../contracts.ts'
+import type { AgentKind } from '../contracts.ts'
 import type { RunResult, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
 import { providerHint } from '../executors/errors.ts'
 import type { Ticket, TicketStore } from '../store/db.ts'
-import { resolveExecutionConfig, ticketOverrides, type ExecutionConfig, type ModelSource } from './model-settings.ts'
+import { resolveExecutionConfig, ticketOverrides, type ExecutionConfig } from './model-settings.ts'
 import type { Job, AdapterDefaults, SchedulerOptions } from './scheduler-job.ts'
 
 // Never infer retry permission from worker summaries or diagnostic text.
@@ -16,7 +16,6 @@ export const retryDelays = [15_000, 60_000]
 export const maxAttempts = retryDelays.length + 1
 export const circuitMs = 10 * 60_000
 const fallbackExclusions = new Set(['cancelled', 'policy_violation', 'invalid_report', 'unsupported_kind', 'circuit_open'])
-const sourceLabel: Record<ModelSource, string> = { ticket: '工单', session: '会话', panel: '面板', config: '配置' }
 
 export function circuitFailure(kind: AgentKind): RunResult {
   return failure('circuit_open', `${kind} 暂停派工。${providerHint}如遇供应商限流，请稍后重试。`)
@@ -73,20 +72,9 @@ export class DispatchPolicy {
   }
 
   resolveConfig({ ticket, approved }: Job, settings: AdapterDefaults): ExecutionConfig {
-    const { kind, initiatorSession } = ticket
-    if (approved) return resolveExecutionConfig(kind, {}, undefined, undefined, ticket)
-    const session = initiatorSession ? this.options.sessionModelSettings?.(initiatorSession) : undefined
-    return resolveExecutionConfig(kind, settings, this.options.modelSettings?.()[kind],
-      session?.[kind], ticketOverrides(ticket))
-  }
-
-  invalidConfig(kind: AgentKind, config: ExecutionConfig) {
-    const { model, effort, modelSource, effortSource } = config
-    const conflict = effort && modelEffortConflict(this.options.modelCatalog?.current()[kind], model, effort)
-    if (conflict && modelSource && effortSource) {
-      return failure('model_effort_unsupported', `${kind} 模型 ${model}（来源 ${sourceLabel[modelSource]}）` +
-        `不支持推理强度 ${effort}（来源 ${sourceLabel[effortSource]}）。可用档位 ${conflict.choices.join('、')}。`, 'config')
-    }
+    // Approved tasks are pinned, including any legacy null model. Never re-resolve them on restart.
+    return approved ? resolveExecutionConfig(ticket.kind, {}, ticket)
+      : resolveExecutionConfig(ticket.kind, settings, ticketOverrides(ticket))
   }
 
   tokenLimit(ticketId: string) {

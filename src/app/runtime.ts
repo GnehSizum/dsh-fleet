@@ -4,8 +4,8 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
-import type { DeploymentConfig } from '../deployment.ts'
-import { modelEffortConflict, type AgentKind } from '../contracts.ts'
+import { builtInModels, defaultLowQuotaPercent, type DeploymentConfig } from '../deployment.ts'
+import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter } from '../executors/adapter.ts'
 import { AgyAdapter } from '../executors/agy.ts'
 import { CodexAdapter } from '../executors/codex.ts'
@@ -21,10 +21,10 @@ import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
 import { DshHost, type AgentPresets, type SessionQuery } from './ds-host.ts'
 import { probeExecutors } from './health.ts'
 import { fleetRoute } from './http.ts'
-import { createModelCatalog } from './model-catalog.ts'
+import { Judge, judgeRevision, type ToolJudge } from './judge.ts'
 import { modelIdentity } from './model-identity.ts'
-import { resolveExecutionConfig, retryModelSchema, ticketOverrides } from './model-settings.ts'
-import { createQuotaService } from './quota.ts'
+import { resolveExecutionConfig, ticketOverrides, type ModelDefaults } from './model-settings.ts'
+import type { HostQuota } from './quota.ts'
 import { redact } from './redact.ts'
 import type { AnswerRequest, AppendInputRequest, RetryRequest } from './requests.ts'
 import { Scheduler, type AdapterDefaults } from './scheduler.ts'
@@ -33,7 +33,6 @@ import { attachTools, isFleetRoot, type Delegation } from './tools.ts'
 import { TraceStore, type TraceEntry } from './trace.ts'
 import { verifierPrefix } from './verifier.ts'
 import { matchesTree } from './evidence-binding.ts'
-import { RuntimeSettings } from './runtime-settings.ts'
 import { RuntimeReview } from './runtime-review.ts'
 import { RuntimeOperations } from './runtime-operations.ts'
 import { EvidenceCollector } from './evidence.ts'
@@ -55,7 +54,6 @@ function ticketTimes({ state, createdAt, updatedAt }: Pick<Ticket, 'state' | 'cr
 export class FleetRuntime {
   readonly teams?: Foreman
   private recovery?: Promise<void>
-  readonly quota = createQuotaService()
   private readonly store: TicketStore
   private readonly restrictedVerifiers = new WeakSet<Agent>()
   private readonly worktrees: WorktreeManager
@@ -64,12 +62,12 @@ export class FleetRuntime {
   private readonly dsHost: DshHost
   private readonly cleanup = new AbortController()
   private readonly deliveries?: ResultDeliveryQueue
-  private readonly settings: RuntimeSettings
+  private readonly modelDefaults: ModelDefaults
+  private readonly policyRevision: number
   private readonly reviews: RuntimeReview
   private readonly operations: RuntimeOperations
 
-  constructor(private readonly ctx: Context, config: DeploymentConfig, probe = probeExecutors(),
-    readonly modelCatalog = createModelCatalog(ctx, config.ds.provider)) {
+  constructor(private readonly ctx: Context, config: DeploymentConfig, probe = probeExecutors(), quota?: HostQuota) {
     const { stateDir, maxConcurrent, pools, timeoutMs, maxDurationMs, idleTimeoutMs, baseRef, fallback, deliver, codex, agy, ds } = config
     const totalTimeoutMs = maxDurationMs ?? timeoutMs
     const agyTimeoutMs = maxDurationMs ?? agy.timeoutMs
@@ -84,11 +82,29 @@ export class FleetRuntime {
     if (notify) this.deliveries = new ResultDeliveryQueue(ctx, this.store, this.cleanup.signal, deliver.mode)
     this.traces = new TraceStore(stateDir)
     const audit = this.store.appendAudit.bind(this.store)
-    const settings = this.settings = new RuntimeSettings(ctx, config, this.store, modelCatalog)
-    const judge = settings.toolJudge
-    const agyModel = settings.modelDefaults.agy.model
-    const dsModel = settings.modelDefaults.ds.model
-    const collector = new EvidenceCollector(this.store, this.worktrees, config.verification, settings.modelDefaults,
+    if (this.store.hasLegacyOverrides()) {
+      ctx.logger.warn('Ignoring legacy Fleet model, session, prompt and judge overrides in SQLite. Use deployment configuration.')
+    }
+    if (!quota && (config.budget.pauseOnLowQuota || config.budget.lowQuotaPercent !== defaultLowQuotaPercent)) {
+      ctx.logger.warn('Host quota unavailable. Fleet budget.lowQuotaPercent and pauseOnLowQuota are inactive.')
+    }
+    this.policyRevision = judgeRevision(config.judge)
+    const reviewer = new Judge(ctx, config.judge, audit, this.policyRevision)
+    const judge: ToolJudge = {
+      review: reviewer.review.bind(reviewer),
+      currentRevision: () => {
+        this.cleanup.signal.throwIfAborted()
+        return judgeRevision(config.judge)
+      },
+    }
+    const agyModel = agy.model ?? builtInModels.agy
+    const dsModel = ds.model ?? builtInModels.ds
+    this.modelDefaults = {
+      codex: { model: codex.model ?? builtInModels.codex, effort: codex.effort },
+      agy: { model: agyModel },
+      ds: { model: dsModel, effort: ds.reasoningEffort },
+    }
+    const collector = new EvidenceCollector(this.store, this.worktrees, config.verification, this.modelDefaults,
       ds.provider, this.cleanup.signal)
     this.dsHost = new DshHost(ctx, { ...ds, model: dsModel }, audit, judge, (runId) => {
       const run = this.store.getRun(runId)
@@ -101,11 +117,7 @@ export class FleetRuntime {
     ])
     this.scheduler = new Scheduler(this.store, adapters, {
       maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency, deferRecovery: config.team?.enabled,
-      fallback, budget: config.budget, quota: this.quota, modelCatalog: this.modelCatalog,
-      judgeRevision: () => settings.judgeRevision(),
-      promptSettings: () => settings.currentPrompt(),
-      modelSettings: () => settings.currentModels(),
-      sessionModelSettings: id => settings.sessionOverrides(id),
+      fallback, budget: config.budget, quota, judgeRevision: this.policyRevision, prompt: config.prompt,
       trace: (id, entry) => this.recordTrace(id, entry),
       flushDeliveries: this.deliveries && (() => { void this.deliveries?.flushDeliveries() }),
       onTicketError: (id, operation, error) => this.ctx.logger.error('Could not %s fleet ticket %s: %s', operation, id, redact(String(error))),
@@ -117,14 +129,9 @@ export class FleetRuntime {
       ...worktreeHooks(ctx, stateDir, this.store, this.worktrees),
     })
     if (config.team?.enabled) this.teams = new Foreman(config, this.store, this.scheduler, {
-      resolve: (task, session) => {
-        const kind = task.executor
-        const panel = settings.currentModels()
-        const local = settings.sessionOverrides(session)
-        const { model, effort } = resolveExecutionConfig(kind, settings.modelDefaults[kind], panel[kind], local[kind], task)
-        if (!effort || modelEffortConflict(this.modelCatalog.current()[kind], model, effort)) {
-          throw new Error('Unsupported team model effort')
-        }
+      resolve: task => {
+        const { model, effort } = resolveExecutionConfig(task.executor, this.modelDefaults[task.executor], task)
+        if (!effort) throw new Error('Unsupported team model effort')
         return { model, effort }
       },
       create: (id, task, repo, session, binding) => this.createTicket(id, {
@@ -379,7 +386,7 @@ export class FleetRuntime {
       id, title, brief, context, kind, mode, repo, cwd: dir, branch,
       model: model?.trim(), effort: kind === 'agy' ? undefined : effort,
       writeScope: this.scheduler.writeScope(kind, mode), initiatorSession,
-      policyRevision: this.settings.judgeRevision(),
+      policyRevision: this.policyRevision,
     }, note, binding)
     if (!binding) this.recordTrace(id, { event: 'delegate', kind, mode, attempt: ticket.attempts })
     if (kind === 'agy' && effort) {
@@ -439,8 +446,7 @@ export class FleetRuntime {
     return {
       action, ...ticketTimes(ticket, run),
       ...(action?.kind === 'retry' && { retryModel: {
-        settings: ticketOverrides(ticket), inherited: this.settings.inheritedModel(ticket),
-        catalog: this.modelCatalog.current()[ticket.kind], status: this.modelCatalog.status()[ticket.kind],
+        settings: ticketOverrides(ticket), inherited: resolveExecutionConfig(ticket.kind, this.modelDefaults[ticket.kind]),
       } }),
       ticket, cost: this.store.costSummary(ticketId), usage: this.store.ticketUsage(ticketId), usageByRun: this.store.usageByRun(ticketId),
       ...(run && {
@@ -481,12 +487,7 @@ export class FleetRuntime {
 
   retry(ticketId: string, request: string | RetryRequest) {
     const body = typeof request === 'string' ? { requestId: request } : request
-    return this.scheduleContinuation('retry', this.store.retryTicket(ticketId, body, (ticket, overrides) => {
-      if (!retryModelSchema.safeParse(overrides).success) return 'invalid_retry_model'
-      const inherited = this.settings.inheritedModel(ticket)
-      if (modelEffortConflict(this.modelCatalog.current()[ticket.kind], overrides.model?.trim() ?? inherited.model,
-        overrides.effort ?? inherited.effort)) return 'model_effort_unsupported'
-    }))
+    return this.scheduleContinuation('retry', this.store.retryTicket(ticketId, body))
   }
 
   appendInput(ticketId: string, body: AppendInputRequest) {
@@ -524,16 +525,6 @@ export class FleetRuntime {
   markBatchRead(ticketIds: readonly string[]) {
     return this.store.markBatchRead(ticketIds)
   }
-
-  judgeSettings() { return this.settings.judgeSettings() }
-  updateJudgeSettings(...args: Parameters<RuntimeSettings['updateJudgeSettings']>) { return this.settings.updateJudgeSettings(...args) }
-  resetJudgeSettings() { return this.settings.resetJudgeSettings() }
-  promptSettings() { return this.settings.promptSettings() }
-  updatePromptSettings(...args: Parameters<RuntimeSettings['updatePromptSettings']>) { return this.settings.updatePromptSettings(...args) }
-  modelSettings() { return this.settings.modelSettings() }
-  updateModelSettings(...args: Parameters<RuntimeSettings['updateModelSettings']>) { return this.settings.updateModelSettings(...args) }
-  sessionModelSettings(...args: Parameters<RuntimeSettings['sessionModelSettings']>) { return this.settings.sessionModelSettings(...args) }
-  updateSessionModelSettings(...args: Parameters<RuntimeSettings['updateSessionModelSettings']>) { return this.settings.updateSessionModelSettings(...args) }
 
   evidence(...args: Parameters<RuntimeReview['evidence']>) { return this.reviews.evidence(...args) }
   verify(...args: Parameters<RuntimeReview['verify']>) { return this.reviews.verify(...args) }

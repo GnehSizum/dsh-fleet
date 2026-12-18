@@ -7,7 +7,6 @@ import { temporaryRoots } from '../permissions/policy.ts'
 import { describeInvalidReport } from '../reports/parse.ts'
 import type { Report } from '../reports/schema.ts'
 import type { ExecutionRun, ResultReport, RunIdentity, Ticket, TicketStore } from '../store/db.ts'
-import type { ExecutionConfig } from './model-settings.ts'
 import { buildRunPrompt } from './prompt.ts'
 import { quotaWarning } from './quota.ts'
 import { redact } from './redact.ts'
@@ -40,7 +39,7 @@ export abstract class SchedulerExecution {
     protected readonly options: SchedulerOptions,
   ) {
     this.policy = new DispatchPolicy(store, options)
-    this.resources = new DispatchResources(store, options, this.shutdown.signal)
+    this.resources = new DispatchResources(store, options)
     this.recovery = new SchedulerRecovery(store, adapters, options, this.frozen)
   }
 
@@ -82,13 +81,12 @@ export abstract class SchedulerExecution {
       this.settle(job, failure('unsupported_kind', `No adapter configured for ${kind}`))
       return
     }
-    let initial = this.policy.resolveConfig(job, settings)
     if (signal.aborted) {
       const reason: ProcessStop = signal.reason
       this.settle(job, failureFromStop(reason))
       return
     }
-    const invalid = this.policy.tokenLimit(ticket.id) ?? this.policy.invalidConfig(kind, initial)
+    const invalid = this.policy.tokenLimit(ticket.id)
     if (invalid || this.isCircuitOpen(kind)) {
       this.settle(job, invalid ?? circuitFailure(kind))
       return
@@ -123,8 +121,7 @@ export abstract class SchedulerExecution {
         return
       }
       const prepared = job.ticket = { ...ticket, ...checkpoint }
-      // Settings saved while the worktree was being prepared must apply to this launch.
-      initial = this.policy.resolveConfig(job, settings)
+      const config = this.policy.resolveConfig(job, settings)
       const promptOptions = {
         context: ticket.context,
         mode: ticket.mode,
@@ -136,18 +133,16 @@ export abstract class SchedulerExecution {
       }
       const resumeId = ticket.externalId
       const resume = adapter.resume
-      const launch = async (config: ExecutionConfig, run: (spec: StartSpec) => Promise<RunHandle>, fresh = false): Promise<RunResult> => {
+      const launch = async (run: (spec: StartSpec) => Promise<RunHandle>, fresh = false): Promise<RunResult> => {
         const { quota, budget } = this.options
         if (quota && budget) {
-          const snapshot = await quota(false, kind, budget.pauseOnLowQuota ? 'wait' : 'cached')
-          signal.throwIfAborted()
-          const message = quotaWarning(snapshot, kind, budget.lowQuotaPercent)
+          const message = quotaWarning(quota, kind, budget.lowQuotaPercent)
           if (message) {
             this.record(job, { event: 'warning', message })
             if (budget.pauseOnLowQuota) return failure('low_quota', `${message}，暂停启动，请在额度恢复后重试`)
           }
         }
-        if ((runId !== claimed || budget?.pauseOnLowQuota) && prepared.baseCommit) {
+        if (runId !== claimed && prepared.baseCommit) {
           await prepare?.(prepared, signal)
           signal.throwIfAborted()
         }
@@ -155,7 +150,7 @@ export abstract class SchedulerExecution {
         if (limit) return limit
         if (job.approved && !job.approved()) return failure('cancelled', 'Static dispatch stopped')
         const { prompt, metadata } = buildRunPrompt(ticket.brief, worktree.cwd, recovered, {
-          ...promptOptions, promptSettings: this.options.promptSettings?.(),
+          ...promptOptions, promptConfig: this.options.prompt,
         })
         const spec = session.makeSpec(runId, worktree.cwd, prompt, config)
         const autoReview = kind === 'codex' && fresh && (spec.autoReview ?? true)
@@ -164,25 +159,21 @@ export abstract class SchedulerExecution {
           writeScope: ticket.writeScope, sandbox,
           codexMode: kind !== 'codex' ? undefined : !fresh ? 'resume' : autoReview ? 'auto-review' : 'explicit',
           temporaryRoots: sandbox === 'read-only' ? [] : sandbox === 'tool-policy' ? temporaryRoots : null,
-          judgeRevision: this.options.judgeRevision?.() ?? ticket.policyRevision ?? 0,
+          judgeRevision: this.options.judgeRevision ?? ticket.policyRevision ?? 0,
         })) {
           return failure('stale_result', 'Execution generation changed')
         }
         this.record(job, { event: 'launch', ...metadata, ...config })
         return session.execute(() => run(spec))
       }
-      const start = async (config: ExecutionConfig, tryResume: boolean): Promise<RunResult> => {
+      const start = async (tryResume: boolean): Promise<RunResult> => {
         if (tryResume && resumeId && resume) {
           session.resumeFailed = kind === 'codex' || kind === 'agy'
-          const outcome = await launch(config, (spec) => resume.call(adapter, spec, resumeId))
+          const outcome = await launch((spec) => resume.call(adapter, spec, resumeId))
           if (job.approved || outcome.ok || outcome.error.code !== resumeUnavailable) return outcome
           const limit = this.policy.tokenLimit(ticket.id)
           if (limit) return limit
-          await this.resources.refreshCatalog(job)
           signal.throwIfAborted()
-          config = this.policy.resolveConfig(job, settings)
-          const invalid = this.policy.invalidConfig(kind, config)
-          if (invalid) return invalid
           const next = this.store.nextAttempt(runId, executionHostId, resumeUnavailable, false)
           if (!next) return failure('stale_result', 'Execution generation changed')
           job.runId = runId = next
@@ -191,18 +182,15 @@ export abstract class SchedulerExecution {
           this.record(job, { event: 'resume_fallback', message: message.slice(0, 1_000) })
           session.resumeFailed = false
         }
-        return launch(config, (spec) => adapter.start(spec), true)
+        return launch((spec) => adapter.start(spec), true)
       }
       const attemptsBefore = continuation?.executor === kind ? continuation.attemptsBefore : 0
       let retryCode: string | undefined
       for (let attempts = ticket.attempts + 1; ; attempts++) {
-        if (retryCode !== undefined) await this.resources.refreshCatalog(job)
         signal.throwIfAborted()
         const first = attempts === ticket.attempts + 1
-        const config = first ? initial : this.policy.resolveConfig(job, settings)
-        const invalid = this.policy.invalidConfig(kind, config)
-        if (invalid || this.isCircuitOpen(kind)) {
-          result = invalid ?? circuitFailure(kind)
+        if (this.isCircuitOpen(kind)) {
+          result = circuitFailure(kind)
           break
         }
         if (retryCode !== undefined) {
@@ -215,7 +203,7 @@ export abstract class SchedulerExecution {
           job.attempt = attempts
         }
         try {
-          result = await start(config, first)
+          result = await start(first)
         } catch (error) {
           result = executorFailure('execution_error', error instanceof Error ? error.message : String(error),
             (error as NodeJS.ErrnoException)?.code)

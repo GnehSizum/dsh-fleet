@@ -26,8 +26,10 @@
 
 ### Changed
 
+- P2-B 下线 `/fleet/api/` 下的 `quota`、`models`、`session/models`、`prompt`、`judge` 及重置接口。移除额度凭据访问、网络探测和 CLI 目录探测。DSH 0.3.0-rc.3 有 provider 目录和 DeepSeek 账户余额查询，未发现统一的执行器额度服务。无额度适配器时继续派工，启用暂停或调整阈值会告警。
+- 普通票按工单显式参数和部署默认值选模，团队保留审批冻结值。请把仍需使用的设置移至 profile 的 `codex`、`agy`、`ds`、`prompt` 和 `judge`。旧 SQLite 覆盖保留并忽略，旧 `judge.onUnavailable: allow` 按拒绝处理。L2/L3 使用部署策略指纹拒绝过期裁决。无 Web 宿主仍支持核心工具。高级管理后续可拆为可选 `fleet-console`，详见 [升级说明](README.md#升级到-p2-b)。
 - P2-A 将工单收敛到一个收件箱和详情。点击会话顶栏「派工」计数可查看本会话工单。保留报告、diff 摘要、审查、回答、取消、重试、核查、健康和派工控制。移除会话独立标签、集群弹层、右栏详情、宿主标签栏补丁和侧栏额度展示。
-- 移除外部 CLI 扫描及 `GET /fleet/api/external`。模型、提示词与 Judge 改由配置或原有 API 管理。额度 API 和低额度调度策略保留。P2-B 再评估宿主接口与可选 `fleet-console`。无需迁移已有配置或账本。
+- 移除外部 CLI 扫描及 `GET /fleet/api/external`。
 
 - P1-C 按职责拆分运行时、调度器和工单存储。单票与团队共用证据绑定、范围与反作弊判定、用量下限及成本计算。保留证据摘要字段顺序、验证缓存、SQLite v15 事务边界和原有预算口径，无需迁移配置或账本。
 

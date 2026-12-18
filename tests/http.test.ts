@@ -4,18 +4,13 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { rm } from 'node:fs/promises'
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import { expect, it, vi } from 'vitest'
 import { fleetRoute } from '../src/app/http.ts'
-import { createModelCatalog } from '../src/app/model-catalog.ts'
-import { defaultSections, defaultVersions } from '../src/app/prompt.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { attachTools } from '../src/app/tools.ts'
 import type { FleetHealth } from '../src/app/health.ts'
 import { Config } from '../src/index.ts'
-import type { JudgeSettings, JudgeSettingsView } from '../src/app/judge-settings.ts'
-import type { FleetQuota } from '../src/app/quota.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { tempDir } from './support.ts'
 
@@ -23,22 +18,14 @@ const endpoint = { host: '127.0.0.1', port: 3080, protocol: 'http:' as const }
 const prefix = '/fleet/api/tickets'
 const batchReadPath = '/fleet/api/batch/read'
 const controlPath = '/fleet/api/control'
-const judgePath = '/fleet/api/judge'
-const promptPath = '/fleet/api/prompt'
 const healthPath = '/fleet/api/health'
 const headers = { host: '127.0.0.1:3080', 'x-fleet-request': '1' }
 const controlView = {
   paused: false, limits: { maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2 } },
   load: { active: 1, byKind: { codex: 0, agy: 0, ds: 1 }, queued: 3 },
 }
-const defaults: JudgeSettings = {
-  enabled: true, provider: 'deepseek-account', model: 'deepseek-flash', timeoutMs: 3_000, cacheTtlMs: 600_000,
-  onUnavailable: 'deny', l3Enabled: true, l3TimeoutMs: 15_000,
-}
-const judgeView: JudgeSettingsView = { settings: defaults, defaults, from: 'defaults' }
 
-function fixture(server = endpoint, runtime?: Pick<FleetRuntime, 'promptSettings' | 'updatePromptSettings' |
-  'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>) {
+function fixture(server = endpoint) {
   const fleet = {
     status: vi.fn<Parameters<typeof fleetRoute>[1]['status']>(() => ({ tickets: [], total: 0 })),
     evidence: vi.fn<FleetRuntime['evidence']>(),
@@ -54,17 +41,6 @@ function fixture(server = endpoint, runtime?: Pick<FleetRuntime, 'promptSettings
     markBatchRead: vi.fn<FleetRuntime['markBatchRead']>(),
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
     health: vi.fn<Parameters<typeof fleetRoute>[1]['health']>(),
-    quota: vi.fn<Parameters<typeof fleetRoute>[1]['quota']>(),
-    judgeSettings: vi.fn(() => judgeView),
-    updateJudgeSettings: vi.fn<Parameters<typeof fleetRoute>[1]['updateJudgeSettings']>((update) => ({ ...defaults, ...update })),
-    resetJudgeSettings: vi.fn(() => defaults),
-    promptSettings: vi.fn(runtime?.promptSettings.bind(runtime)),
-    updatePromptSettings: vi.fn(runtime?.updatePromptSettings.bind(runtime)),
-    modelCatalog: runtime?.modelCatalog ?? createModelCatalog({} as Context, '', async () => ''),
-    modelSettings: vi.fn(runtime?.modelSettings.bind(runtime)),
-    updateModelSettings: vi.fn(runtime?.updateModelSettings.bind(runtime)),
-    sessionModelSettings: vi.fn(runtime?.sessionModelSettings.bind(runtime)),
-    updateSessionModelSettings: vi.fn(runtime?.updateSessionModelSettings.bind(runtime)),
   }
   const route = fleetRoute(server, fleet)
   return {
@@ -141,196 +117,21 @@ it('serves degraded health only to authorized GET requests without waiting on he
   expect(await health).toEqual({ status: 200, payload: result })
 })
 
-it('serves cached or forced quota data with the same origin checks', async () => {
-  const path = '/fleet/api/quota'
-  const { fleet, call } = fixture()
-  const payload: FleetQuota = {
-    codex: { status: 'expired', checkedAt: 123 }, agy: { status: 'error', error: 'timeout', checkedAt: 123 },
-    ds: { status: 'ok', checkedAt: 100, balances: [{ currency: 'CNY', total: '12.40' }] },
+it.each([
+  'quota', 'quota?source=codex', 'models', 'session/models?session=root', 'session/models/reset?session=root',
+  'prompt', 'prompt/reset', 'judge', 'judge/reset',
+])('retires GET and POST /fleet/api/%s behind the existing origin guard', async path => {
+  const { call } = fixture()
+  for (const method of ['GET', 'POST']) {
+    const url = '/fleet/api/' + path
+    expect((await call(url, { method, headers: { host: headers.host } })).status).toBe(403)
+    expect(await call(url, { method })).toEqual({ status: 404, payload: { error: 'Unknown Fleet operation' } })
   }
-  fleet.quota.mockResolvedValue(payload)
-  expect((await call(path, { headers: { host: headers.host } })).status).toBe(403)
-  expect((await call(path, { headers: { ...headers, origin: 'http://localhost:3080' } })).status).toBe(403)
-  expect((await call(path, { headers: { ...headers, 'sec-fetch-site': 'same-site' } })).status).toBe(403)
-  expect((await call(path, { remoteAddress: '192.0.2.1' })).status).toBe(403)
-  expect((await call(path, { method: 'POST', headers: { host: headers.host } })).status).toBe(403)
-  expect(fleet.quota).not.toHaveBeenCalled()
-  expect(await call(path, { headers: { ...headers, origin: 'http://127.0.0.1:3080' } })).toEqual({ status: 200, payload })
-  expect(fleet.quota).toHaveBeenLastCalledWith(false)
-  expect(await call(path, { method: 'POST' })).toEqual({ status: 200, payload })
-  expect(fleet.quota).toHaveBeenLastCalledWith(true)
-  expect(await call(path + '?source=agy', { method: 'POST' })).toEqual({ status: 200, payload })
-  expect(fleet.quota).toHaveBeenLastCalledWith(true, 'agy')
-  for (const query of ['?source=other', '?source=', '?source=agy&source=ds']) {
-    expect((await call(path + query, { method: 'POST' })).status).toBe(400)
-  }
-  expect(fleet.quota).toHaveBeenCalledTimes(3)
 })
 
 it('returns 404 for the retired external process scan', async () => {
   const { call } = fixture()
   expect(await call('/fleet/api/external')).toEqual({ status: 404, payload: { error: 'Unknown Fleet operation' } })
-})
-
-it('serves model defaults and applies revision-checked field clears and group resets across runtimes', async () => {
-  const stateDir = await tempDir('model-api')
-  const cleanup: (() => Promise<void>)[] = []
-  const ctx = {
-    agents: { list: () => [] }, on() {},
-    effect: (setup: () => () => Promise<void>) => { cleanup.push(setup()) },
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  } as unknown as Context
-  const config = Config({ stateDir, codex: { model: 'profile-codex', effort: 'medium' }, deliver: { enabled: false } })
-  const path = '/fleet/api/models'
-  try {
-    const unavailable = createModelCatalog(ctx, config.ds.provider, async () => { throw new Error('unavailable') })
-    const first = new FleetRuntime(ctx, config, undefined, unavailable)
-    first.mount()
-    const { call } = fixture(endpoint, first)
-    const post = (body: object) => call(path, { method: 'POST', body: JSON.stringify(body) })
-    expect(await call(path, { headers: { host: headers.host } })).toMatchObject({ status: 403 })
-    expect(await call(path)).toMatchObject({ status: 200, payload: {
-      settings: { revision: 0 }, revision: 0,
-      defaults: { codex: { model: 'profile-codex', effort: 'medium' }, agy: { model: 'gemini-4-neon-high' },
-        ds: { model: 'deepseek-flash', effort: config.ds.reasoningEffort } },
-      suggestions: { codex: ['profile-codex'], agy: ['gemini-4-neon-high'], ds: ['deepseek-flash'] },
-      catalog: { codex: [], agy: [], ds: [] },
-      catalogStatus: { codex: { state: 'error', updatedAt: null, error: expect.any(String) },
-        agy: { state: 'error', updatedAt: null, error: expect.any(String) },
-        ds: { state: 'error', updatedAt: null, error: expect.any(String) } },
-      effective: { codex: { model: 'profile-codex', effort: 'medium', modelSource: 'config', effortSource: 'config' } },
-    } })
-    for (const invalid of [{ codex: { model: 'x'.repeat(121) } }, { ds: { effort: 'persistent' } },
-      { agy: { effort: 'low' } }, { expectedRevision: -1 }]) {
-      expect(await post(invalid)).toMatchObject({ status: 400 })
-    }
-    const agy = { model: 'panel-agy' }
-    expect(await post({ expectedRevision: 0, codex: { model: ' panel-codex ', effort: 'max' }, agy })).toMatchObject({
-      status: 200, payload: { settings: { revision: 1, codex: { model: 'panel-codex', effort: 'max' }, agy },
-        suggestions: { codex: ['profile-codex', 'panel-codex'], agy: ['panel-agy'], ds: ['deepseek-flash'] },
-        effective: { codex: { model: 'panel-codex', effort: 'max', modelSource: 'panel', effortSource: 'panel' } } },
-    })
-    const reopened = new FleetRuntime(ctx, config, undefined, unavailable)
-    reopened.mount()
-    expect(reopened.modelSettings()).toEqual((await call(path)).payload)
-    expect(await post({ expectedRevision: 0, codex: null })).toEqual({
-      status: 409, payload: { error: 'revision_conflict', code: 'revision_conflict', ticketId: null, revision: 1 },
-    })
-    expect(await post({ expectedRevision: 1, codex: { model: '  ' }, ds: { model: 'panel-ds', effort: 'low' } })).toMatchObject({
-      status: 200, payload: { settings: { codex: { effort: 'max' }, revision: 2 }, effective: {
-        codex: { model: 'profile-codex', effort: 'max', modelSource: 'config', effortSource: 'panel' },
-      } },
-    })
-    expect(await post({ expectedRevision: 2, codex: null, ds: { effort: '' } })).toMatchObject({ status: 200 })
-    expect(reopened.modelSettings()).toMatchObject({ settings: { agy, ds: { model: 'panel-ds' }, revision: 3 }, effective: {
-      codex: { model: 'profile-codex', effort: 'medium', modelSource: 'config', effortSource: 'config' },
-      ds: { model: 'panel-ds', effort: config.ds.reasoningEffort, modelSource: 'panel', effortSource: 'config' },
-    } })
-    expect(reopened.modelSettings().settings.codex).toBeUndefined()
-  } finally {
-    for (const close of cleanup.reverse()) await close()
-    await rm(stateDir, { recursive: true, force: true })
-  }
-})
-
-it('validates session IDs and persists isolated model changes, clears and revision-checked resets', async () => {
-  const stateDir = await tempDir('session-model-api')
-  const cleanup: (() => Promise<void>)[] = []
-  const ctx = {
-    agents: { list: () => [] }, on() {},
-    effect: (setup: () => () => Promise<void>) => { cleanup.push(setup()) },
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  } as unknown as Context
-  const config = Config({ stateDir, codex: { model: 'profile', effort: 'medium' }, deliver: { enabled: false } })
-  const path = '/fleet/api/session/models'
-  try {
-    const run = vi.fn(async (tool: string) => tool === 'agy' ? 'agy-id\tAgy model\n' : JSON.stringify({ models: [
-      { slug: 'codex-id', display_name: 'Codex model', visibility: 'list', supported_reasoning_levels: [{ effort: 'ultra' }] },
-    ] }))
-    const modelCatalog = createModelCatalog(ctx, config.ds.provider, run)
-    const catalog = { codex: [{ id: 'codex-id', name: 'Codex model', efforts: ['ultra'] }],
-      agy: [{ id: 'agy-id', name: 'Agy model' }], ds: [] }
-    const runtime = new FleetRuntime(ctx, config, undefined, modelCatalog)
-    runtime.mount()
-    const { call } = fixture(endpoint, runtime)
-    const post = (body: object) => call(path, { method: 'POST', body: JSON.stringify(body) })
-    const get = (session: string) => call(path + '?session=' + encodeURIComponent(session))
-    const reset = (body?: object) => call(path + '/reset?session=first', {
-      method: 'POST', body: body && JSON.stringify(body),
-    })
-    for (const session of ['', ' ', 'x'.repeat(129), '..', '../other', 'a/b', 'a\\b', 'x%2fy', 'a\n']) {
-      expect(await get(session)).toMatchObject({ status: 400 })
-      expect(await post({ session })).toMatchObject({ status: 400 })
-      expect(await call(path + '/reset?session=' + encodeURIComponent(session), { method: 'POST' })).toMatchObject({ status: 400 })
-    }
-    expect(await call(path)).toMatchObject({ status: 400 })
-    expect(await call(path + '?session=first&session=second')).toMatchObject({ status: 400 })
-    expect(await post({ session: 'first', agy: { effort: 'low' } })).toMatchObject({ status: 400 })
-    expect(await call(path + '?session=first', { headers: { host: headers.host } })).toMatchObject({ status: 403 })
-    expect(await call(path, { method: 'POST', headers: { ...headers, origin: 'https://example.invalid' } })).toMatchObject({ status: 403 })
-    expect(await call(path + '/reset?session=first', { method: 'POST', remoteAddress: '192.0.2.1' })).toMatchObject({ status: 403 })
-    expect(run).not.toHaveBeenCalled()
-
-    const panel = { codex: { model: 'panel' } }
-    expect(runtime.updateModelSettings(panel).status).toBe(200)
-    const inherited = { model: 'panel', effort: 'medium', modelSource: 'panel', effortSource: 'config' }
-    expect(await get('first')).toMatchObject({
-      status: 200, payload: { settings: {}, revision: 0, panel, defaults: { codex: { model: 'profile', effort: 'medium' } },
-        effective: { codex: inherited }, catalog,
-        catalogStatus: { codex: { state: 'ok', updatedAt: expect.any(Number) },
-          agy: { state: 'ok', updatedAt: expect.any(Number) }, ds: { state: 'error', updatedAt: null } } },
-    })
-    const agy = { model: 'session-agy' }
-    const saved = await post({ session: 'first', codex: { model: ' session ', effort: 'low' }, ds: { effort: 'ultra' }, agy, expectedRevision: 0 })
-    expect(saved).toMatchObject({ status: 200, payload: {
-      revision: 1, settings: { codex: { model: 'session', effort: 'low' }, ds: { effort: 'ultra' }, agy },
-      effective: { codex: { model: 'session', effort: 'low', modelSource: 'session', effortSource: 'session' },
-        agy: { model: 'session-agy', effort: null, modelSource: 'session', effortSource: null } },
-    } })
-    const db = new DatabaseSync(join(stateDir, 'fleet.sqlite'))
-    try {
-      db.exec(`INSERT INTO tickets (id, title, brief, kind, repo, cwd, branch, state, attempts, model, created_at, updated_at)
-        VALUES ('historical', 'History', '', 'codex', '', '', '', 'done', 0, 'ticket-only', 0, 0)`)
-      const insert = db.prepare(`INSERT INTO runs (run_id, ticket_id, generation, kind, host_id, started_at, model)
-        VALUES (?, 'historical', ?, ?, 'test', ?, ?)`)
-      insert.run('old', 0, 'ds', 0, 'outside-window')
-      for (let at = 1; at < 98; at++) insert.run('legacy-' + at, at, 'codex', at, null)
-      insert.run('initial', 98, 'codex', 98, 'initial-run')
-      insert.run('most-recent', 99, 'codex', 99, 'latest-run')
-      insert.run('fallback', 100, 'agy', 99, 'agy-run')
-      insert.run('reserved', 101, 'codex', null, 'not-started')
-    } finally {
-      db.close()
-    }
-    const suggestions = {
-      codex: ['profile', 'panel', 'session', 'latest-run', 'initial-run'],
-      agy: ['session-agy', 'agy-run'], ds: ['deepseek-flash'],
-    }
-    expect(await get('second')).toMatchObject({ status: 200, payload: {
-      settings: {}, revision: 0, effective: { codex: inherited }, suggestions,
-    } })
-    expect(await call('/fleet/api/models')).toMatchObject({ status: 200, payload: { suggestions, catalog } })
-    expect(run).toHaveBeenCalledTimes(2)
-    const reopened = new FleetRuntime(ctx, config, undefined, modelCatalog)
-    reopened.mount()
-    expect(reopened.sessionModelSettings('first')).toEqual({ ...saved.payload, suggestions })
-    const conflict = { status: 409, payload: { error: 'revision_conflict', code: 'revision_conflict', ticketId: null, revision: 1 } }
-    expect(await post({ session: 'first', codex: null, expectedRevision: 0 })).toEqual(conflict)
-    expect(await reset({ expectedRevision: 0 })).toEqual(conflict)
-    expect(await post({ session: 'first', codex: { model: '  ' }, agy: null, expectedRevision: 1 })).toMatchObject({
-      status: 200, payload: { revision: 2, settings: { codex: { effort: 'low' } },
-        effective: { codex: { ...inherited, effort: 'low', effortSource: 'session' } } },
-    })
-    expect(reopened.sessionModelSettings('first').settings).toEqual({ codex: { effort: 'low' }, ds: { effort: 'ultra' } })
-    expect(await reset()).toMatchObject({ status: 200, payload: {
-      settings: {}, revision: 3, panel, effective: { codex: inherited },
-    } })
-    expect(await post({ session: 'first', codex: { effort: 'high' }, expectedRevision: 0 })).toMatchObject({ status: 409 })
-    expect(reopened.sessionModelSettings('first').settings).toEqual({})
-  } finally {
-    for (const close of cleanup.reverse()) await close()
-    await rm(stateDir, { recursive: true, force: true })
-  }
 })
 
 it.each(['retry', 'input'] as const)('validates and protects the %s route and returns runtime results', async (action) => {
@@ -680,37 +481,7 @@ it.each([
   expect(fleet.control).not.toHaveBeenCalled()
 })
 
-it('reads judge settings, applies partial updates and resets to the profile defaults', async () => {
-  const { fleet, call } = fixture()
-  expect(await call(judgePath)).toEqual({ status: 200, payload: judgeView })
-  const update = { enabled: false, timeoutMs: 200, l3Enabled: false }
-  const settings = { ...defaults, ...update }
-  expect(await call(judgePath, { method: 'POST', body: JSON.stringify(update) })).toEqual({ status: 200, payload: settings })
-  expect(fleet.updateJudgeSettings).toHaveBeenCalledExactlyOnceWith(update)
-  fleet.judgeSettings.mockReturnValueOnce({ settings, defaults, from: 'settings' })
-  expect(await call(judgePath)).toEqual({ status: 200, payload: { settings, defaults, from: 'settings' } })
-  expect(await call(`${judgePath}/reset`, { method: 'POST' })).toEqual({ status: 200, payload: defaults })
-  expect(fleet.resetJudgeSettings).toHaveBeenCalledExactlyOnceWith()
-  expect((await call(`${judgePath}/reset`)).status).toBe(404)
-})
-
-it.each([
-  '', '{', 'null', '[]', '{"provider":" "}', '{"model":null}', '{"l3":{"enabled":false}}',
-  '{"timeoutMs":"200"}', '{"cacheTtlMs":-1}', '{"l3TimeoutMs":120001}', '{"onUnavailable":"retry"}',
-  '{"onUnavailable":"allow"}',
-])('rejects invalid judge body %j before calling the runtime', async (body) => {
-  const { fleet, call } = fixture()
-  expect((await call(judgePath, { method: 'POST', body })).status).toBe(400)
-  expect(fleet.updateJudgeSettings).not.toHaveBeenCalled()
-})
-
-it.each(['{', 'null', '{"enabled":true}'])('rejects invalid judge reset body %j', async (body) => {
-  const { fleet, call } = fixture()
-  expect((await call(`${judgePath}/reset`, { method: 'POST', body })).status).toBe(400)
-  expect(fleet.resetJudgeSettings).not.toHaveBeenCalled()
-})
-
-it.each([`${prefix}/ticket-a/cancel`, `${prefix}/ticket-a/answer`, `${prefix}/ticket-a/read`, batchReadPath, controlPath, judgePath, `${judgePath}/reset`])('protects %s against unmarked, cross-origin, non-loopback and rebinding requests', async (url) => {
+it.each([`${prefix}/ticket-a/cancel`, `${prefix}/ticket-a/answer`, `${prefix}/ticket-a/read`, batchReadPath, controlPath])('protects %s against unmarked, cross-origin, non-loopback and rebinding requests', async (url) => {
   const { fleet, call } = fixture()
   const post = { method: 'POST', body: '{}' }
   expect((await call(url, { ...post, headers: { host: headers.host } })).status).toBe(403)
@@ -724,91 +495,11 @@ it.each([`${prefix}/ticket-a/cancel`, `${prefix}/ticket-a/answer`, `${prefix}/ti
   expect(fleet.markRead).not.toHaveBeenCalled()
   expect(fleet.markBatchRead).not.toHaveBeenCalled()
   expect(fleet.control).not.toHaveBeenCalled()
-  expect(fleet.updateJudgeSettings).not.toHaveBeenCalled()
-  expect(fleet.resetJudgeSettings).not.toHaveBeenCalled()
   expect(publicBinding.fleet.cancel).not.toHaveBeenCalled()
   expect(publicBinding.fleet.answer).not.toHaveBeenCalled()
   expect(publicBinding.fleet.markRead).not.toHaveBeenCalled()
   expect(publicBinding.fleet.markBatchRead).not.toHaveBeenCalled()
   expect(publicBinding.fleet.control).not.toHaveBeenCalled()
-  expect(publicBinding.fleet.updateJudgeSettings).not.toHaveBeenCalled()
-  expect(publicBinding.fleet.resetJudgeSettings).not.toHaveBeenCalled()
-})
-
-it('requires a Fleet request marker and same-origin headers to read judge settings', async () => {
-  const { fleet, call } = fixture()
-  expect((await call(judgePath, { headers: { host: headers.host } })).status).toBe(403)
-  expect((await call(judgePath, { headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status).toBe(403)
-  expect(fleet.judgeSettings).not.toHaveBeenCalled()
-})
-
-it('updates, restores and resets versioned prompt settings through the guarded API', async () => {
-  const stateDir = await tempDir('http-prompt')
-  const cleanup: (() => Promise<void>)[] = []
-  const ctx = {
-    agents: { list: () => [] }, on() {},
-    effect: (setup: () => () => Promise<void>) => { cleanup.push(setup()) },
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  } as unknown as Context
-  const config = Config({ stateDir, deliver: { enabled: false } })
-  try {
-    const runtime = new FleetRuntime(ctx, config)
-    runtime.mount()
-    const { call, fleet } = fixture(endpoint, runtime)
-    const post = (body: object, path = promptPath) => call(path, { method: 'POST', body: JSON.stringify(body) })
-    const boundary = { text: 'Use only {cwd}.', baseVersion: defaultVersions.boundary }
-    const verification = { text: 'x'.repeat(4_000), baseVersion: defaultVersions.verification }
-    const view = { settings: { revision: 0 }, defaults: { ...defaultSections, teamNotes: '' }, defaultVersions, from: 'defaults' }
-    expect((await call(promptPath, { headers: { host: headers.host } })).status).toBe(403)
-    expect((await call(promptPath, { method: 'POST', headers: { ...headers, origin: 'http://localhost:3080' } })).status).toBe(403)
-    expect((await call(`${promptPath}/reset`, { method: 'POST', remoteAddress: '192.0.2.1' })).status).toBe(403)
-    expect(fleet.promptSettings).not.toHaveBeenCalled()
-    expect(fleet.updatePromptSettings).not.toHaveBeenCalled()
-    expect(await call(promptPath)).toEqual({ status: 200, payload: view })
-
-    for (const invalid of [
-      { boundary: { ...boundary, text: ' \n' } }, { boundary: { text: 'missing base' } },
-      { verification: { ...verification, text: 'x'.repeat(4_001) } }, { teamNotes: 'x'.repeat(4_001) },
-      { expectedRevision: -1 }, { report: 'custom contract' }, { brief: 'custom task' },
-    ]) expect((await post(invalid)).status).toBe(400)
-    expect(await post({ boundary: { ...boundary, baseVersion: '0'.repeat(16) } })).toEqual({
-      status: 409, payload: { error: 'stale_base', code: 'stale_base', ticketId: null, defaultVersion: defaultVersions.boundary },
-    })
-
-    const settings = { boundary, verification, teamNotes: '  Keep outputs reproducible.\n', revision: 1 }
-    expect(await post({ boundary, verification, teamNotes: settings.teamNotes, expectedRevision: 0 })).toEqual({
-      status: 200, payload: { ...view, settings, from: 'settings' },
-    })
-    const reopened = new FleetRuntime(ctx, config)
-    reopened.mount()
-    expect(reopened.promptSettings()).toEqual({ ...view, settings, from: 'settings' })
-    expect(await post({ boundary: null, expectedRevision: 0 })).toEqual({
-      status: 409, payload: { error: 'revision_conflict', code: 'revision_conflict', ticketId: null, revision: 1 },
-    })
-    expect(await post({ boundary: null, teamNotes: null, expectedRevision: 1 })).toEqual({
-      status: 200, payload: { ...view, settings: { verification, revision: 2 }, from: 'settings' },
-    })
-    expect(await post({ expectedRevision: 1 }, `${promptPath}/reset`)).toEqual({
-      status: 409, payload: { error: 'revision_conflict', code: 'revision_conflict', ticketId: null, revision: 2 },
-    })
-    const resetView = { ...view, settings: { revision: 3 } }
-    expect(await call(`${promptPath}/reset`, { method: 'POST' })).toEqual({ status: 200, payload: resetView })
-    expect(reopened.promptSettings()).toEqual(resetView)
-
-    const db = new DatabaseSync(join(stateDir, 'fleet.sqlite'), { readOnly: true })
-    try {
-      const audits = db.prepare("SELECT value FROM settings WHERE key LIKE 'fleet.prompt.audit.%' ORDER BY rowid").all()
-        .map(({ value }) => JSON.parse(String(value)))
-      expect(audits).toHaveLength(3)
-      expect(audits[0]).toMatchObject({ actor: 'panel', action: 'prompt.settings', before: { revision: 0 }, after: settings })
-      expect(audits[2]).toMatchObject({ before: { revision: 2, verification }, after: { revision: 3 } })
-    } finally {
-      db.close()
-    }
-  } finally {
-    for (const close of cleanup.reverse()) await close()
-    await rm(stateDir, { recursive: true, force: true })
-  }
 })
 
 it('only accepts generation-bound model corrections on retry and keeps the next run separate', async () => {

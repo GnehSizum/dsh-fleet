@@ -46,11 +46,11 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 - **L0 策略**检查 Antigravity 和 DeepSeek 的工具与作用范围。已知只读工具、边界内文件编辑及明确允许的命令可通过。红带命令和越界写入直接拒绝。缺少可核实范围的请求默认拒绝。Antigravity 在返回 ACP 权限选项前等待裁决，并在收到工作树和 `/tmp` 之外的写入通知时取消会话。**Antigravity 当前没有可强制执行的只读文件系统沙箱**：ACP 的 `--sandbox` 帮助仅声明终端限制，未提供可验证的文件工具强制隔离；Fleet 依赖 L0 拦截与独立 worktree，部分 `write_file` 可能在通知前写入，取消无法回滚已发生的写入。主工作区不受影响，但审阅/只读用途必须在合并前检查 diff；详情页也会显示此限制。DS worker 在工具执行前等待裁决。
 - **L1 自动审查**由 Codex CLI 负责。新会话默认传 `--approve-for-me`，配合 `workspace-write`。设置 `codex.autoReview: false` 后使用 `-s <sandbox>`。续跑使用 `-c` 设置 `sandbox_mode` 和 `approval_policy="never"`，仍受派工时记录的写权限和当前配置约束。
 - **L2 judge**通过宿主 `llm` 服务审查范围可核实的灰区命令。关闭 judge 时拒绝灰区请求。不可用、超时或响应格式错误时，按 `judge.onUnavailable` 处理，默认拒绝。`cacheTtlMs: 0` 关闭缓存。启用缓存时最多保留 200 条，按策略修订号、工单、工具、命令或路径及工作目录区分。
-- **L3 复核**由 Judge 在 L2 返回 `escalate` 时发起，包括 `judge.onUnavailable: escalate` 指定的错误升级。每次升级都通过宿主 `llm` 独立调用一次，只发送当前工具的结构化审查数据，不带 L2 结论、会话历史或工具。L3 不创建或归档 DSH 会话，不缓存裁决。禁用、取消、超时、服务不可用、响应无效或再次升级均拒绝。升级前和执行前会核对设置修订号，变化时拒绝并记录 `stale_verdict`。Gate 1 Verifier 仍独立执行验收。
+- **L3 复核**由 Judge 在 L2 返回 `escalate` 时发起，包括 `judge.onUnavailable: escalate` 指定的错误升级。每次升级都通过宿主 `llm` 独立调用一次，只发送当前工具的结构化审查数据，不带 L2 结论、会话历史或工具。L3 不创建或归档 DSH 会话，不缓存裁决。禁用、取消、超时、服务不可用、响应无效或再次升级均拒绝。Gate 1 Verifier 仍独立执行验收。
 - **L4 人工裁决**尚未实现。
 - **嵌套编排默认关闭**：见上节“嵌套编排默认关闸”；Codex 内部多代理与 Antigravity 的 swarm/teamwork/workflow 工具不属于单票执行单元，M1 不提供开启开关。
 
-策略与审查决定写入审计，含层级、原因、修订号及适用的耗时和缓存命中。ACP 返回允许选项或 DS 执行工具前会复查裁决使用的设置修订号。期间设置变更时拒绝本次调用并记录 `stale_verdict`。
+策略与审查决定写入审计，含层级、原因、修订号及适用的耗时和缓存命中。新修订号取部署配置 `judge.*` 的 SHA-256 前 48 位。升级到 L3 前、ACP 返回允许选项或 DS 执行工具前，都会复核当前运行时的策略指纹。策略变化或无法核实时拒绝本次调用并记录 `stale_verdict`。
 
 ## 工单生命周期
 
@@ -91,11 +91,17 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 
 队列采用至少一次（at-least-once）投递。DSH 已接受消息而 Fleet 尚未来得及记录成功时，重启可能重复提交，同一轮重试复用持久化的 `messageId` 供宿主去重。将 `deliver.enabled` 设为 `false` 并重启，可暂停队列及停止新增通知。
 
-## 提示词覆盖
+## 工单提示词
 
-通过同源 API 管理提示词。先用 `GET /fleet/api/prompt` 读取 `settings`、`defaults` 和 `defaultVersions`，再用 `POST /fleet/api/prompt` 提交需要变更的字段。边界 `boundary` 和验证 `verification` 接收 `{text, baseVersion}`，团队约定 `teamNotes` 接收字符串。每段最多 4000 字符，传 `null` 可清除对应覆盖。`POST /fleet/api/prompt/reset` 清除全部覆盖。边界中的 `{cwd}` 会替换成工单工作树路径。任务、报告和 JSON 契约固定。
+默认边界、验证说明和报告契约见 [prompt.ts](src/app/prompt.ts)。需要自定义时，在 profile 的 `cordis.patch.yml` 中设置 Fleet 的 `config.prompt`。下面是一个片段。
 
-保存和重置时建议传入 `expectedRevision: settings.revision`。修订号冲突或提交的 `baseVersion` 与该段的 `defaultVersions` 不匹配时返回 409，需重新读取并核对。升级后旧覆盖仍然生效。变更从下次启动生效，当前轮保持原版本。工单详情和 trace 的 `launch` 事件可查看版本信息。
+```yaml
+prompt:
+  verification: "运行相关测试，记录命令、退出码和未验证项。"
+  teamNotes: "保持仓库现有的命名风格。"
+```
+
+`boundary` 可替换实现工单的边界说明，其中 `{cwd}` 展开为工作树路径。每段最多 4000 字符，空白、过长或旧编辑器对象按未设置处理。共享配置约束和报告契约固定。规划工单保持只读，仅接收 `teamNotes`。工单详情与 trace 的 `launch` 事件保留模板指纹和覆盖段列表，新运行的 `promptRevision` 为 0。
 
 ## 面板
 
@@ -118,35 +124,32 @@ Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/hea
 
 HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下文时 `ticketId` 为 `null`。可用工单 ID 查看 trace，错误事件会记录错误码、运行 ID 和代次。
 
-### 高级设置与额度
+### 升级到 P2-B
 
-模型与 Judge 默认值由 profile 的 `cordis.patch.yml` 配置，已有全局和会话覆盖继续生效。模型、提示词、Judge 和额度 API 保留原有访问校验。P2-B 将评估宿主管理接口或可选 `fleet-console`，目前无需安装其他插件。无 Web 宿主仍可用根会话工具派工、查报告和调整调度。
+- `/fleet/api/` 下的 `quota`、`models`、`session/models`、`prompt`、`judge` 和旧重置路径已移除。通过来源校验的请求返回 404。工单、`batch/read`、`control`、`health` 继续使用原有访问校验。没有 `webServer` 时仍可用根会话工具派工、收集、验收和调整调度。
+- 旧 SQLite 的 `fleet.models`、`fleet.prompt`、`fleet.judge` 和 `session_models` 原样保留。发现旧记录时启动告警，后续执行忽略这些覆盖。如需沿用，请先核对并将需要的值写入部署配置，重启插件生效。既有报告、权限快照及 `panel`、`session` 来源仍可查看。调度控制继续持久化。此次不升级 schema。
+- Fleet 不再读取额度凭据、执行 CLI 用量或模型目录命令、发起余额查询。调度器可通过可选的 [HostQuota](src/app/quota.ts) 读取宿主提供的即时快照。当前 DSH 入口未接入该适配器，额度视为不可用。缺失、异常或无效数据不会阻止派工，也不会被当作零余额。启用低额度暂停或调整默认阈值却没有适配器时，启动会告警。单票 token 上限和供应商错误熔断继续生效。
 
-服务端保留额度查询与低额度调度策略。默认 `budget.pauseOnLowQuota: false`，启动时只检查已有缓存。移除侧栏轮询后，若没有其他客户端刷新额度，可能没有可用缓存。启用低额度暂停时，调度器在启动前等待对应来源的探测，并按原有阈值处理。
+### DSH 宿主能力
 
-- **Codex** 从 `~/.codex/auth.json` 读取 ChatGPT 登录所需字段，向 ChatGPT 查询套餐、额度窗口和点数。登录过期后在 Codex CLI 重新登录，Fleet 无自动续期操作。[脱敏响应示例](https://github.com/openai/codex/issues/49349)
-- **Antigravity** 通过 `PATH` 中的 `agy -p /usage` 查询 Gemini 与 Claude + GPT 的额度，要求 agy 1.1.11 或更高版本。macOS 上该命令约需 7 秒，探测超时因此为 20 秒。[Orca 用量说明](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/agents/usage-tracking.mdx)
-- **DeepSeek** 优先使用 Web 进程的 `DEEPSEEK_API_KEY` 环境变量，其次匹配 `${DSH_HOME:-$HOME/.dsh}/fleet-secrets.env` 中的 `DEEPSEEK_API_KEY=...` 行，查询余额。未配置时该来源返回 `unconfigured`。[DeepSeek 余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)
+本机静态核对 `@deepseek-ai/dsh` **0.3.0-rc.3** 安装包的服务声明。项目开发依赖仍锁定 rc.1，具体可用服务取决于 profile。
 
-`GET /fleet/api/quota` 使用与面板相同的 loopback、同源和请求头校验。各执行器独立探测，内存缓存为 5 分钟，失败和登录过期缓存为 1 分钟。可用 `?source=codex|agy|ds` 选择单个来源，通过同源 `POST /fleet/api/quota` 强制刷新。单个来源每 15 秒最多接受一次手动重探测，并发请求共用进行中的探测。Fleet 额度探测只使用上述凭据来源，响应和日志仅使用筛选后的额度数据与固定的状态描述。
+| 能力 | 宿主接口与 Fleet 使用范围 |
+| --- | --- |
+| Agent 和会话 | `agents.create/resume/get/list`、`sessionController.create/selectModel`、`agent.model.current/select` 和 `agentDefaultModel.currentSelection/saveSelection`。DS worker 沿用宿主会话选模，Fleet 不修改根会话或宿主默认值。 |
+| 模型目录 | `llm.listProviders/listModels/resolveModelInfo` 面向宿主注册的 provider。未发现统一覆盖外部 Codex、Agy CLI 的目录。 |
+| 额度 | `deepseekAccount.getBalance` 查询 DeepSeek 账户钱包，聊天 UI 可提示额度错误。未发现跨执行器的剩余比例服务，钱包金额也无法直接换算为该比例。 |
+| 提示词和预设 | `systemPrompt.section/context/assemble`、`agentPresets.list/readDocument/inspectCompositions` 可用于宿主提示组装和预设检查。未发现专用的非 PTC worker 服务或 Fleet 工单模板、Judge 策略编辑接口。DS 仍检查预设和工具边界。 |
+
+高级管理界面、外部目录和额度适配可后续评估独立的 `fleet-console`，当前无需安装。
 
 ### 模型默认值
 
-模型和推理强度分别按 **单次派工 > 会话覆盖 > 全局覆盖 > Cordis 配置** 取值。全局覆盖沿用原面板保存的值和 API 字段 `panel`。Antigravity 只接受模型设置。目录不可用时，API 仍提供每个执行器最多 8 个模型 ID 建议。
-
-Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Codex 和 DeepSeek 最终生效的模型与档位。已知组合不兼容时，工单以模型配置错误结算。摘要列出模型、档位、各自来源和可用档位。该错误发生在本轮执行器启动前，且只影响当前工单。
+普通工单分别按 **显式模型和推理强度优先，其次为部署默认值** 解析。配置入口为 `codex.model/effort`、`agy.model`、`ds.model/reasoningEffort`。Agy 忽略推理强度。静态团队按经审批的计划冻结模型和档位。Fleet 保留参数格式及枚举校验，具体组合由执行器判定，不再预查目录。Gate 1 仍按实际模型身份检查跨家族验收。
 
 面板「重试」沿用本票覆盖。需修正单次模型时，可通过 `POST /fleet/api/tickets/:id/retry` 同时发送 `requestId`、`expectedGeneration`、`expectedRunId` 和 `overrides: {model, effort?}`。字段传 `null` 表示清除对应单次覆盖。
 
-设置在该会话的下一次执行启动时生效，已经启动的轮次保留当时的执行配置。重试、追加说明和续跑沿用该票的单次覆盖。显式开启自动交接后，Codex 交接到 Antigravity 时，使用会话或全局为 Antigravity 设置的值，最后回退到 Cordis 配置。每轮的实际值和来源可在工单详情查看。
-
-`GET /fleet/api/models` 返回 `{settings, defaults, effective, revision, suggestions, catalog, catalogStatus}`。`defaults` 来自 Cordis，`effective` 包含生效值和来源，`suggestions` 保留 `codex`、`agy`、`ds` 三组模型 ID 数组。`catalog` 按同样的来源分组，每项包含 `{id, name, efforts?}`。
-
-目录分别从 Codex CLI、Antigravity CLI 和宿主 `ds.provider` 读取。各来源成功后缓存 10 分钟，探测最多等待 30 秒（macOS 上 `codex debug models` 约 5 秒、`agy models` 约 7–12 秒，受网络影响）。失败时保留该来源最近一次成功的目录，60 秒后按需重试。`catalogStatus` 按来源返回 `{state, updatedAt, error?}`。`ok` 表示上次探测成功，`stale` 表示探测失败但仍使用缓存，`error` 表示尚无成功结果。`updatedAt` 是上次成功的 Unix 毫秒时间戳，尚无成功结果时为 `null`。
-
-`POST /fleet/api/models` 合并提交的字段，例如 `{codex: {model: "example-model", effort: "low"}, expectedRevision: 0}`。传空字符串或 `null` 可清空字段，传 `{codex: null}` 可恢复整组。保存增加修订号，`expectedRevision` 与当前值冲突时返回 409。
-
-会话接口 `GET /fleet/api/session/models?session=<id>` 返回 `{settings, effective, revision, panel, defaults, suggestions, catalog, catalogStatus}`，与全局接口共用目录。`POST /fleet/api/session/models` 接收 `{session, codex?, agy?, ds?, expectedRevision?}`，清除字段和组的语义与全局接口一致。`POST /fleet/api/session/models/reset?session=<id>` 清除该会话全部覆盖，可携带 `{expectedRevision}`。保存或重置时修订号冲突返回 409。
+重试、追加说明和续跑沿用工单的显式覆盖。开启自动交接后，Codex 交接到 Antigravity 时使用 Agy 的部署默认值。工单详情显示每轮执行时记录的模型和档位来源。
 
 ## 配置参考
 
@@ -164,15 +167,14 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `verification.isolation` | 单票 Gate 0 默认 `bwrap`，要求 Linux 和可用的 `/usr/bin/bwrap`。仅宿主可显式设为 `host`，详见[单票验证隔离](#单票验证隔离)。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
 | `review` | 默认启用，`agentPreset` 默认 `minimal`（只读），超时 180000 ms，`maxReworks` 默认 2。`requireCrossFamily` 默认 `true`，仅非生产调试可按[审查配置](docs/VERIFIER.md)显式降级。 |
-| `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`（仅告警）。 |
+| `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`。仅当适配器报告剩余比例低于阈值或额度用尽时告警，开启暂停后停止该次启动。 |
 | `fallback` | 默认关闭。只有显式配置 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
 | `agy` | `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
-| `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 需改为支持的值，SQLite 中旧的 `allow` 会在启动时迁移为 `deny`。 |
-
-用 `GET /fleet/api/judge` 查看审查设置，`POST /fleet/api/judge` 提交部分字段，`POST /fleet/api/judge/reset` 清除覆盖并恢复 profile 配置。修改持久化到 SQLite，用于后续裁决。保存或恢复均增加 `fleet.judge` 修订号，同时记录变更前后的生效值。
+| `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 按 `deny` 处理。 |
+| `prompt` | 可选静态字符串 `boundary`、`verification`、`teamNotes`，详见[工单提示词](#工单提示词)。 |
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
 
@@ -277,7 +279,7 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 ## 预设兼容性
 
-`standard`、`ptc` 和 `minimal` 的 Web 根会话默认注册十个 Fleet 工具。DS worker 会自动选择未挂载 `tool-registry-ptc` 的原生工具预设（优先 `standard`）：Fleet 的 L0 检查在每次工具调用前执行，而任意 `run_code` 程序都能通过 Node API 绕过它，因此 worker 不能运行在 PTC 预设下。若 profile 没有原生预设，worker 仍按 PTC 受限模式运行，只能使用单次 SDK 调用形式的 `run_code`。`minimal` 关闭原生 `read`、`write` 和 `edit`，依赖这些能力的 DS worker 任务应使用 `standard`。真实验收记录见 [docs/PRESETS.md](docs/PRESETS.md) 与 [CHANGELOG](CHANGELOG.md)。
+`standard`、`ptc` 和 `minimal` 的 Web 根会话默认注册十个 Fleet 工具。DS worker 优先选择有文件工具且未挂载 PTC 的原生预设（优先 `standard`）。若只能使用 PTC，Fleet 在工具执行前限制 `run_code` 为单次受保护的 SDK 调用，拒绝任意程序。`minimal` 关闭原生 `read`、`write` 和 `edit`，依赖这些能力的 DS worker 任务应使用 `standard`。真实验收记录见 [docs/PRESETS.md](docs/PRESETS.md) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 平台支持
 

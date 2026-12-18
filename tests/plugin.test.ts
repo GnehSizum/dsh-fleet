@@ -6,9 +6,9 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { defaultVersions, planTemplateVersion, recoveryNote, reportContract, templateVersion } from '../src/app/prompt.ts'
+import { judgeRevision } from '../src/app/judge.ts'
+import { planTemplateVersion, recoveryNote, reportContract, templateVersion } from '../src/app/prompt.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
-import type { CatalogSourceStatus, ModelCatalog } from '../src/contracts.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
 import { attachTools } from '../src/app/tools.ts'
 import type { Subagents } from '../src/app/verifier.ts'
@@ -219,7 +219,7 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
   expect(replacement.hooks.size).toBe(0)
 })
 
-it('applies judge changes to an attached DS worker, persists partial overrides and audits reset', async () => {
+it('uses deployed L2/L3 routes for a DS worker and leaves the obsolete DB policy untouched', async () => {
   const dir = await tempDir('plugin-judge-settings')
   const cwd = join(dir, 'worktree')
   const worker = hostAgent(undefined, 'fleet-worker', cwd)
@@ -252,6 +252,7 @@ it('applies judge changes to an attached DS worker, persists partial overrides a
   try {
     const store = new TicketStore(stateFile)
     try {
+      store.setSetting('fleet.judge', JSON.stringify({ enabled: false, model: 'obsolete', onUnavailable: 'allow' }))
       store.createTicket({ id: 'worker', kind: 'ds', repo: dir, cwd, branch: 'test', brief: 'Test', title: 'Worker' })
       store.updateTicket('worker', { state: 'ready' })
     } finally {
@@ -259,32 +260,11 @@ it('applies judge changes to an attached DS worker, persists partial overrides a
     }
 
     const l3 = { provider: 'independent', model: 'second-model' }
-    const first = new FleetRuntime(ctx, Config({ stateDir: dir, judge: { l3 } }))
+    const first = new FleetRuntime(ctx, Config({ stateDir: dir, judge: { model: 'missing', onUnavailable: 'escalate', l3 } }))
     first.mount()
-    const { defaults } = first.judgeSettings()
-    expect(first.judgeSettings()).toEqual({ settings: defaults, defaults, from: 'defaults' })
-    expect(first.updateJudgeSettings({})).toEqual(defaults)
     await expect(call()).resolves.toEqual({ kind: 'allow' })
-    await expect(call()).resolves.toEqual({ kind: 'allow' })
-    expect(llm.stream).toHaveBeenCalledOnce()
-
-    first.updateJudgeSettings({ enabled: false })
-    await expect(call()).resolves.toEqual({ kind: 'deny', reason: 'Model judge disabled' })
-    expect(llm.stream).toHaveBeenCalledOnce()
-    expect(first.detail('worker')?.audit.find(({ actor }) => actor === 'judge')?.detail)
-      .toContain('"decision":"deny"')
-    first.updateJudgeSettings({ enabled: true, provider: 'panel-provider' })
-    await expect(call()).resolves.toEqual({ kind: 'allow' })
-    expect(llm.resolveCallConfig).toHaveBeenLastCalledWith(
-      { provider: 'panel-provider', model: defaults.model, maxTokens: 512 }, expect.any(AbortSignal),
-    )
-    expect(llm.stream).toHaveBeenCalledTimes(2)
-
-    first.updateJudgeSettings({ model: 'missing', onUnavailable: 'escalate', l3Enabled: false })
-    await expect(call()).resolves.toEqual({ kind: 'deny', reason: 'L3 reviewer disabled' })
-    expect(services.sessionController.resolveAgent).not.toHaveBeenCalled()
-    first.updateJudgeSettings({ l3Enabled: true, l3TimeoutMs: 2_000 })
-    await expect(call()).resolves.toEqual({ kind: 'allow' })
+    expect(llm.resolveCallConfig).toHaveBeenNthCalledWith(1,
+      { provider: 'deepseek-account', model: 'missing', maxTokens: 512 }, expect.any(AbortSignal))
     expect(llm.resolveCallConfig).toHaveBeenLastCalledWith({ ...l3, maxTokens: 512 }, expect.any(AbortSignal))
     expect(services.sessionController.create).not.toHaveBeenCalled()
     expect(services.sessionController.resolveAgent).not.toHaveBeenCalled()
@@ -295,37 +275,11 @@ it('applies judge changes to an attached DS worker, persists partial overrides a
     expect(JSON.parse(routeAudit.find(({ actor }) => actor === 'judge')!.detail))
       .toMatchObject({ decision: 'escalate', error: 'unavailable' })
     expect(JSON.parse(routeAudit.find(({ actor }) => actor === 'l3')!.detail)).toMatchObject({ decision: 'allow' })
-    const saved = first.judgeSettings().settings
-
-    await close?.()
-    close = undefined
-    const reopened = new FleetRuntime(ctx, Config({ stateDir: dir, judge: { cacheTtlMs: 0, l3 } }))
-    reopened.mount()
-    const newDefaults = { ...defaults, cacheTtlMs: 0 }
-    const reloaded = { ...saved, cacheTtlMs: 0 }
-    expect(reopened.judgeSettings()).toEqual({ settings: reloaded, defaults: newDefaults, from: 'settings' })
-    await expect(call()).resolves.toEqual({ kind: 'allow' })
-    expect(reopened.resetJudgeSettings()).toEqual(newDefaults)
-    expect(reopened.judgeSettings()).toEqual({ settings: newDefaults, defaults: newDefaults, from: 'defaults' })
-    await expect(call()).resolves.toEqual({ kind: 'allow' })
-    expect(llm.resolveCallConfig).toHaveBeenLastCalledWith(
-      { provider: defaults.provider, model: defaults.model, maxTokens: 512 }, expect.any(AbortSignal),
-    )
-
-    const db = new DatabaseSync(stateFile, { readOnly: true })
-    try {
-      expect(db.prepare("SELECT value, revision FROM settings WHERE key = 'fleet.judge'").get())
-        .toMatchObject({ value: '{}', revision: 5 })
-      const audits = db.prepare("SELECT value FROM settings WHERE key LIKE 'fleet.judge.audit.%' ORDER BY rowid").all()
-        .map(({ value }) => JSON.parse(String(value)))
-      expect(audits).toHaveLength(5)
-      expect(audits[0]).toMatchObject({
-        actor: 'panel', action: 'judge.settings', before: defaults, after: { ...defaults, enabled: false },
-      })
-      expect(audits.at(-1)).toMatchObject({ actor: 'panel', action: 'judge.settings', before: reloaded, after: newDefaults })
-    } finally {
-      db.close()
-    }
+    using db = new DatabaseSync(stateFile, { readOnly: true })
+    expect(db.prepare("SELECT value, revision FROM settings WHERE key = 'fleet.judge'").get()).toEqual({
+      value: JSON.stringify({ enabled: false, model: 'obsolete', onUnavailable: 'allow' }), revision: 0,
+    })
+    expect(db.prepare("SELECT 1 FROM settings WHERE key GLOB 'fleet.judge.audit.*'").get()).toBeUndefined()
   } finally {
     await close?.()
     await rm(dir, { recursive: true, force: true })
@@ -367,8 +321,7 @@ it('validates the required state directory and applies plugin defaults', () => {
   expect(() => Config({ stateDir: '/fleet', ds: { reasoningEffort: 'minimal' } })).toThrow()
   // @ts-expect-error Antigravity is the only supported fallback target.
   expect(() => Config({ stateDir: '/fleet', fallback: { to: 'ds' } })).toThrow()
-  // @ts-expect-error Old profiles must select one of the supported policies.
-  expect(() => Config({ stateDir: '/fleet', judge: { onUnavailable: 'allow' } })).toThrow(/onUnavailable.*deny.*escalate/)
+  expect(Config({ stateDir: '/fleet', judge: { onUnavailable: 'allow' } }).judge.onUnavailable).toBe('deny')
 })
 
 it('rejects Codex auto-review with an explicit read-only sandbox on startup', async () => {
@@ -402,7 +355,7 @@ it('preserves the dispatched read-only ceiling after restart and refuses Antigra
     first.mount()
     first.control({ paused: true })
     const { ticketId } = await root.call('fleet_delegate', { kind: 'codex', repo, brief: 'Read code' }) as { ticketId: string }
-    expect(first.detail(ticketId)?.ticket).toMatchObject({ writeScope: 'read-only', initiatorSession: root.agent.id, policyRevision: 0 })
+    expect(first.detail(ticketId)?.ticket).toMatchObject({ writeScope: 'read-only', initiatorSession: root.agent.id, policyRevision: expect.any(Number) })
     await shutdown()
     const db = new TicketStore(join(stateDir, 'fleet.sqlite'))
     try {
@@ -456,47 +409,6 @@ it('preserves the dispatched read-only ceiling after restart and refuses Antigra
   }
 })
 
-it('migrates a saved fail-open judge policy once and keeps its other overrides', async () => {
-  const stateDir = await tempDir('plugin-judge-migration')
-  const stateFile = join(stateDir, 'fleet.sqlite')
-  let close: (() => Promise<void>) | undefined
-  const ctx = {
-    agents: { list: () => [] }, on() {},
-    effect: (setup: () => () => Promise<void>) => { close = setup() },
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  } as unknown as Context
-  const overrides = { enabled: false, provider: 'saved-provider', cacheTtlMs: 0, l3Enabled: false }
-  try {
-    const store = new TicketStore(stateFile)
-    try {
-      store.setSetting('fleet.judge', JSON.stringify({ ...overrides, onUnavailable: 'allow' }))
-    } finally {
-      store.close()
-    }
-    for (let boot = 0; boot < 2; boot++) {
-      const runtime = new FleetRuntime(ctx, Config({ stateDir }))
-      runtime.mount()
-      expect(runtime.judgeSettings()).toMatchObject({ from: 'settings', settings: { ...overrides, onUnavailable: 'deny' } })
-      await close?.()
-      close = undefined
-    }
-    const db = new DatabaseSync(stateFile, { readOnly: true })
-    try {
-      const settings = db.prepare("SELECT value FROM settings WHERE key = 'fleet.judge'").get()
-      expect(JSON.parse(String(settings?.value))).toEqual({ ...overrides, onUnavailable: 'deny' })
-      const audit = db.prepare("SELECT value FROM settings WHERE key LIKE 'fleet.judge.audit.%'").all()
-      expect(audit.map(({ value }) => JSON.parse(String(value)))).toEqual([expect.objectContaining({
-        actor: 'host', action: 'judge.settings.migrate', before: { onUnavailable: 'allow' }, after: { onUnavailable: 'deny' },
-      })])
-    } finally {
-      db.close()
-    }
-  } finally {
-    await close?.()
-    await rm(stateDir, { recursive: true, force: true })
-  }
-})
-
 it('attaches to root agents and delegates and collects through the registered tools', async () => {
   const dir = await tempDir('plugin')
   const existing = hostAgent()
@@ -543,7 +455,7 @@ it('attaches to root agents and delegates and collects through the registered to
     const reader = new TicketStore(join(stateDir, 'fleet.sqlite'))
     try {
       expect(reader.getTicket(ticketId)).toMatchObject({
-        writeScope: 'workspace-write', initiatorSession: root.agent.id, policyRevision: 0,
+        writeScope: 'workspace-write', initiatorSession: root.agent.id, policyRevision: expect.any(Number),
       })
     } finally {
       reader.close()
@@ -578,147 +490,74 @@ it('attaches to root agents and delegates and collects through the registered to
   expect(root.tools.size).toBe(0)
 })
 
-const unknownCatalog: CatalogSourceStatus = { state: 'error', updatedAt: null }
-const noCatalog = {
-  current: (): ModelCatalog => ({ codex: [], agy: [], ds: [] }),
-  status: () => ({ codex: unknownCatalog, agy: unknownCatalog, ds: unknownCatalog }),
-  async refresh() {},
-}
-
-it('reads saved overrides on the next launch without changing an active run', async () => {
-  const dir = await tempDir('plugin-prompt')
-  const stateDir = join(dir, 'state')
-  const cleanup: (() => Promise<void>)[] = []
+it('runs headless with legacy options, ignores DB overrides and traces the deployed prompt and ticket model', async () => {
+  const stateDir = await tempDir('plugin-legacy')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
   const ctx = {
-    agents: { list: () => [] }, on() {},
-    effect: (setup: () => () => Promise<void>) => { cleanup.push(setup()) },
+    agents: { list: () => [root.agent] }, on() {}, inject: vi.fn(), get: () => undefined,
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as Context
   const report = { state: 'ready', summary: 'Fake executor finished' } as const
   const result: RunResult = { ok: true, finalText: JSON.stringify(report), report }
-    const first = Promise.withResolvers<RunResult>()
   const start = vi.spyOn(CodexAdapter.prototype, 'start')
-    .mockResolvedValue({ externalId: 'next', done: Promise.resolve(result), async cancel() {} })
-    .mockResolvedValueOnce({ externalId: 'first', done: first.promise, async cancel() { first.resolve(result) } })
+    .mockResolvedValue({ externalId: 'test', done: Promise.resolve(result), async cancel() {} })
   try {
-    const repo = await makeRepo(dir)
-    const config = Config({ stateDir, maxConcurrent: 1, deliver: { enabled: false }, codex: { model: 'profile-model', effort: 'medium' } })
-    const panel = new FleetRuntime(ctx, config, undefined, noCatalog)
-    const execution = new FleetRuntime(ctx, config, undefined, noCatalog)
-    panel.mount()
-    execution.mount()
-    const signal = new AbortController().signal
-    const active = execution.delegate({ brief: 'Original', kind: 'codex', repo }, signal, 'root').ticketId
-    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce())
-    expect(execution.detail(active)).toMatchObject({ promptVersion: templateVersion, promptRevision: 0, overrides: [] })
-    const originalConfig = { model: 'profile-model', effort: 'medium', modelSource: 'config', effortSource: 'config' }
-    expect(execution.detail(active)?.executionConfig).toEqual(originalConfig)
-
-    const update = panel.updatePromptSettings({
-      boundary: { text: 'Only edit {cwd}.', baseVersion: defaultVersions.boundary },
-      verification: { text: 'Use pnpm check.', baseVersion: defaultVersions.verification },
-      teamNotes: 'Record the test result.', expectedRevision: 0,
+    const repo = await makeRepo(stateDir)
+    const path = join(stateDir, 'fleet.sqlite')
+    const store = new TicketStore(path)
+    store.setSetting('fleet.prompt', JSON.stringify({ revision: 7, teamNotes: 'obsolete' }))
+    store.setSetting('fleet.models', JSON.stringify({ revision: 5, codex: { model: 'panel', effort: 'low' } }))
+    store.close()
+    using db = new DatabaseSync(path)
+    const saved = JSON.stringify({ codex: { model: 'session', effort: 'high' } })
+    db.prepare('INSERT INTO session_models VALUES (?, ?, 2, 3)').run(root.agent.id, saved)
+    const legacy = () => db.prepare("SELECT * FROM settings WHERE key IN ('fleet.models','fleet.prompt') ORDER BY key").all()
+    const before = legacy()
+    const profile = {
+      stateDir, maxConcurrent: 1, deliver: { enabled: false },
+      quota: { enabled: true }, budget: { lowQuotaPercent: 30, pauseOnLowQuota: true },
+      models: { panel: 'ignored' }, codex: { model: 'profile-model', effort: 'medium' },
+      agy: { model: 'profile-agy', timeoutMs: 1234, legacy: true },
+      prompt: { boundary: { text: 'old editor' }, verification: 'Use pnpm check.', teamNotes: 'Record the test result.' },
+      judge: { onUnavailable: 'allow', l3Enabled: false },
+    } as const
+    const config = Config(profile)
+    expect(config).toMatchObject({
+      budget: profile.budget, judge: { onUnavailable: 'deny' }, agy: { model: 'profile-agy', timeoutMs: 1234 },
     })
-    expect(update.status).toBe(200)
-    expect(panel.updateModelSettings({ codex: { model: 'panel-model', effort: 'low' }, expectedRevision: 0 }).status).toBe(200)
-    const next = execution.delegate({ brief: 'Next', kind: 'codex', repo, model: 'ticket-model' }, signal, 'root').ticketId
-    expect(start).toHaveBeenCalledOnce()
-    expect(execution.detail(active)).toMatchObject({ ticket: { state: 'running' }, promptVersion: templateVersion, promptRevision: 0 })
-    expect(execution.detail(active)?.executionConfig).toEqual(originalConfig)
-    expect(start.mock.calls[0][0].prompt).not.toContain('[团队约定]')
-
-    first.resolve(result)
-    await vi.waitFor(() => expect(execution.detail(next)?.ticket.state).toBe('ready'))
-    const { cwd, prompt } = start.mock.calls[1][0]
-    expect(start.mock.calls[1][0]).toMatchObject({ model: 'ticket-model', effort: 'low' })
-    expect(prompt).toBe(`[任务] Next\n\n[边界] Only edit ${cwd}.\n` +
-      `共享配置默认只读。修改须由 ownedPaths 覆盖，新增须列明文件路径。\n` +
-      `[验证] Use pnpm check.\n[团队约定] Record the test result.\n\n${reportContract}`)
-    const metadata = { promptVersion: expect.not.stringMatching(templateVersion), promptRevision: 1, overrides: ['boundary', 'verification', 'team'] }
-    expect(execution.detail(next)).toMatchObject(metadata)
-    const resolved = { model: 'ticket-model', effort: 'low', modelSource: 'ticket', effortSource: 'panel' }
-    expect(execution.detail(next)?.executionConfig).toEqual(resolved)
-    expect(execution.trace(next).events.find(({ event }) => event === 'launch')).toMatchObject({ ...metadata, ...resolved })
-    expect(execution.detail(active)).toMatchObject({ promptVersion: templateVersion, promptRevision: 0, overrides: [] })
-  } finally {
-    first.resolve(result)
-    for (const close of cleanup.reverse()) await close()
-    start.mockRestore()
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-it('dispatches with the initiating session settings at launch and keeps earlier run sources', async () => {
-  const dir = await tempDir('plugin-session-models')
-  const root = hostAgent()
-  const other = hostAgent(undefined, 'other-session')
-  let close: (() => Promise<void>) | undefined
-  const ctx = {
-    agents: { list: () => [root.agent, other.agent] }, on() {},
-    effect: (setup: () => () => Promise<void>) => { close = setup() },
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  } as unknown as Context
-  const report = { state: 'ready', summary: 'Test completed' } as const
-  const result: RunResult = { ok: true, finalText: JSON.stringify(report), report }
-  const start = vi.spyOn(CodexAdapter.prototype, 'start')
-    .mockResolvedValue({ externalId: 'test-thread', done: Promise.resolve(result), async cancel() {} })
-  try {
-    const repo = await makeRepo(dir)
-    const config = Config({ stateDir: join(dir, 'state'), maxConcurrent: 1, deliver: { enabled: false } })
-    const catalog: ModelCatalog = { codex: [{ id: 'low-only', name: 'Low only', efforts: ['low'] }], agy: [], ds: [] }
-    const runtime = new FleetRuntime(ctx, config, undefined, { ...noCatalog, current: () => catalog })
+    const runtime = new FleetRuntime(ctx, Config(config))
     runtime.mount()
-    runtime.control({ paused: true })
-    runtime.updateModelSettings({ codex: { model: 'panel-model', effort: 'low' } })
-    runtime.updateSessionModelSettings(root.agent.id, { codex: { model: 'before', effort: 'high' } })
-    const delegate = async (agent: typeof root, brief: string, model?: string) => (await agent.call('fleet_delegate', {
-      kind: 'codex', brief, repo, ...(model && { model }),
+    expect(root.tools.size).toBe(10)
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Ignoring legacy Fleet'))
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Host quota unavailable'))
+    const delegate = async (brief: string, model?: string) => (await root.call('fleet_delegate', {
+      kind: 'codex', brief, repo, model,
     }) as { ticketId: string }).ticketId
-    const first = await delegate(root, 'Session defaults')
-    const explicit = await delegate(root, 'Ticket override', 'ticket-model')
-    const unrelated = await delegate(other, 'Other session')
-    runtime.updateJudgeSettings({ enabled: false })
-    const incompatible = await delegate(root, 'Incompatible override', 'low-only')
-    expect(runtime.detail(first)?.ticket).toMatchObject({ initiatorSession: root.agent.id, model: undefined, effort: undefined })
-    runtime.updateSessionModelSettings(root.agent.id, { codex: { model: 'session-model' } })
-    runtime.control({ paused: false })
-
-    await vi.waitFor(() => {
-      for (const id of [first, explicit, unrelated]) expect(runtime.detail(id)?.ticket.state).toBe('ready')
-      expect(runtime.detail(incompatible)).toMatchObject({ ticket: { state: 'failed', attempts: 0, currentRunId: undefined },
-        report: { summary: expect.stringMatching(/low-only（来源 工单）.*high（来源 会话）.*可用档位 low/) } })
+    const first = await delegate('Original')
+    const next = await delegate('Next', 'ticket-model')
+    await vi.waitFor(() => expect(runtime.detail(next)?.ticket.state).toBe('ready'))
+    expect(runtime.detail(first)?.executionConfig).toEqual({
+      model: 'profile-model', effort: 'medium', modelSource: 'config', effortSource: 'config',
     })
-    expect(start.mock.calls.map(([spec]) => [spec.model, spec.effort])).toEqual([
-      ['session-model', 'high'], ['ticket-model', 'high'], ['panel-model', 'low'],
+    const { cwd, prompt } = start.mock.calls[1][0]
+    expect(start.mock.calls[1][0]).toMatchObject({ model: 'ticket-model', effort: 'medium' })
+    expect(prompt).toContain('[边界] 只允许修改 ' + cwd)
+    expect(prompt).toContain('[验证] Use pnpm check.\n[团队约定] Record the test result.\n\n' + reportContract)
+    expect(prompt).not.toContain('obsolete')
+    const metadata = { promptVersion: expect.not.stringMatching(templateVersion), promptRevision: 0, overrides: ['verification', 'team'] }
+    const resolved = { model: 'ticket-model', effort: 'medium', modelSource: 'ticket', effortSource: 'config' }
+    expect(runtime.detail(next)).toMatchObject({ ...metadata, executionConfig: resolved })
+    expect(runtime.trace(next).events.find(({ event }) => event === 'launch')).toMatchObject({ ...metadata, ...resolved })
+    expect(legacy()).toEqual(before)
+    expect(db.prepare('SELECT * FROM session_models').all()).toEqual([
+      { session_id: root.agent.id, settings: saved, revision: 2, updated_at: 3 },
     ])
-    const session = { model: 'session-model', effort: 'high', modelSource: 'session', effortSource: 'session' }
-    expect(runtime.detail(first)?.executionConfig).toEqual(session)
-    expect(runtime.detail(explicit)?.executionConfig).toEqual({ ...session, model: 'ticket-model', modelSource: 'ticket' })
-    expect(runtime.detail(unrelated)?.executionConfig).toMatchObject({ modelSource: 'panel', effortSource: 'panel' })
-    expect(runtime.trace(first).events.find(({ event }) => event === 'launch')).toMatchObject(session)
-    expect(runtime.trace(incompatible).events.some(({ event }) => event === 'launch')).toBe(false)
-    const failed = runtime.detail(incompatible)!
-    expect(failed.ticket.policyRevision).toBeGreaterThan(0)
-    expect(failed.retryModel).toMatchObject({ settings: { model: 'low-only' }, inherited: session })
-    const retry = { requestId: 'clear', expectedGeneration: failed.ticket.generation, expectedRunId: null }
-    expect(runtime.retry(incompatible, { ...retry, overrides: { model: 'low-only', effort: null } }))
-      .toMatchObject({ status: 409, code: 'model_effort_unsupported' })
-    expect(runtime.detail(incompatible)?.ticket.model).toBe('low-only')
-    expect(runtime.retry(incompatible, { ...retry, overrides: { model: null, effort: null } }).status).toBe(200)
-    await vi.waitFor(() => expect(runtime.detail(incompatible)?.ticket.state).toBe('ready'))
-    expect(runtime.detail(incompatible)).toMatchObject({
-      executionConfig: session,
-      permissions: [
-        { generation: 2, snapshot: { judgeRevision: failed.ticket.policyRevision, codexMode: 'auto-review' } },
-        { generation: 1, snapshot: null },
-      ],
-    })
-    runtime.updateSessionModelSettings(root.agent.id, {}, true)
-    expect(runtime.detail(first)?.executionConfig).toEqual(session)
   } finally {
     await close?.()
     start.mockRestore()
-    await rm(dir, { recursive: true, force: true })
+    await rm(stateDir, { recursive: true, force: true })
   }
 })
 
@@ -746,7 +585,7 @@ it.each(['failed', 'blocked', 'waiting', 'ready'] as const)('continues a %s tick
   try {
     const repo = await makeRepo(dir)
     const config = Config({ stateDir })
-    const first = new FleetRuntime(ctx, config, undefined, noCatalog)
+    const first = new FleetRuntime(ctx, config)
     first.mount()
     const brief = '  Original brief.\nKeep its formatting.  '
     const selection = { model: 'persisted-model', effort: 'xhigh' } as const
@@ -767,9 +606,8 @@ it.each(['failed', 'blocked', 'waiting', 'ready'] as const)('continues a %s tick
     await close?.()
     close = undefined
 
-    const restarted = new FleetRuntime(ctx, config, undefined, noCatalog)
+    const restarted = new FleetRuntime(ctx, Config({ stateDir, codex: { model: 'other', effort: 'low' } }))
     restarted.mount()
-    restarted.updateModelSettings({ codex: { model: 'new-panel-model', effort: 'low' } })
     expect(submit(restarted)).toEqual(accepted)
     expect(restarted.control().load.queued).toBe(1)
     restarted.control({ paused: false })
@@ -992,7 +830,6 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
       if (argv[0] === 'features' && argv[1] === 'list') {
         process.stdout.write('multi_agent deprecated true\\nmulti_agent_v2 stable false\\n'); process.exit(0)
       }
-      if (process.argv[2] === 'debug') process.exit(1);
       writeFileSync('partial.txt', process.cwd());
       console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread' }));
       console.error('HTTP 401: authentication failed');
@@ -1004,14 +841,13 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
       const argv = process.argv.slice(2);
       if (argv[0] === '--version') { console.log('agy 1.5.31'); process.exit(0) }
       if (argv[0] === 'acp' && argv[1] === '--help') { console.log('--stdio'); process.exit(0) }
-      if (process.argv[2] === 'models') process.exit(1);
       const send = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
       createInterface({ input: process.stdin }).on('line', (line) => {
         const { id, method, params } = JSON.parse(line);
         let result;
         if (method === 'initialize') result = { agentInfo: { name: 'Antigravity ACP Server' } };
         else if (method === 'session/new' && params.cwd === process.cwd()) result = { sessionId: 'agy-session' };
-        else if (method === 'session/set_model' && params.modelId === 'panel-agy') result = {};
+        else if (method === 'session/set_model' && params.modelId === 'profile-agy') result = {};
         else if (method === 'session/set_model') process.exit(2);
         else if (method === 'session/prompt' && readFileSync('partial.txt', 'utf8') === process.cwd() &&
           params.prompt[0].text.startsWith('[降级] 上一个执行器（codex）以 provider_unavailable 失败。')) {
@@ -1025,9 +861,10 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
       });
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
-    const runtime = new FleetRuntime(ctx, Config({ stateDir, fallback: { enabled: true, from: 'codex', to: 'agy' } }))
+    const runtime = new FleetRuntime(ctx, Config({
+      stateDir, agy: { model: 'profile-agy' }, fallback: { enabled: true, from: 'codex', to: 'agy' },
+    }))
     runtime.mount()
-    runtime.updateModelSettings({ agy: { model: 'panel-agy' } })
     const { ticketId } = await root.call('fleet_delegate', {
       kind: 'codex', repo, brief: 'Continue here', model: 'codex-only', effort: 'xhigh',
     }) as { ticketId: string }
@@ -1038,7 +875,7 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
     const { dir: cwd, branch } = new WorktreeManager(stateDir).location({ ticketId, slug: 'continue-here' })
     expect(runtime.detail(ticketId)).toMatchObject({ kindLabel: display.kindLabel, ticket: {
       cwd, branch, kind: 'agy', fallbackFrom: 'codex', externalId: 'agy-session', attempts: 1, model: 'codex-only', effort: 'xhigh',
-    }, executionConfig: { model: 'panel-agy', effort: null, modelSource: 'panel', effortSource: null } })
+    }, executionConfig: { model: 'profile-agy', effort: null, modelSource: 'config', effortSource: null } })
     expect((await git(repo, ['branch', '--list', '--format=%(refname:short)', 'fleet/*'])).trim()).toBe(branch)
     expect(await root.call('fleet_trace', { ticketId })).toMatchObject({ events: expect.arrayContaining([
       expect.objectContaining({ event: 'fallback', from: 'codex', to: 'agy', code: 'provider_unavailable', category: 'provider',
@@ -1406,7 +1243,7 @@ it('mounts recovered tickets on their saved worktrees and fails tickets at the a
   expect(unregister).toHaveBeenCalledOnce()
 })
 
-it.each(['L2', 'L3'] as const)('refuses to call DS next after settings change during %s', async (tier) => {
+it.each(['L2', 'L3'] as const)('refuses to call DS next after deployment policy changes during %s', async (tier) => {
   const dir = await tempDir('plugin-judge-race')
   const path = join(dir, 'fleet.sqlite')
   const cwd = join(dir, 'worktree')
@@ -1449,9 +1286,7 @@ it.each(['L2', 'L3'] as const)('refuses to call DS next after settings change du
     }
     const config = Config({ stateDir: dir, judge: { l3: { enabled: true, timeoutMs: 2_000 } } })
     const execution = new FleetRuntime(context([worker.agent]), config)
-    const panel = new FleetRuntime(context([]), config)
     execution.mount()
-    panel.mount()
     const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'allow' }))
     const call = () => [...worker.hooks][0]({
       name: 'bash', arguments: { command: 'python3 -c "print(5)"' }, signal: new AbortController().signal,
@@ -1459,7 +1294,8 @@ it.each(['L2', 'L3'] as const)('refuses to call DS next after settings change du
     const pending = call()
     await waiting.promise
     expect(next).not.toHaveBeenCalled()
-    panel.updateJudgeSettings({ enabled: false })
+    const revision = judgeRevision(config.judge)
+    config.judge.enabled = false
     release.resolve()
     await expect(pending).resolves.toEqual({ kind: 'deny', reason: 'Judge settings changed during review' })
     expect(next).not.toHaveBeenCalled()
@@ -1472,16 +1308,8 @@ it.each(['L2', 'L3'] as const)('refuses to call DS next after settings change du
     const rule = tier === 'L2' ? 'judge' : 'l3'
     expect(stale.actor).toBe(rule)
     expect(JSON.parse(stale.detail)).toMatchObject({
-      rule, revision: 0, currentRevision: 1, tier, reasonCode: 'stale_verdict',
+      rule, revision, currentRevision: judgeRevision(config.judge), tier, reasonCode: 'stale_verdict',
     })
-    execution.updateJudgeSettings({ cacheTtlMs: 0 })
-    expect(panel.judgeSettings().settings).toMatchObject({ enabled: false, cacheTtlMs: 0 })
-    const verify = new TicketStore(path)
-    try {
-      expect(verify.getVersionedSetting('fleet.judge')).toMatchObject({ revision: 2 })
-    } finally {
-      verify.close()
-    }
   } finally {
     release.resolve()
     await Promise.all(shutdown.map(close => close()))

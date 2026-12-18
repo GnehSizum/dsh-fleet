@@ -110,28 +110,10 @@ export abstract class TicketRecords {
     })
   }
 
-  getSessionModels(sessionId: string): { value?: string; revision: number } {
-    const row = this.db.prepare('SELECT settings, revision FROM session_models WHERE session_id = ?').get(sessionId)
-    return row ? { value: String(row.settings), revision: Number(row.revision) } : { revision: 0 }
-  }
-
-  *listSessionModelSettings(): Iterable<string> {
-    for (const row of this.db.prepare('SELECT settings FROM session_models ORDER BY updated_at DESC, rowid DESC').iterate()) {
-      yield String(row.settings)
-    }
-  }
-
-  updateSessionModels(sessionId: string, update: (value: string | undefined, revision: number) => string | undefined) {
-    return this.write(() => {
-      const current = this.getSessionModels(sessionId)
-      const value = update(current.value, current.revision)
-      if (value === undefined) return { revision: current.revision }
-      const revision = current.revision + 1
-      this.db.prepare(`INSERT INTO session_models (session_id, settings, revision, updated_at) VALUES (?, ?, ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET settings = excluded.settings, revision = excluded.revision, updated_at = excluded.updated_at`)
-        .run(sessionId, value, revision, Date.now())
-      return { value, revision }
-    })
+  hasLegacyOverrides(): boolean {
+    if (this.db.prepare("SELECT 1 FROM settings WHERE key IN ('fleet.models', 'fleet.prompt', 'fleet.judge')").get()) return true
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_models'").get()) return false
+    return !!this.db.prepare('SELECT 1 FROM session_models LIMIT 1').get()
   }
 
   permissionHistory(ticketId: string) {

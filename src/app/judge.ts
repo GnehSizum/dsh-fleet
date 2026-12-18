@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
@@ -81,7 +82,7 @@ function staleVerdict(judge: ToolJudge | undefined, revision: number | undefined
     currentRevision = judge.currentRevision()
     if (revision !== undefined && revision === currentRevision) return
   } catch {
-    // Fail closed if the current persisted revision is unreadable.
+    // Fail closed if the policy is no longer available.
   }
   try {
     audit?.(request.ticketId, rules[tier], 'stale_verdict', JSON.stringify({
@@ -131,6 +132,11 @@ function normalizeCommand(command?: string): string | undefined {
   return command && /^[a-zA-Z0-9_./,:=@%+ \t-]+$/.test(command)
     ? command.trim().replace(/[ \t]+/g, ' ')
     : command
+}
+
+// Keep the numeric audit field while binding verdicts to the deployed policy, independent of old DB overrides.
+export function judgeRevision(config: DeploymentConfig['judge']): number {
+  return createHash('sha256').update(JSON.stringify(config)).digest().readUIntBE(0, 6)
 }
 
 export class Judge {

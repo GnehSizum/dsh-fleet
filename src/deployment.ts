@@ -1,14 +1,18 @@
 import Schema from '@deepseek-ai/schemastery'
-import { reasoningEfforts, unavailablePolicies, type AgentKind } from './contracts.ts'
+import { reasoningEfforts } from './contracts.ts'
 
+export const defaultLowQuotaPercent = 10
 export const defaultPools = { codex: 2, agy: 2, ds: 2 }
 // Apply executor defaults at runtime so an omitted model stays distinguishable from a configured one.
 export const builtInModels = { codex: null, agy: 'gemini-4-neon-high', ds: 'deepseek-flash' } as const
 
-// Suggestions shown when no configured or recorded model exists for an executor.
-export const fallbackModels: Record<AgentKind, readonly string[]> = {
-  codex: ['gpt-6.2-sol', 'gpt-6.2-astra'], agy: ['gemini-4-neon-high'], ds: ['deepseek-flash'],
-}
+// Older profiles may carry editor objects or other unused prompt fields.
+const section = Schema.transform(Schema.any<unknown>(), value =>
+  typeof value === 'string' && value.trim() && value.length <= 4_000 ? value : undefined)
+const prompt = Schema.union([
+  Schema.object({ boundary: section, verification: section, teamNotes: section }),
+  Schema.transform(Schema.any<unknown>(), () => undefined),
+])
 
 const allowedCommands = [
   'pnpm test', 'pnpm check', 'npm test', 'npm check', 'yarn test', 'yarn check', 'bun test', 'bun check',
@@ -77,7 +81,7 @@ export const Config = Schema.object({
   }).default({}),
   budget: Schema.object({
     maxTicketTokens: Schema.natural().default(0),
-    lowQuotaPercent: Schema.natural().max(100).default(10),
+    lowQuotaPercent: Schema.natural().max(100).default(defaultLowQuotaPercent),
     pauseOnLowQuota: Schema.boolean().default(false),
   }).default({}),
   fallback: Schema.object({
@@ -92,13 +96,15 @@ export const Config = Schema.object({
   codex: codex.default({}),
   agy: agy.default({}),
   ds: ds.default({}),
+  prompt,
   judge: Schema.object({
     enabled: Schema.boolean().default(true),
     provider: Schema.string().min(1).default('deepseek-account'),
     model: Schema.string().min(1).default('deepseek-flash'),
     timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(3_000),
     cacheTtlMs: Schema.natural().default(600_000),
-    onUnavailable: Schema.union(unavailablePolicies).default('deny'),
+    onUnavailable: Schema.transform(Schema.union(['deny', 'escalate', 'allow'] as const),
+      policy => policy === 'allow' ? 'deny' : policy).default('deny'),
     l3: Schema.object({
       // Omitted routes inherit the effective L2 settings without changing legacy profile hashes.
       provider: Schema.string().min(1),

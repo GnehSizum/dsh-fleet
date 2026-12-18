@@ -1,29 +1,14 @@
 import { ProcessStop } from '../executors/process.ts'
 import type { TicketStore } from '../store/db.ts'
 import type { Job, SchedulerOptions } from './scheduler-job.ts'
-import { normalizeLimit, waitForRetry } from './scheduler-policy.ts'
+import { normalizeLimit } from './scheduler-policy.ts'
 
 // A retry or handoff can leave a pool slot without releasing its worktree.
 export class DispatchResources {
   readonly pathLeaseTtlMs: number
 
-  constructor(private readonly store: TicketStore, private readonly options: SchedulerOptions,
-    private readonly shutdown: AbortSignal) {
+  constructor(private readonly store: TicketStore, private readonly options: SchedulerOptions) {
     this.pathLeaseTtlMs = normalizeLimit(options.pathLeaseTtlMs, 120_000)
-  }
-
-  // A dispatch can stop waiting without cancelling the shared refresh for other consumers.
-  refreshCatalog(job: Job): Promise<void> | undefined {
-    const catalog = this.options.modelCatalog
-    const { kind } = job.ticket
-    if (!catalog || kind === 'agy') return
-    const pending = catalog.refresh(kind).catch(() => {})
-    const status = catalog.status?.()[kind]
-    if (status ? status.updatedAt !== null : catalog.current()[kind].length > 0) return
-    const stop = new AbortController()
-    const signal = AbortSignal.any([stop.signal, job.controller.signal, this.shutdown])
-    if (signal.aborted) return
-    return Promise.race([pending, waitForRetry(1_000, signal)]).finally(() => stop.abort())
   }
 
   acquireLease(job: Job): boolean {

@@ -7,8 +7,7 @@ import { TraceStore } from '../src/app/trace.ts'
 import { Config } from '../src/deployment.ts'
 import { failure, type AgentAdapter, type RunHandle, type RunProbe, type RunResult, type StartSpec } from '../src/executors/adapter.ts'
 import { executorFailure, resumeUnavailable, type FailureCategory } from '../src/executors/errors.ts'
-import type { ModelOverrides } from '../src/app/model-settings.ts'
-import type { AgentKind, ModelCatalog } from '../src/contracts.ts'
+import type { AgentKind } from '../src/contracts.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { tempDir } from './support.ts'
 
@@ -73,7 +72,7 @@ const fallback = { enabled: true, from: 'codex', to: 'agy' } as const
 
 function schedule(adapter: AgentAdapter, maxConcurrent: number, timeoutMs = 5_000, other?: AgentAdapter,
   fallbackConfig?: ConstructorParameters<typeof Scheduler>[2]['fallback'],
-  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'repoConcurrency' | 'pathLeaseTtlMs' | 'modelCatalog' | 'modelSettings' | 'sessionModelSettings' | 'prepare' | 'quota' | 'budget'>>,
+  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'repoConcurrency' | 'pathLeaseTtlMs' | 'defaults' | 'prepare' | 'quota' | 'budget'>>,
 ): Scheduler {
   const adapters = other ? [adapter, other] : [adapter]
   return new Scheduler(store, new Map(adapters.map((entry) => [entry.kind, entry])), {
@@ -84,58 +83,23 @@ function schedule(adapter: AgentAdapter, maxConcurrent: number, timeoutMs = 5_00
   })
 }
 
-const catalog: ModelCatalog = {
-  codex: [{ id: 'known', name: 'Known Codex', efforts: ['low', 'medium'] }, { id: 'no-data', name: 'No data', efforts: [] }],
-  ds: [{ id: 'known', name: 'Known DeepSeek', efforts: ['low'] }],
-  agy: [{ id: 'known', name: 'Known Antigravity' }],
-}
-
-it.each(['codex', 'ds'] as const)('rejects a known incompatible %s combination before claiming or preparing a run', async (kind) => {
-  const adapter = new FakeAdapter(kind)
-  const agy = new FakeAdapter('agy')
-  const prepare = vi.fn()
-  const current = vi.fn(() => ({ ...catalog, [kind]: [] }))
-  const refresh = vi.fn(async () => { current.mockReturnValue(catalog) })
-  scheduler = schedule(adapter, 1, 5_000, agy, fallback, {
-    modelCatalog: { current, refresh }, prepare,
-    modelSettings: () => ({ [kind]: { effort: 'high' } }),
-    sessionModelSettings: () => ({ [kind]: { effort: 'ultra' } }),
-  })
-  const target = store.createTicket({ id: 'invalid', title: 'invalid', brief: 'invalid', repo: dir, cwd: dir, branch: 'invalid',
-    kind, model: 'known', initiatorSession: 'root' })
-  const result = await scheduler.enqueue(target)
-  expect(result).toEqual({ ok: false, error: {
-    code: 'model_effort_unsupported', retryable: false, category: 'config',
-    message: expect.stringMatching(/模型 known（来源 工单）.*ultra（来源 会话）.*可用档位 low/),
-  } })
-  expect(refresh).toHaveBeenCalledOnce()
-  expect(prepare).not.toHaveBeenCalled()
-  expect(adapter.order).toEqual([])
-  expect(agy.order).toEqual([])
-  expect(store.getTicket(target.id)).toMatchObject({ state: 'failed', attempts: 0, currentRunId: undefined, fallbackFrom: undefined })
-  expect(store.latestReport(target.id)?.summary).toContain(kind === 'codex' ? '可用档位 low、medium' : '可用档位 low')
-  expect(scheduler.circuitState()[kind]).toEqual({ open: false })
-})
-
 it.each([
-  { kind: 'codex', mode: 'plan', model: '', catalogModel: 'known', effort: 'low', expectedModel: 'known' },
-  { kind: 'codex', mode: 'implement', model: 'custom', effort: 'ultra', expectedModel: 'custom' },
-  { kind: 'codex', mode: 'implement', model: 'no-data', effort: 'ultra', expectedModel: 'no-data' },
-  { kind: 'ds', mode: 'implement', model: 'known', effort: 'ultra', expectedModel: 'known', empty: true },
-  { kind: 'agy', mode: 'implement', model: 'known', effort: 'ultra', expectedModel: 'known' },
-] as const)('launches $kind $mode with model $model and effort $effort when compatible or unknown', async (input) => {
-  const { kind, mode, model, effort, expectedModel } = input
+  { kind: 'codex', mode: 'plan', model: '', effort: 'low' },
+  { kind: 'codex', mode: 'implement', model: 'custom', effort: 'ultra' },
+  { kind: 'ds', mode: 'implement', model: 'ds-ticket', effort: 'ultra' },
+  { kind: 'agy', mode: 'implement', model: 'agy-ticket', effort: 'ultra' },
+] as const)('launches $kind $mode directly with ticket or configured model and permissions', async (input) => {
+  const { kind, mode, model, effort } = input
   const adapter = new FakeAdapter(kind)
   const start = vi.spyOn(adapter, 'start')
   scheduler = schedule(adapter, 1, 5_000, undefined, undefined, {
-    modelCatalog: { current: () => 'empty' in input ? { codex: [], ds: [], agy: [] } : catalog, async refresh() {} },
-    modelSettings: () => 'catalogModel' in input ? { codex: { model: input.catalogModel } } : {},
+    defaults: new Map([[kind, { model: 'default', effort: 'medium', sandbox: 'workspace-write', timeoutMs: 5_000 }]]),
   })
   const target = store.createTicket({ id: 'valid', title: 'valid', brief: 'valid', repo: dir, cwd: dir, branch: 'valid',
     kind, mode, model, effort })
   const result = scheduler.enqueue(target)
   await vi.waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({
-    mode, model: expectedModel, effort: kind === 'agy' ? undefined : effort,
+    mode, model: model || 'default', effort: kind === 'agy' ? undefined : effort,
   })))
   expect(store.permissionHistory(target.id)[0].snapshot).toMatchObject(mode === 'plan'
     ? { sandbox: 'read-only', codexMode: 'explicit', temporaryRoots: [] }
@@ -145,16 +109,15 @@ it.each([
   await expect(result).resolves.toMatchObject({ ok: true })
 })
 
-it.each(['answer', 'retry', 'recovery'] as const)('checks current settings before the next run after %s', async (action) => {
+it.each(['answer', 'retry', 'recovery'] as const)('keeps historical run sources but uses deployment defaults after %s', async (action) => {
   const adapter = new FakeAdapter()
-  const resume = vi.fn()
+  const resume = vi.fn(adapter.start.bind(adapter))
   scheduler = schedule(Object.assign(adapter, { resume, probe: async () => 'gone' as const }), 1, 5_000, undefined, undefined, {
-    modelCatalog: { current: () => catalog, async refresh() {} },
-    modelSettings: () => ({ codex: { model: 'known', effort: 'high' } }),
+    defaults: new Map([['codex', { model: 'deployed', effort: 'high', sandbox: 'workspace-write', timeoutMs: 5_000 }]]),
   })
   const target = ticket(action)
   const runId = store.beginRun(target, 'test-host')!
-  store.updateRun(runId, { externalId: 'old-thread' })
+  store.updateRun(runId, { externalId: 'old-thread', model: 'old', modelSource: 'session', effort: 'low', effortSource: 'panel' })
   if (action === 'answer') {
     store.finishRun(runId, 'blocked', { state: 'blocked', summary: 'Question', question: { text: 'Continue?' } }, '')
     const { attentionId } = store.pendingAttention(action)!
@@ -166,52 +129,15 @@ it.each(['answer', 'retry', 'recovery'] as const)('checks current settings befor
     expect(await scheduler.recover(new AbortController().signal)).toBe(1)
   }
   const queued = store.getTicket(action)!
-  await expect(scheduler.enqueue(queued)).resolves.toMatchObject({ error: { category: 'config', code: 'model_effort_unsupported' } })
-  expect(store.getTicket(action)).toMatchObject({ state: 'failed', attempts: queued.attempts, generation: 2, currentRunId: undefined })
-  const report = store.latestReportView(action)!
-  expect(report).toMatchObject({ generation: 2, runId: expect.any(String) })
-  expect(report.runId).not.toBe(runId)
-  expect(store.getRun(report.runId!)).toMatchObject({ generation: 2, startedAt: null, outcome: 'failed' })
-  expect(trace.read(action).find(({ event }) => event === 'error')).toMatchObject({
-    code: 'model_effort_unsupported', runId: report.runId, generation: report.generation,
+  const result = scheduler.enqueue(queued)
+  await vi.waitFor(() => expect(adapter.order).toEqual([action]))
+  expect(resume).toHaveBeenCalledWith(expect.objectContaining({ model: 'deployed', effort: 'high' }), 'old-thread')
+  adapter.ready(action)
+  await expect(result).resolves.toMatchObject({ ok: true })
+  expect(store.getRun(runId)).toMatchObject({ model: 'old', modelSource: 'session', effortSource: 'panel' })
+  expect(store.runForTicket(store.getTicket(action)!)).toMatchObject({
+    model: 'deployed', effort: 'high', modelSource: 'config', effortSource: 'config',
   })
-  expect(resume).not.toHaveBeenCalled()
-  expect(adapter.order).toEqual([])
-  expect(scheduler.circuitState().codex).toEqual({ open: false })
-})
-
-it.each(['automatic retry', 'resume fallback'] as const)('rechecks before creating another run on %s', async (path) => {
-  vi.useFakeTimers()
-  try {
-    const adapter = new FakeAdapter()
-    const agy = new FakeAdapter('agy')
-    let models: ModelOverrides = { codex: { model: 'known', effort: 'low' } }
-    const resume = vi.fn(async () => {
-      models = { codex: { model: 'known', effort: 'ultra' } }
-      return { externalId: '', done: Promise.resolve(failure(resumeUnavailable, 'Missing session', 'resume-unavailable')), async cancel() {} }
-    })
-    scheduler = schedule(Object.assign(adapter, { resume }), 1, 60_000, agy, fallback, {
-      modelCatalog: { current: () => catalog, async refresh() {} }, modelSettings: () => models,
-    })
-    const target = ticket(path.replace(' ', '-'))
-    if (path === 'resume fallback') store.updateTicket(target.id, { externalId: 'old-thread' })
-    const result = scheduler.enqueue(store.getTicket(target.id)!)
-    await vi.advanceTimersByTimeAsync(0)
-    const { currentRunId } = store.getTicket(target.id)!
-    expect(currentRunId).toBeDefined()
-    if (path === 'automatic retry') {
-      adapter.pending.get(target.id)!(failure('temporary', 'Retry later', 'transient'))
-      models = { codex: { model: 'known', effort: 'ultra' } }
-      await vi.advanceTimersByTimeAsync(15_000)
-    }
-    await expect(result).resolves.toMatchObject({ error: { category: 'config', code: 'model_effort_unsupported' } })
-    expect(store.getTicket(target.id)).toMatchObject({ state: 'failed', attempts: 1, currentRunId, fallbackFrom: undefined })
-    expect(adapter.order).toEqual(path === 'automatic retry' ? [target.id] : [])
-    expect(agy.order).toEqual([])
-    expect(scheduler.circuitState().codex).toEqual({ open: false })
-  } finally {
-    vi.useRealTimers()
-  }
 })
 
 it.each([
@@ -1171,76 +1097,6 @@ it('ignores a late result and events from the prior generation after a new repor
   }
 })
 
-it('keeps a cold catalog lookup out of the slot, dispatches at its budget and ignores late completion', async () => {
-  vi.useFakeTimers()
-  try {
-    const cold = Promise.withResolvers<void>()
-    const refresh = vi.fn(() => cold.promise)
-    const adapter = new FakeAdapter()
-    const agy = new FakeAdapter('agy')
-    scheduler = schedule(adapter, 1, 5_000, agy, undefined, {
-      modelCatalog: { current: () => ({ ...catalog, codex: [] }), refresh },
-      modelSettings: () => ({ codex: { model: 'known' } }),
-    })
-    const slow = scheduler.enqueue(ticket('slow'))
-    const fast = scheduler.enqueue(ticket('fast', 'agy'))
-    await vi.advanceTimersByTimeAsync(0)
-    expect(refresh).toHaveBeenCalledExactlyOnceWith('codex')
-    expect(scheduler.pressure().reasons.catalog).toBe(1)
-    expect(agy.order).toEqual(['fast'])
-    agy.ready('fast')
-    await fast
-    await vi.advanceTimersByTimeAsync(999)
-    expect(adapter.order).toEqual([])
-    expect(scheduler.load()).toMatchObject({ active: 0, queued: 1 })
-    await vi.advanceTimersByTimeAsync(1)
-    expect(adapter.order).toEqual(['slow'])
-    cold.resolve()
-    adapter.ready('slow')
-    expect((await slow).ok).toBe(true)
-    expect(adapter.order).toEqual(['slow'])
-  } finally {
-    vi.useRealTimers()
-  }
-})
-
-it('cancels a queued DS catalog wait without waiting for or launching the executor', async () => {
-  const adapter = new FakeAdapter('ds')
-  const cold = Promise.withResolvers<void>()
-  const refresh = vi.fn(() => cold.promise)
-  scheduler = schedule(adapter, 1, 5_000, undefined, undefined, {
-    modelCatalog: { current: () => ({ ...catalog, ds: [] }), refresh },
-    modelSettings: () => ({ ds: { model: 'known' } }),
-  })
-  const result = scheduler.enqueue(ticket('cancel-probe', 'ds'))
-  expect(refresh).toHaveBeenCalledExactlyOnceWith('ds')
-  expect(await scheduler.cancel('cancel-probe')).toBe(true)
-  expect(await result).toMatchObject({ error: { code: 'cancelled' } })
-  cold.resolve()
-  expect(scheduler.load()).toMatchObject({ active: 0, queued: 0 })
-  expect(adapter.order).toEqual([])
-})
-
-it('uses stale data immediately for dispatch and for known effort conflicts during a slow refresh', async () => {
-  const adapter = new FakeAdapter()
-  const cold = Promise.withResolvers<void>()
-  const stale = { state: 'stale' as const, updatedAt: 123 }
-  let effort = 'high' as 'high' | 'low'
-  scheduler = schedule(adapter, 1, 5_000, undefined, undefined, {
-    modelCatalog: { current: () => catalog, refresh: () => cold.promise, status: () => ({ codex: stale, ds: stale, agy: stale }) },
-    modelSettings: () => ({ codex: { model: 'known', effort } }),
-  })
-  const invalid = scheduler.enqueue(ticket('invalid-cache'))
-  await vi.waitFor(() => expect(store.getTicket('invalid-cache')?.state).toBe('failed'), { timeout: 400 })
-  expect(await invalid).toMatchObject({ error: { code: 'model_effort_unsupported' } })
-  effort = 'low'
-  const next = scheduler.enqueue(ticket('cached'))
-  await vi.waitFor(() => expect(adapter.order).toEqual(['cached']), { timeout: 400 })
-  adapter.ready('cached')
-  expect((await next).ok).toBe(true)
-  cold.resolve()
-})
-
 it('persists DS evidence per run and displays the reason until recheck confirms the turn end', async () => {
   const turn = { promptId: 'only-this-turn', preset: 'standard', capability: 'native' as const }
   const target = ticket('ds-proof', 'ds')
@@ -1380,15 +1236,38 @@ it('counts each generation once, leaves missing counters null and prevents anoth
   expect(store.ticketUsage(ticket('unknown').id)).toEqual({ inputTokens: null, outputTokens: null, totalTokens: null })
 })
 
+it.each([
+  { name: 'absent', quota: undefined },
+  { name: 'unavailable', quota: () => ({ status: 'unavailable' as const }) },
+  { name: 'invalid', quota: () => ({ status: 'ok' as const, remainingPercent: NaN }) },
+  { name: 'failed', quota: () => { throw new Error('unavailable') } },
+])('dispatches without inventing a balance when host quota is $name', async ({ quota }) => {
+  const adapter = new FakeAdapter()
+  const budget = Config({ stateDir: dir, budget: { lowQuotaPercent: 25, pauseOnLowQuota: true } }).budget
+  scheduler = schedule(adapter, 1, 5_000, undefined, undefined, { budget, quota })
+  const result = scheduler.enqueue(ticket('unknown'))
+  await vi.waitFor(() => expect(adapter.order).toEqual(['unknown']))
+  adapter.ready('unknown')
+  await expect(result).resolves.toMatchObject({ ok: true })
+  expect(trace.read('unknown').some(({ event }) => event === 'warning')).toBe(false)
+})
+
+it('only stops for a confirmed exhausted host quota when the percentage threshold is zero', async () => {
+  const adapter = new FakeAdapter('ds')
+  const quota = vi.fn(() => ({ status: 'exhausted' as const }))
+  const budget = Config({ stateDir: dir, budget: { lowQuotaPercent: 0, pauseOnLowQuota: true } }).budget
+  scheduler = schedule(adapter, 1, 5_000, undefined, undefined, { budget, quota })
+  await expect(scheduler.enqueue(ticket('spent', 'ds'))).resolves.toMatchObject({ error: { code: 'low_quota' } })
+  expect(quota).toHaveBeenCalledExactlyOnceWith('ds')
+  expect(adapter.order).toEqual([])
+})
+
 it.each([false, true])('warns on low quota and only pauses if configured (%s)', async (pause) => {
   const adapter = new FakeAdapter()
   const budget = Config({ stateDir: dir, ...(pause && { budget: { pauseOnLowQuota: true } }) }).budget
   expect(budget).toEqual({ maxTicketTokens: 0, lowQuotaPercent: 10, pauseOnLowQuota: pause })
   scheduler = schedule(adapter, 1, 5_000, undefined, undefined, {
-    budget, quota: async () => ({
-      codex: { status: 'ok', checkedAt: Date.now(), windows: [{ label: 'week', remainingPercent: 4, usedPercent: 96 }] },
-      agy: { status: 'error', checkedAt: 0 }, ds: { status: 'error', checkedAt: 0 },
-    }),
+    budget, quota: () => ({ status: 'ok', remainingPercent: 4 }),
   })
   const result = scheduler.enqueue(ticket('low'))
   if (pause) {
