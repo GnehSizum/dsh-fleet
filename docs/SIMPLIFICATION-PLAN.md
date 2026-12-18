@@ -33,6 +33,7 @@
 
 - 可选 `dsh-fleet-team`、`dsh-discussion-room`、Agy 可选适配器；核心只保留 DEP。
 - **P3-A（已完成 2026-12-18）**：[评测测试](../evals/README.md)迁至 `evals/tests/`，通过 `pnpm check:eval` 按需运行。文档入口和历史归档见[路线](ROADMAP.md)。
+- **P3-B（已完成 2026-12-18，提交 `cf2c126`）**：Agy 适配器改为显式可选（默认禁用，仅 `agy.enabled: true` 启用；禁用时拒绝派工/续跑/交接、不探测/启动 Agy，健康显示 disabled；旧配置宽容兼容；显式启用恢复原行为；`config` 旧序列化与 M5 hash 不变）。静态团队模块化评估：保留同包内默认关闭团队、SQLite v15 与窄接口边界，暂不物理拆出 `dsh-fleet-team`；M6 讨论室继续按独立插件/脚本规划。
 
 ## 明确反对
 
