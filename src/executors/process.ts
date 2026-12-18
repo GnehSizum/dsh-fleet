@@ -30,11 +30,11 @@ const processNamespace = linuxProcessNamespace()
   ?? (process.platform === 'darwin' ? darwinBootPrefix() : undefined)
 export const executionHostId = `${processNamespace ?? ''}${randomUUID()}`
 
-export function isLocalProcessHost(hostId: string): boolean {
+function isLocalProcessHost(hostId: string): boolean {
   return hostId === executionHostId || !!processNamespace && hostId.startsWith(processNamespace)
 }
 
-export function parseProcessStat(stat: string) {
+function parseProcessStat(stat: string) {
   // The parenthesized command can contain spaces and closing parentheses.
   const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)
   return { state: fields[0], ppid: Number(fields[1]), start: fields[19] }
@@ -94,20 +94,6 @@ export function processIdentity(pid: number | undefined, read = readProcess): Pr
   if (result.kind === 'running') return { pid, pidStart: result.start }
 }
 
-const fleetProcesses = new Set<ProcessIdentity>()
-
-export function trackFleetProcess(child: ChildProcess): ProcessIdentity | undefined {
-  const identity = processIdentity(child.pid)
-  if (!identity) return
-  fleetProcesses.add(identity)
-  child.once('close', () => { fleetProcesses.delete(identity) })
-  return identity
-}
-
-export function activeFleetProcesses(): Iterable<ProcessIdentity> {
-  return fleetProcesses
-}
-
 export async function probeProcess({ hostId, pid, pidStart }: ProbeSpec): Promise<RunProbe> {
   if (!processNamespace || !isLocalProcessHost(hostId) || pid === null ||
       !Number.isSafeInteger(pid) || pid <= 0 || !pidStart || !/^\d+$/.test(pidStart)) return 'unknown'
@@ -154,7 +140,7 @@ export function runProcess(command: string, args: string[], options: Options) {
   const { cwd, timeoutMs, signal, input, env, onStdout } = options
   signal?.throwIfAborted()
   const child = spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
-  const identity = trackFleetProcess(child)
+  const identity = processIdentity(child.pid)
   let stopError: Error | undefined
   let killTimer: NodeJS.Timeout | undefined
   let stdout = ''

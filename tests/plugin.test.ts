@@ -87,6 +87,8 @@ it('validates model and effort before creating tickets and traces ignored agy ef
   try {
     const runtime = new FleetRuntime(ctx, Config({ stateDir }))
     runtime.mount()
+    expect(root.tools.size).toBe(10)
+    expect(runtime).not.toHaveProperty('externalRuns')
     runtime.control({ paused: true })
     const delegate = (override: object) => root.call('fleet_delegate', { kind: 'codex', repo: stateDir, brief: 'Read', ...override })
     for (const override of [{ model: '' }, { model: ' \t' }, { model: 'x'.repeat(121) }, { effort: 'persistent' }, { kind: 'agy', effort: 'persistent' }]) {
@@ -99,6 +101,10 @@ it('validates model and effort before creating tickets and traces ignored agy ef
     expect(runtime.detail(ds.ticketId)?.ticket).toMatchObject({ effort: 'max' })
     const agy = await delegate({ kind: 'agy', model: ' agy-model ', effort: 'ultra' }) as { ticketId: string }
     expect(runtime.detail(agy.ticketId)?.ticket).toMatchObject({ model: 'agy-model', effort: undefined })
+    const badge = runtime.status({ initiatorSession: root.agent.id, limit: 1 })
+    expect(badge).toMatchObject({ total: 3, running: 0 })
+    expect(badge.tickets).toHaveLength(1)
+    expect(runtime.status({ initiatorSession: 'other', limit: 1 })).toEqual({ total: 0, running: 0, tickets: [] })
     expect(runtime.trace(agy.ticketId).events).toContainEqual(expect.objectContaining({ event: 'warning', message: 'effort ignored for agy' }))
   } finally {
     await close?.()

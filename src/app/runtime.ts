@@ -19,7 +19,6 @@ import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
 import { ticketAction } from './control.ts'
 import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
 import { DshHost, type AgentPresets, type SessionQuery } from './ds-host.ts'
-import { createExternalRuns } from './external-runs.ts'
 import { probeExecutors } from './health.ts'
 import { fleetRoute } from './http.ts'
 import { createModelCatalog } from './model-catalog.ts'
@@ -57,7 +56,6 @@ export class FleetRuntime {
   readonly teams?: Foreman
   private recovery?: Promise<void>
   readonly quota = createQuotaService()
-  readonly externalRuns = createExternalRuns(() => this.store.activeRunProcesses())
   private readonly store: TicketStore
   private readonly restrictedVerifiers = new WeakSet<Agent>()
   private readonly worktrees: WorktreeManager

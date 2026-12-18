@@ -20,11 +20,11 @@ declare module '@deepseek-ai/dsh-llm' {
 
 type DeliveryMode = DeploymentConfig['deliver']['mode']
 const copy = {
-  ready: ['已完成', '在「派工」标签查看报告。 Ready · View in Fleet.'],
-  question: ['需要你回答', '打开「派工」标签作答。 Answer in Fleet.'],
-  blocked: ['待核查', '在「派工」标签核查。 Recheck in Fleet.'],
-  configuration: ['配置受阻', '在「派工」标签检查配置。 Check settings in Fleet.'],
-  failed: ['失败', '可在「派工」标签重试。 Failed · Retry in Fleet.'],
+  ready: ['已完成', '在「派工」入口查看报告。 Ready · View in Fleet.'],
+  question: ['需要你回答', '打开「派工」入口作答。 Answer in Fleet.'],
+  blocked: ['待核查', '在「派工」入口核查。 Recheck in Fleet.'],
+  configuration: ['配置受阻', '打开「派工」入口查看原因。 Check the report in Fleet.'],
+  failed: ['失败', '可在「派工」入口重试。 Failed · Retry in Fleet.'],
 } as const
 
 function clip(text: string, limit: number): string {
@@ -124,7 +124,7 @@ export class ResultDeliveryQueue {
         : notice({ id: ticketId, title: status.title, generation }, status.state, !!status.pending, !!status.configurationBlocked)
       agent.followup({ id: messageId as Parameters<Agent['followup']>[0]['id'], role: 'user',
         source: { kind: 'dsh-fleet', ticketId, generation }, content: [
-          { type: 'text', text: message || `【Agent Fleet】#${ticketId.slice(0, 8)} 第 ${generation} 代 请在「派工」标签查看详情。` },
+          { type: 'text', text: message || `【Agent Fleet】#${ticketId.slice(0, 8)} 第 ${generation} 代 请在「派工」入口查看详情。` },
         ] })
     } catch (error) {
       if (this.signal.aborted) return

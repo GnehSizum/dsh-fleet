@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import type { ProcessIdentity } from './adapter.ts'
-import { signalProcessGroup, trackFleetProcess } from './process.ts'
+import { processIdentity, signalProcessGroup } from './process.ts'
 
 type RpcId = number | string
 type RpcRequest = { id: RpcId; method: string; params?: unknown }
@@ -23,7 +23,7 @@ export function spawnAcp(cwd: string): AcpTransport {
   const env = Object.fromEntries(forwardedEnv.map((key) => [key, process.env[key]]))
   env.AGY_CLI_DISABLE_AUTO_UPDATE = '1'
   const child = spawn('agy', ['acp'], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
-  const identity = trackFleetProcess(child)
+  const identity = processIdentity(child.pid)
   let stderr = ''
   let error: Error | undefined
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-4_000) })

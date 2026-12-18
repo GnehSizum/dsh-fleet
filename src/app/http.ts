@@ -10,7 +10,7 @@ import { promptResetSchema, promptUpdateSchema } from './prompt-settings.ts'
 import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
-type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' | 'externalRuns' |
+type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'quota' |
   'acknowledge' | 'markBatchRead' | 'judgeSettings' | 'updateJudgeSettings' | 'resetJudgeSettings' | 'promptSettings' | 'updatePromptSettings' |
   'modelCatalog' | 'modelSettings' | 'updateModelSettings' | 'sessionModelSettings' | 'updateSessionModelSettings'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
@@ -117,8 +117,6 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           }
           const force = req.method === 'POST'
           json(res, 200, source.data ? await fleet.quota(force, source.data) : await fleet.quota(force))
-        } else if (req.method === 'GET' && pathname === '/fleet/api/external') {
-          json(res, 200, await fleet.externalRuns())
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {
           json(res, 200, fleet.control())
         } else if (req.method === 'POST' && pathname === '/fleet/api/control') {

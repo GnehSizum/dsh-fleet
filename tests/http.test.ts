@@ -55,7 +55,6 @@ function fixture(server = endpoint, runtime?: Pick<FleetRuntime, 'promptSettings
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
     health: vi.fn<Parameters<typeof fleetRoute>[1]['health']>(),
     quota: vi.fn<Parameters<typeof fleetRoute>[1]['quota']>(),
-    externalRuns: vi.fn<Parameters<typeof fleetRoute>[1]['externalRuns']>(),
     judgeSettings: vi.fn(() => judgeView),
     updateJudgeSettings: vi.fn<Parameters<typeof fleetRoute>[1]['updateJudgeSettings']>((update) => ({ ...defaults, ...update })),
     resetJudgeSettings: vi.fn(() => defaults),
@@ -168,24 +167,9 @@ it('serves cached or forced quota data with the same origin checks', async () =>
   expect(fleet.quota).toHaveBeenCalledTimes(3)
 })
 
-it('serves only authorized GET requests for the global external-run counts', async () => {
-  const path = '/fleet/api/external'
-  const { fleet, call } = fixture()
-  const payload = { count: 3, byKind: { codex: 2, agy: 1 }, checkedAt: 123, state: 'ok' as const }
-  fleet.externalRuns.mockResolvedValue(payload)
-  expect((await call(path, { headers: { host: headers.host } })).status).toBe(403)
-  expect((await call(path, { headers: { ...headers, origin: 'http://localhost:3080' } })).status).toBe(403)
-  expect((await call(path, { headers: { ...headers, 'sec-fetch-site': 'same-site' } })).status).toBe(403)
-  expect((await call(path, { remoteAddress: '192.0.2.1' })).status).toBe(403)
-  expect((await fixture({ ...endpoint, host: '0.0.0.0' }).call(path)).status).toBe(403)
-  expect((await call(path, { method: 'POST' })).status).toBe(404)
-  expect(fleet.externalRuns).not.toHaveBeenCalled()
-  expect(await call(path, { headers: { ...headers, origin: 'http://127.0.0.1:3080' } })).toEqual({ status: 200, payload })
-  expect(fleet.externalRuns).toHaveBeenCalledWith()
-  const unknown = { count: 0, byKind: { codex: 0, agy: 0 }, checkedAt: 456, state: 'unavailable' as const,
-    error: 'Could not scan external processes' }
-  fleet.externalRuns.mockResolvedValueOnce(unknown)
-  expect(await call(path)).toEqual({ status: 200, payload: unknown })
+it('returns 404 for the retired external process scan', async () => {
+  const { call } = fixture()
+  expect(await call('/fleet/api/external')).toEqual({ status: 404, payload: { error: 'Unknown Fleet operation' } })
 })
 
 it('serves model defaults and applies revision-checked field clears and group resets across runtimes', async () => {

@@ -25,11 +25,6 @@ export abstract class RunStore extends TicketRecords {
       ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(limit) as Pick<ExecutionRun, 'kind' | 'model'>[]
   }
 
-  activeRunProcesses(): Pick<ExecutionRun, 'hostId' | 'pid' | 'pidStart'>[] {
-    return this.db.prepare(`SELECT host_id AS hostId, pid, pid_start AS pidStart FROM runs
-      WHERE finished_at IS NULL AND pid IS NOT NULL`).all() as Pick<ExecutionRun, 'hostId' | 'pid' | 'pidStart'>[]
-  }
-
   getRun(runId: string): ExecutionRun | undefined {
     const row = this.db.prepare(`SELECT run_id AS runId, ticket_id AS ticketId, generation, kind,
       external_id AS externalId, host_id AS hostId, pid, pid_start AS pidStart,

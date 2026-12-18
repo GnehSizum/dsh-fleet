@@ -1,12 +1,10 @@
 import { useLayoutEffect, useState } from 'react'
 
-type Surface = 'panel' | 'cluster'
-
-export function isNarrow(surface: Surface, width: number, rem: number) {
-  return width < (surface === 'panel' ? 47 * rem : 720)
+export function isNarrow(width: number, rem: number) {
+  return width < 47 * rem
 }
 
-export function useNarrow(surface: Surface, element: HTMLElement | null) {
+export function useNarrow(element: HTMLElement | null) {
   const [narrow, setNarrow] = useState(false)
   useLayoutEffect(() => {
     if (!element) return
@@ -14,11 +12,11 @@ export function useNarrow(surface: Surface, element: HTMLElement | null) {
     const measure = () => {
       if (!element.clientWidth) return
       const rem = parseFloat(getComputedStyle(document.documentElement).fontSize)
-      setNarrow(isNarrow(surface, element.clientWidth, rem))
+      setNarrow(isNarrow(element.clientWidth, rem))
     }
     const resize = () => {
       measure()
-      if (!viewport || element.matches('header')) return
+      if (!viewport) return
       element.style.setProperty('--fleet-visible-height', `${viewport.height}px`)
       const field = element.querySelector<HTMLElement>('input:focus, textarea:focus')
       if (field && field.getBoundingClientRect().bottom > viewport.offsetTop + viewport.height) {
@@ -32,8 +30,8 @@ export function useNarrow(surface: Surface, element: HTMLElement | null) {
     return () => {
       observer.disconnect()
       viewport?.removeEventListener('resize', resize)
-      if (!element.matches('header')) element.style.removeProperty('--fleet-visible-height')
+      element.style.removeProperty('--fleet-visible-height')
     }
-  }, [element, surface])
+  }, [element])
   return narrow
 }

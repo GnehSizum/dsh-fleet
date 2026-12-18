@@ -1,4 +1,5 @@
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import type { ExecutionConfig, ModelSource } from '../app/model-settings.ts'
 import type { TicketMode } from '../executors/adapter.ts'
 import type { Report } from '../reports/schema.ts'
 
@@ -32,4 +33,11 @@ export function PlanDetails({ plan, t }: { plan: NonNullable<Report['plan']>; t:
       <List>{items.map((item, index) => <li key={index}>{item}</li>)}</List>
     </div>)}
   </div>
+}
+
+export function executionConfigFields({ model, effort, modelSource, effortSource }: Partial<ExecutionConfig>) {
+  const fields: { key: 'model' | 'effort'; value: string | null; source: ModelSource }[] = []
+  if (modelSource) fields.push({ key: 'model', value: model ?? null, source: modelSource })
+  if (effort && effortSource) fields.push({ key: 'effort', value: effort, source: effortSource })
+  return fields
 }

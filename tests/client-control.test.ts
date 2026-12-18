@@ -1,19 +1,53 @@
-import { expect, it } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
+import { expect, it, vi } from 'vitest'
+import { apply, inject } from '../src/client/index.tsx'
 import { panelStyles } from '../src/client/panel-styles.ts'
 import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
 import {
-  adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, groupSessionTickets, healthIssues, healthTicketFilters,
+  adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
   initialTicketFilters, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
   orderedFindings, pruneSelection, togglePage, toggleTicket,
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/app/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
 
+it('registers one panel, its sidebar entry and a session shortcut without host tab patches', () => {
+  type Slot = { name: string; inject?: (session: string) => { sessionId: string; openPanel: () => void } }
+  const slots = new Map<string, Slot>()
+  const selectPanel = vi.fn()
+  const style = { textContent: '', remove: vi.fn() }
+  const cleanup: (() => void)[] = []
+  vi.stubGlobal('document', { createElement: () => style, head: { append: vi.fn() } })
+  try {
+    apply({
+      slots: {
+        inject: (_name: string, setup: () => void) => setup(),
+        register: (slot: Slot) => slots.set(slot.name, slot),
+      },
+      locale: { register: () => () => {}, bind: () => (key: string) => key },
+      effect: (setup: () => () => void) => cleanup.push(setup()),
+      layout: { selectPanel },
+    } as unknown as Context)
+    expect(inject).toEqual(['slots', 'locale', 'layout'])
+    expect([...slots.keys()].sort()).toEqual(['conversation.session.header.utilities', 'main', 'sidebar.panellist'])
+    const badge = slots.get('conversation.session.header.utilities')!.inject!('one')
+    expect(badge.sessionId).toBe('one')
+    badge.openPanel()
+    expect(selectPanel).toHaveBeenCalledWith('dsh-fleet')
+    expect(style.textContent).toBe(panelStyles)
+    expect(panelStyles).not.toMatch(/data-conversation|fleet-(cluster|quota|combo|session-models)/)
+  } finally {
+    cleanup.forEach(dispose => dispose())
+    vi.unstubAllGlobals()
+  }
+  expect(style.remove).toHaveBeenCalledOnce()
+})
+
 it('localizes known service errors and statuses while preserving unknown values', () => {
   const translate = (dict: typeof statusEn) => (key: string) => dict[key as keyof typeof dict]
-  expect(statusLabel('Model catalog probe timed out', translate(statusZh))).toBe('模型目录探测超时')
+  expect(statusLabel('model dropped on fallback', translate(statusZh))).toBe('降级时已清除模型指定')
   expect(statusLabel('agy_error', translate(statusEn))).toBe('Antigravity execution failed')
   expect(statusLabel('ds_error', translate(statusZh))).toBe('DeepSeek 执行失败')
   expect(statusLabel('completed', translate(statusZh))).toBe('已完成')
@@ -37,7 +71,7 @@ it.each([0, 1])('keeps small text and focus contrast on theme %i', theme => {
     return (Math.max(a, b) + .05) / (Math.min(a, b) + .05)
   }
   for (const background of ['canvas', 'surface', 'fill']) {
-    for (const text of ['text', 'muted', 'accent-text', 'positive', 'warning', 'danger', 'cluster-accent', 'cluster-muted']) {
+    for (const text of ['text', 'muted', 'accent-text', 'positive', 'warning', 'danger']) {
       expect(contrast(text, background), text + ' on ' + background).toBeGreaterThanOrEqual(4.5)
     }
     expect(contrast('accent', background)).toBeGreaterThanOrEqual(3)
@@ -45,12 +79,10 @@ it.each([0, 1])('keeps small text and focus contrast on theme %i', theme => {
   expect(contrast('primary-ink', 'primary-fill')).toBeGreaterThanOrEqual(4.5)
 })
 
-it('uses the available panel width in rem and the cluster width in pixels', () => {
-  expect(isNarrow('panel', 700, 16)).toBe(true)
-  expect(isNarrow('panel', 752, 16)).toBe(false)
-  expect(isNarrow('panel', 752, 18)).toBe(true)
-  expect(isNarrow('cluster', 719, 16)).toBe(true)
-  expect(isNarrow('cluster', 720, 16)).toBe(false)
+it('uses the available panel width in rem', () => {
+  expect(isNarrow(700, 16)).toBe(true)
+  expect(isNarrow(752, 16)).toBe(false)
+  expect(isNarrow(752, 18)).toBe(true)
 })
 
 it('submits only Enter outside composition and leaves Shift+Enter for the textarea', () => {
@@ -104,22 +136,21 @@ it('groups a pending page by priority, preserving server order within each stage
   expect(groupPendingTickets([])).toEqual([])
 })
 
-it('groups only the current session and keeps server order within each stage', () => {
-  const tickets: { id: string; initiatorSession?: string; stage: TicketStage | null }[] = [
-    { id: 'queued', initiatorSession: 'a', stage: null },
-    { id: 'other-answer', initiatorSession: 'b', stage: 'attention' },
-    { id: 'unread', initiatorSession: 'a', stage: 'readyUnreviewed' },
-    { id: 'new-answer', initiatorSession: 'a', stage: 'attention' },
-    { id: 'legacy', stage: 'blockedLegacy' },
-    { id: 'old-answer', initiatorSession: 'a', stage: 'attention' },
-    { id: 'old-done', initiatorSession: 'a', stage: null },
-  ]
-  expect(groupSessionTickets(tickets, 'a')).toEqual([
-    { stage: 'attention', tickets: [tickets[3], tickets[5]] },
-    { stage: 'readyUnreviewed', tickets: [tickets[2]] },
-    { stage: null, tickets: [tickets[0], tickets[6]] },
-  ])
-  expect(groupSessionTickets(tickets, 'missing')).toEqual([])
+it('separates previous and legacy reports from live progress and current results', () => {
+  expect(historicalReport({ state: 'running', generation: 2 }, { generation: 1 })).toBe(true)
+  expect(historicalReport({ state: 'queued', generation: 2 }, { generation: null })).toBe(true)
+  expect(historicalReport({ state: 'waiting', generation: 2 }, { generation: 2 })).toBe(false)
+  expect(historicalReport({ state: 'failed', generation: 2 }, { generation: 1 })).toBe(true)
+  expect(historicalReport({ state: 'ready', generation: 0 }, { generation: null })).toBe(false)
+})
+
+it('keeps the session scope on both lists, through filtering and pagination', () => {
+  const session = 'one+二&needs=true'
+  const filters = { ...clearedTicketFilters(initialTicketFilters), offset: 40, q: 'query' }
+  const query = (tab: 'needs' | 'tickets') =>
+    Object.fromEntries(new URLSearchParams(ticketQueryString(ticketFiltersForTab(tab, filters, 20), session)))
+  expect(query('needs')).toEqual({ session, q: 'query', offset: '20', limit: '20', needs: 'true' })
+  expect(query('tickets')).toEqual({ session, q: 'query', offset: '40', limit: '20' })
 })
 
 it.each([[-1, '0:00'], [999, '0:00'], [61_999, '1:01'], [3_601_000, '60:01']])(

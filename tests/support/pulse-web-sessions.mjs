@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 
@@ -25,31 +23,6 @@ export const inject = ['sessionController', 'workspaceController', 'llm', 'sessi
 
 export function apply(ctx) {
   ctx.llm.registerAdapter(['fleet-pulse-fixture'], new PulseFixtureModel())
-  const external = new Map()
-  process.on('message', async (operation) => {
-    const kind = operation === 'start-codex' ? 'codex' : operation === 'start-agy' ? 'agy' : undefined
-    try {
-      if (kind) {
-        // Emulate argv and ancestry while the fixture waits on stdin without making requests.
-        const cli = spawn('bash', ['-c', 'exec -a "$0" bash exec', kind], { stdio: ['pipe', 'ignore', 'ignore'] })
-        await once(cli, 'spawn')
-        external.set(kind, cli)
-      } else if (operation === 'stop-external') {
-        await Promise.all([...external.values()].map(async cli => {
-          if (cli.exitCode !== null || cli.signalCode !== null) return
-          const closed = once(cli, 'close')
-          cli.stdin.end()
-          await closed
-        }))
-        external.clear()
-      } else {
-        return
-      }
-      process.send({ type: operation })
-    } catch (error) {
-      process.send({ type: operation, error: error.message })
-    }
-  })
   process.once('message', async (operation) => {
     if (operation !== 'create-sessions') return
     try {

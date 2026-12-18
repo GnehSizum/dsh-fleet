@@ -2,7 +2,7 @@ import type { FleetControlUpdate } from '../app/control.ts'
 import type { FleetHealth } from '../app/health.ts'
 import type { ReviewRequest } from '../app/review.ts'
 import { executorKinds, maxBatchReadSize, queueBacklogMs, type AgentKind } from '../contracts.ts'
-import type { TicketStage } from '../store/db.ts'
+import type { TicketStage, TicketState } from '../store/db.ts'
 
 export const panelTabs = ['needs', 'tickets', 'settings'] as const
 export type PanelTab = typeof panelTabs[number]
@@ -22,12 +22,9 @@ export function groupPendingTickets<T extends { stage: TicketStage | null }>(tic
     .filter((group) => group.tickets.length > 0)
 }
 
-export function groupSessionTickets<T extends { initiatorSession?: string; stage: TicketStage | null }>(
-  tickets: readonly T[], sessionId: string,
-) {
-  const scoped = tickets.filter((ticket) => ticket.initiatorSession === sessionId)
-  const other = scoped.filter((ticket) => ticket.stage === null)
-  return [...groupPendingTickets(scoped), ...(other.length ? [{ stage: null, tickets: other }] : [])]
+export function historicalReport({ generation, state }: { generation: number; state: TicketState },
+  report: { generation: number | null } | null) {
+  return !!report && (state === 'queued' || state === 'running' || (report.generation ?? 0) !== generation)
 }
 
 export function elapsed(ms: number): string {
@@ -130,8 +127,9 @@ export function healthTicketFilters(issue: ReturnType<typeof healthIssues>[numbe
   } as const
 }
 
-export function ticketQueryString({ state, kind, repo, q, offset, limit }: TicketFilters): string {
+export function ticketQueryString({ state, kind, repo, q, offset, limit }: TicketFilters, sessionId?: string): string {
   const params = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+  if (sessionId) params.set('session', sessionId)
   if (state === 'needs') params.set('needs', 'true')
   else if (state === 'deliveryIssues') params.set('deliveryIssues', 'true')
   else if (state !== 'all') params.set('state', state)

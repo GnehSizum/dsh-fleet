@@ -293,8 +293,7 @@ export function createQuotaService({
     const selected = source ? [sources[source]] : Object.values(sources)
     const firstLoad = selected.some(item => !item.ready())
     const pending = mode === 'cached' ? [] : selected.map(item => item.refresh(force)).filter(task => task !== undefined)
-    // A first load waits for the probes so the sidebar never reports a false failure. Later
-    // responses give fast sources a short head start and let slow ones publish into their cache.
+    // After the first load, slow probes can publish into their cache after the HTTP response.
     if (mode === 'wait') await Promise.all(pending)
     else if (pending.length) {
       const budget = Promise.withResolvers<void>()

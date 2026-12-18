@@ -27,7 +27,7 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
    ```
 
 4. 重新加载插件（插件管理器会重建插件行，客户端 HMR 会推送新的前端资源），然后从侧边栏进入 **Agent Fleet**。新的状态目录应显示空派工台。
-5. 在 Web 根会话中给助手发送一条包含执行器和 Git 仓库绝对路径的请求。例如，把路径换成已至少有一次提交的测试仓库，然后发送：「用 `fleet_delegate` 将查看 README 并摘要的任务派给已登录的 Codex，仓库是 `/absolute/path/to/repo`，返回工单 ID。」在侧边栏 **Agent Fleet → 工单 → 全部** 或该会话的「派工」中查看结果，也可让助手调用 `fleet_status` 和 `fleet_collect`。
+5. 在 Web 根会话中给助手发送一条包含执行器和 Git 仓库绝对路径的请求。例如，把路径换成已至少有一次提交的测试仓库，然后发送：「用 `fleet_delegate` 将查看 README 并摘要的任务派给已登录的 Codex，仓库是 `/absolute/path/to/repo`，返回工单 ID。」在侧边栏 **Agent Fleet → 工单 → 全部** 查看结果，也可点击会话顶栏的「派工」计数打开本会话工单。无 Web 时可让助手调用 `fleet_status` 和 `fleet_collect`。
 
 ## 执行器与能力
 
@@ -93,20 +93,20 @@ Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP
 
 ## 提示词覆盖
 
-在 **Agent Fleet → 设置 → 提示词** 覆盖 `[边界]`、`[验证]` 或追加 `[团队约定]`。每段最多 4000 字符，边界中的 `{cwd}` 会替换成工单工作树路径。Fleet 生成的 `[任务]` 和 `[报告]` 以及报告 JSON 契约固定。覆盖在下一次执行启动时生效，当前轮继续使用启动时的版本。
+通过同源 API 管理提示词。先用 `GET /fleet/api/prompt` 读取 `settings`、`defaults` 和 `defaultVersions`，再用 `POST /fleet/api/prompt` 提交需要变更的字段。边界 `boundary` 和验证 `verification` 接收 `{text, baseVersion}`，团队约定 `teamNotes` 接收字符串。每段最多 4000 字符，传 `null` 可清除对应覆盖。`POST /fleet/api/prompt/reset` 清除全部覆盖。边界中的 `{cwd}` 会替换成工单工作树路径。任务、报告和 JSON 契约固定。
 
-每次保存覆盖时记录默认正文的指纹 `baseVersion`。升级后旧覆盖继续生效，面板标记「默认内容已更新」，可查看新默认，选择「使用新默认」或「保留我的文本」。保存、重置会增加 `revision`。提交时携带开始编辑时的 `expectedRevision`，并发编辑或过期 `baseVersion` 返回 409，面板保留草稿。详情显示模板、插件版本与覆盖修订号，历史代次可按 `runId` 查看 trace 的 `launch` 事件。
+保存和重置时建议传入 `expectedRevision: settings.revision`。修订号冲突或提交的 `baseVersion` 与该段的 `defaultVersions` 不匹配时返回 409，需重新读取并核对。升级后旧覆盖仍然生效。变更从下次启动生效，当前轮保持原版本。工单详情和 trace 的 `launch` 事件可查看版本信息。
 
 ## 面板
 
 - **待处理**是默认页，按待回答、待复查、待阅读和待核查分组，标签显示待处理总数。列表支持勾选当前页、全选当前页和批量标记已读；批量已读只清除待阅读，待复查和待回答仍保留。
 - **工单**的状态默认是「进行中」，包括排队、运行和等待。可切换到单个状态或查看全部。「待处理」和「工单」都支持执行器筛选、按标题或摘要搜索和 10、20、50 条分页，切换标签时保留筛选和搜索。
-- **设置**包含派工控制、模型默认值、提示词与审查设置。各组独立保存。
-- 首次使用时可展开「如何派工」。筛选无结果时可清除筛选，页数超过一页时才显示分页控件。
-- 在「待处理」或「工单」选中一项后，桌面在右侧显示详情。窗口宽度不超过 640px 时直接进入详情，可从顶部返回原列表，保留筛选、分页、滚动和键盘焦点。待答、重新核查和取消位于详情上方。「执行配置」显示该轮的模型、推理强度及各自来源。详情还可查看执行代次、进度、最新报告、最近 100 条审计、50 条 trace，以及最新通知的投递状态、失败计数和末次错误。全局面板和会话「派工」跟随 DSH 深浅色主题，交接时同时显示当前和原执行器。
+- **设置**保留暂停、恢复、全局并发与各执行器池上限，以及负载和派工帮助。这些控制作用于全部会话。从顶栏也可暂停或恢复。
+- 首次使用时可复制只读规划示例。筛选无结果时可清除筛选，页数超过一页时才显示分页控件。
+- 在「待处理」或「工单」选中一项后，宽屏在列表右侧显示详情。面板宽度小于 47rem 时进入单栏详情，可返回原列表并保留筛选、分页、滚动位置和键盘焦点。详情可回答阻塞问题、核查旧运行、取消、重试或追加说明，并查看报告、diff 产物及摘要、审查结论、权限、投递状态、审计和 trace。模型、推理强度及各自来源只读。
 - 三页顶部均显示负载和健康，正常时只显示绿点。通知投递终止、仍待补发且已失败至少三次、执行器不可用、熔断或排队超过 5 分钟均会触发告警。最多显示三条，投递告警优先。可点击执行器、熔断、排队和近期失败告警跳到「工单」并应用对应筛选。
-- 控制、列表和所选详情每 3 秒刷新一次。可见面板每 30 秒读取健康数据，请求失败时保留上次结果。
-- 会话顶栏「派工」只显示当前会话发起的工单，支持回答、重试、追加说明、标记已读和取消。「打开 Agent Fleet 面板」可进入全局视图。
+- 会话顶栏的「派工」按钮显示本会话工单总数，悬停可查看运行数。每 15 秒按 `session` 和 `limit=1` 读取统计。点击后在同一面板查看该会话全部工单。「待处理」计数、搜索、筛选和分页沿用会话范围。点击「查看全部会话」解除限制。健康告警跳转使用全局范围。
+- 面板每 3 秒刷新控制、列表与所选详情，每 30 秒刷新健康。页面隐藏时暂停轮询。主客户端不查询额度、模型目录或高级设置，不修改宿主标签栏。
 
 Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/health` 提供 `status`、`checkedAt`、`executors`、`circuit`、`queue`、`pendingDeliveries`、`stuckDeliveries`、`droppedDeliveries` 及可选的 `lastFailure`。工单操作位于 `POST /fleet/api/tickets/:id/` 下，`answer` 接收 `{ attentionId, requestId, answer }`，`retry` 接收 `{ requestId }`，`input` 接收 `{ requestId, text }`，说明最多 4000 字符且须含非空白字符。重复提交相同请求返回首次接受的代次，重启后仍然有效。请求 ID 冲突或当前状态不允许返回 409，未知工单或问题返回 404，非法请求体返回 400。
 
@@ -118,49 +118,35 @@ Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/hea
 
 HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下文时 `ticketId` 为 `null`。可用工单 ID 查看 trace，错误事件会记录错误码、运行 ID 和代次。
 
-### Agent 集群
+### 高级设置与额度
 
-会话标题工具区的「Agent 集群」在收起时显示当前会话的工单总数，展开后在列表顶部显示已展示数与总数。预览最多 50 张，先选取活跃和待处理工单，再在同一优先级内按更新时间排序。窄屏优先保留工单标题和状态文字。展开时占满标题区的独立一行，为正文和输入区留出空间。720px 起，左侧选择工单，右侧查看内联详情。列表和详情可独立滚动，也可通过「在右侧栏打开」在 DSH 右栏查看。详情中的「打开派工台」按工单 ID 打开对应详情。小于 720px 时，单列显示列表或详情，通过「返回集群」回到列表。
+模型与 Judge 默认值由 profile 的 `cordis.patch.yml` 配置，已有全局和会话覆盖继续生效。模型、提示词、Judge 和额度 API 保留原有访问校验。P2-B 将评估宿主管理接口或可选 `fleet-console`，目前无需安装其他插件。无 Web 宿主仍可用根会话工具派工、查报告和调整调度。
 
-列表支持上下方向键。桌面随焦点更新详情，窄屏按 Enter 打开详情。按 Esc 或点击关闭按钮可收起面板并将焦点还给集群入口。
-
-模型优先显示 DSH 会话记录的模型，读不到时标为「Fleet 执行默认」。在 Linux 上，当前 DSH 进程树中的 `codex exec` 和 `agy` 运行计入「外部运行」；macOS 没有 `/proc`，该扫描返回 `unsupported`，集群显示「外部 ?」，不影响派工与工单统计。排除 Fleet 执行进程及其子树和 `agy models`、`codex debug models`、`agy -p /usage` 等管理命令。所有会话共享总数，展开集群可查看各 CLI 数量。
-
-`GET /fleet/api/external` 使用相同的访问校验，返回 `{count, byKind, checkedAt, state, error?}`。`checkedAt` 是最近一次探测完成的 Unix 毫秒时间戳。`state` 为 `ok` 时可以使用计数。平台不支持时返回 `unsupported`，扫描失败时返回 `unavailable`，集群均显示「外部 ?」。计数每 3 秒刷新，浏览器页面隐藏时暂停轮询。
-
-
-### 侧栏额度
-
-DSH 侧栏底部显示 Codex 和 Antigravity 的最低窗口剩余比例，以及 DeepSeek 的首个币种余额。点击可查看各窗口的重置时间和全部币种。剩余低于 10% 时标为低额度。窄侧栏保留低额度文字与比例，强制配色下以文字和轮廓提示。
+服务端保留额度查询与低额度调度策略。默认 `budget.pauseOnLowQuota: false`，启动时只检查已有缓存。移除侧栏轮询后，若没有其他客户端刷新额度，可能没有可用缓存。启用低额度暂停时，调度器在启动前等待对应来源的探测，并按原有阈值处理。
 
 - **Codex** 从 `~/.codex/auth.json` 读取 ChatGPT 登录所需字段，向 ChatGPT 查询套餐、额度窗口和点数。登录过期后在 Codex CLI 重新登录，Fleet 无自动续期操作。[脱敏响应示例](https://github.com/openai/codex/issues/49349)
 - **Antigravity** 通过 `PATH` 中的 `agy -p /usage` 查询 Gemini 与 Claude + GPT 的额度，要求 agy 1.1.11 或更高版本。macOS 上该命令约需 7 秒，探测超时因此为 20 秒。[Orca 用量说明](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/agents/usage-tracking.mdx)
-- **DeepSeek** 优先使用 Web 进程的 `DEEPSEEK_API_KEY` 环境变量，其次匹配 `${DSH_HOME:-$HOME/.dsh}/fleet-secrets.env` 中的 `DEEPSEEK_API_KEY=...` 行，查询余额。没有配置 key 时侧栏显示「未配置」。[DeepSeek 余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)
+- **DeepSeek** 优先使用 Web 进程的 `DEEPSEEK_API_KEY` 环境变量，其次匹配 `${DSH_HOME:-$HOME/.dsh}/fleet-secrets.env` 中的 `DEEPSEEK_API_KEY=...` 行，查询余额。未配置时该来源返回 `unconfigured`。[DeepSeek 余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)
 
-`GET /fleet/api/quota` 使用与面板相同的 loopback、同源和请求头校验。各执行器独立探测，内存缓存为 5 分钟，失败和登录过期缓存为 1 分钟。弹窗按来源显示状态、检测时间和错误。「刷新」通过同源 POST 强制重探测，单个来源每 15 秒最多接受一次手动重探测，并发请求共用进行中的探测。Fleet 额度探测只使用上述凭据来源，响应和日志仅使用筛选后的额度数据与固定的状态描述。
-
+`GET /fleet/api/quota` 使用与面板相同的 loopback、同源和请求头校验。各执行器独立探测，内存缓存为 5 分钟，失败和登录过期缓存为 1 分钟。可用 `?source=codex|agy|ds` 选择单个来源，通过同源 `POST /fleet/api/quota` 强制刷新。单个来源每 15 秒最多接受一次手动重探测，并发请求共用进行中的探测。Fleet 额度探测只使用上述凭据来源，响应和日志仅使用筛选后的额度数据与固定的状态描述。
 
 ### 模型默认值
 
-模型和推理强度分别按 **单次派工 > 会话设置 > 面板默认 > Cordis 配置** 取值。Antigravity 只接受模型设置。
-
-面板「模型默认值」和「本会话模型」优先显示执行器提供的完整目录，支持按显示名或模型 ID 搜索。已知模型档位时，只列出它支持的档位。「继承」显示实际档位，并标出不兼容的值。更换模型遇到档位不兼容时，面板清除显式档位并回到继承。继承档位仍不兼容时，需选择可用档位后保存。保存前，面板会标出不兼容的组合和可用档位。Antigravity 只显示模型。模型菜单在输入框下方展开，支持方向键、Enter 与 Esc。「使用说明」可按需展开。
-
-目录不可用时，继续提供最多 8 个建议，来源依次为 Cordis 配置、面板默认值、已保存的会话设置及最近 100 条已启动记录。没有这些来源时使用该执行器的内置建议。可以手输模型 ID。目录缺失、模型未收录或档位未知时，可以使用 Fleet 支持的档位。
+模型和推理强度分别按 **单次派工 > 会话覆盖 > 全局覆盖 > Cordis 配置** 取值。全局覆盖沿用原面板保存的值和 API 字段 `panel`。Antigravity 只接受模型设置。目录不可用时，API 仍提供每个执行器最多 8 个模型 ID 建议。
 
 Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Codex 和 DeepSeek 最终生效的模型与档位。已知组合不兼容时，工单以模型配置错误结算。摘要列出模型、档位、各自来源和可用档位。该错误发生在本轮执行器启动前，且只影响当前工单。
 
-在会话顶栏打开「派工」，展开「本会话模型」即可编辑三个执行器的会话默认值。留空模型或将推理强度选为「继承」会使用面板默认值，面板也留空时沿用 Cordis 配置。点击「恢复默认」清除该会话的所有覆盖。保存后会显示每个字段的当前来源。面板和会话模型设置遇到修订号冲突时会在设置区提示，点击「加载最新值」会清除该组本地草稿并载入最新修订号，之后可继续保存或恢复默认。
+面板「重试」沿用本票覆盖。需修正单次模型时，可通过 `POST /fleet/api/tickets/:id/retry` 同时发送 `requestId`、`expectedGeneration`、`expectedRunId` 和 `overrides: {model, effort?}`。字段传 `null` 表示清除对应单次覆盖。
 
-设置在该会话的下一次执行启动时生效，已经启动的轮次保留当时的执行配置。重试、追加说明和续跑沿用该票的单次覆盖。显式开启自动交接后，Codex 交接到 Antigravity 时，使用会话或面板为 Antigravity 设置的值，最后回退到 Cordis 配置。每轮的实际值和来源可在工单详情查看。
+设置在该会话的下一次执行启动时生效，已经启动的轮次保留当时的执行配置。重试、追加说明和续跑沿用该票的单次覆盖。显式开启自动交接后，Codex 交接到 Antigravity 时，使用会话或全局为 Antigravity 设置的值，最后回退到 Cordis 配置。每轮的实际值和来源可在工单详情查看。
 
 `GET /fleet/api/models` 返回 `{settings, defaults, effective, revision, suggestions, catalog, catalogStatus}`。`defaults` 来自 Cordis，`effective` 包含生效值和来源，`suggestions` 保留 `codex`、`agy`、`ds` 三组模型 ID 数组。`catalog` 按同样的来源分组，每项包含 `{id, name, efforts?}`。
 
-目录分别从 Codex CLI、Antigravity CLI 和宿主 `ds.provider` 读取。各来源成功后缓存 10 分钟，探测最多等待 30 秒（macOS 上 `codex debug models` 约 5 秒、`agy models` 约 7–12 秒，受网络影响）。失败时保留该来源最近一次成功的目录，60 秒后按需重试。`catalogStatus` 按来源返回 `{state, updatedAt, error?}`。`ok` 表示上次探测成功，`stale` 表示探测失败但仍使用缓存，`error` 表示尚无成功结果。`updatedAt` 是上次成功的 Unix 毫秒时间戳，尚无成功结果时为 `null`。面板与会话设置均显示来源状态，历史建议和手动填写仍可使用。
+目录分别从 Codex CLI、Antigravity CLI 和宿主 `ds.provider` 读取。各来源成功后缓存 10 分钟，探测最多等待 30 秒（macOS 上 `codex debug models` 约 5 秒、`agy models` 约 7–12 秒，受网络影响）。失败时保留该来源最近一次成功的目录，60 秒后按需重试。`catalogStatus` 按来源返回 `{state, updatedAt, error?}`。`ok` 表示上次探测成功，`stale` 表示探测失败但仍使用缓存，`error` 表示尚无成功结果。`updatedAt` 是上次成功的 Unix 毫秒时间戳，尚无成功结果时为 `null`。
 
 `POST /fleet/api/models` 合并提交的字段，例如 `{codex: {model: "example-model", effort: "low"}, expectedRevision: 0}`。传空字符串或 `null` 可清空字段，传 `{codex: null}` 可恢复整组。保存增加修订号，`expectedRevision` 与当前值冲突时返回 409。
 
-会话接口 `GET /fleet/api/session/models?session=<id>` 返回 `{settings, effective, revision, panel, defaults, suggestions, catalog}`，与面板共用目录。`POST /fleet/api/session/models` 接收 `{session, codex?, agy?, ds?, expectedRevision?}`，清除字段和组的语义与面板接口一致。`POST /fleet/api/session/models/reset?session=<id>` 清除该会话全部覆盖，可携带 `{expectedRevision}`。保存或重置时修订号冲突返回 409。
+会话接口 `GET /fleet/api/session/models?session=<id>` 返回 `{settings, effective, revision, panel, defaults, suggestions, catalog, catalogStatus}`，与全局接口共用目录。`POST /fleet/api/session/models` 接收 `{session, codex?, agy?, ds?, expectedRevision?}`，清除字段和组的语义与全局接口一致。`POST /fleet/api/session/models/reset?session=<id>` 清除该会话全部覆盖，可携带 `{expectedRevision}`。保存或重置时修订号冲突返回 409。
 
 ## 配置参考
 
@@ -186,7 +172,7 @@ Fleet 在派工、回答后续跑、重试及恢复重新启动前，校验 Code
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
 | `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 需改为支持的值，SQLite 中旧的 `allow` 会在启动时迁移为 `deny`。 |
 
-审查设置在 SQLite 中持久化，保存后用于后续裁决。「恢复默认」清除覆盖并使用 profile 配置。保存或恢复均增加 `fleet.judge` 修订号，同时记录变更前后的生效值。
+用 `GET /fleet/api/judge` 查看审查设置，`POST /fleet/api/judge` 提交部分字段，`POST /fleet/api/judge/reset` 清除覆盖并恢复 profile 配置。修改持久化到 SQLite，用于后续裁决。保存或恢复均增加 `fleet.judge` 修订号，同时记录变更前后的生效值。
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
 
@@ -299,13 +285,12 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 - 进程存活判定在 Linux 读取 `/proc/<pid>/stat`，在 macOS 读取内核启动时间加 `ps -o lstart=` 的起始时间标记。DSH 重启后仍能识别同一轮次的进程，进程消失或被复用时释放工单。
 - 可写的临时目录在 Linux 为 `/tmp`，在 macOS 同时接受 `/tmp` 与 `TMPDIR`。
-- 外部运行扫描仅支持 Linux；macOS 上该入口返回 `unsupported`。
 - 启动器从 Finder 启动时 `PATH` 可能缺少 `~/.local/bin`、Homebrew 等目录。确认 `codex`、`agy`、`git` 在 DSH 进程的 `PATH` 中，否则健康检查显示对应执行器不可用。
 
 ## 常见问题
 
 - **插件未显示**。确认 tgz 装入正在使用的 profile，该 profile 的 Fleet 条目有可写的绝对 `stateDir`。修改后重启 DSH Web，并打开进程打印的 loopback 地址。
-- **会话「派工」与其它插件重复或缺失**。Fleet 使用独立的会话视图 ID，与 dsh-context 共存。旧客户端仍有冲突时，确认已加载当前版本并重启 Web，再重新打开页面。
+- **找不到旧版「派工」标签**。用会话顶栏的「派工」计数打开本会话工单，或从侧栏 **Agent Fleet** 进入全局收件箱。
 - **Codex 无法恢复原会话**。CLI 明确报告会话丢失、不可恢复或续跑协议不支持时，调度器在原工作树开新会话，审计与 trace 记录 `resume_fallback`。其它续跑错误按各自原因处理。
 - **Antigravity 工具被拒绝**。检查工具名、路径与命令，查看 L0 审计及后续 Judge 的 L2/L3 裁决。灰区调用需要可核实的范围，judge 无法裁决时默认拒绝。
 - **DeepSeek worker 不可用或无输出**。确认 profile 提供 `sessionController` 并有可用的模型配置和登录。无 assistant 输出时查看 `ds_no_output` 的会话事件统计。Headless profile 也需要同一服务才能创建 worker。

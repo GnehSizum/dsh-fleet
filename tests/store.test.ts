@@ -29,14 +29,16 @@ function insert(id: string, fields: Partial<Pick<Ticket, 'title' | 'context' | '
   }, 'audit note')
 }
 
-it('lists only recorded PIDs for unfinished execution runs', () => {
+it('preserves run identity independently of completion', () => {
   const completed = store.beginRun(insert('completed'), 'test-host')!
   store.updateRun(completed, { pid: 123 })
   store.finishRun(completed, 'ready', { state: 'ready', summary: 'Finished' }, 'Finished')
-  store.beginRun(insert('starting'), 'test-host')
+  const starting = store.beginRun(insert('starting'), 'test-host')!
   const live = store.beginRun(insert('live'), 'test-host')!
   store.updateRun(live, { pid: 456, pidStart: '789' })
-  expect(store.activeRunProcesses()).toEqual([{ hostId: 'test-host', pid: 456, pidStart: '789' }])
+  expect(store.getRun(starting)).toMatchObject({ pid: null, pidStart: null, finishedAt: null })
+  expect(store.getRun(live)).toMatchObject({ hostId: 'test-host', pid: 456, pidStart: '789', finishedAt: null })
+  expect(store.getRun(completed)?.finishedAt).toEqual(expect.any(Number))
 })
 
 it('associates a queued settlement with the run prebound by a handoff', () => {

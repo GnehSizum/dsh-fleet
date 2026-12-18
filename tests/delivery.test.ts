@@ -74,9 +74,9 @@ function host() {
 }
 
 it.each([
-  ['ready', '已完成。在「派工」标签查看报告。 Ready · View in Fleet.'],
-  ['blocked', '需要你回答。打开「派工」标签作答。 Answer in Fleet.'],
-  ['failed', '失败。可在「派工」标签重试。 Failed · Retry in Fleet.'],
+  ['ready', '已完成。在「派工」入口查看报告。 Ready · View in Fleet.'],
+  ['blocked', '需要你回答。打开「派工」入口作答。 Answer in Fleet.'],
+  ['failed', '失败。可在「派工」入口重试。 Failed · Retry in Fleet.'],
   ['waiting', undefined],
   ['cancelled', undefined],
 ] as const)('settles %s and only sends eligible results to the initiating session', async (state, text) => {
@@ -146,7 +146,7 @@ it('keeps one immutable outbox entry across concurrent flushes and database reop
       new ResultDeliveryQueue(ctx, second, signal).flushDeliveries(),
     ])
     expect(root.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      id: 'message-run-a', content: [{ type: 'text', text: '【Agent Fleet】#ticket 第 1 代《数据检查》已完成。在「派工」标签查看报告。 Ready · View in Fleet.' }],
+      id: 'message-run-a', content: [{ type: 'text', text: '【Agent Fleet】#ticket 第 1 代《数据检查》已完成。在「派工」入口查看报告。 Ready · View in Fleet.' }],
     }))
     expect(readDelivery(path, 'run-a')).toMatchObject({ state: 'delivered', attempts: 0, delivered_at: expect.any(Number) })
   } finally {
@@ -274,7 +274,7 @@ it.each([false, true])('delivers a blocked settlement before launch or after rec
   await vi.waitFor(() => expect(root.followup).toHaveBeenCalledOnce())
   expect(runtime.detail('ticket')?.ticket.state).toBe('blocked')
   const text = '【Agent Fleet】#ticket 第 1 代《数据检查》' + (recover
-    ? '待核查。在「派工」标签核查。 Recheck in Fleet.' : '配置受阻。在「派工」标签检查配置。 Check settings in Fleet.')
+    ? '待核查。在「派工」入口核查。 Recheck in Fleet.' : '配置受阻。打开「派工」入口查看原因。 Check the report in Fleet.')
   expect(readDelivery(db, key)).toMatchObject({ state: 'delivered', text })
   expect(root.followup.mock.calls[0][0].content).toEqual([{ type: 'text', text }])
   expect(runtime.detail('ticket')?.action).toEqual({ kind: 'recheck', disabledReason: recover ? null : 'noRecoveryRun' })
@@ -434,9 +434,9 @@ it('limits notice and detail length and falls back to the summary for an empty q
   const text = deliveryText({ id: 'ticket', generation: 1, title: '题'.repeat(160) }, { state: 'blocked', question: { text: '  ' },
     summary: '🧪'.repeat(130) }, 'summary')!
   expect(Array.from(text)).toHaveLength(200)
-  expect(text).toContain('🧪'.repeat(119) + '…。在「派工」标签核查。 Recheck in Fleet.')
+  expect(text).toContain('🧪'.repeat(119) + '…。在「派工」入口核查。 Recheck in Fleet.')
   expect(deliveryText({ id: 'ticket', generation: 1, title: '数据检查' }, { state: 'blocked', summary: '需要确认范围' }))
-    .toBe('【Agent Fleet】#ticket 第 1 代《数据检查》待核查。在「派工」标签核查。 Recheck in Fleet.')
+    .toBe('【Agent Fleet】#ticket 第 1 代《数据检查》待核查。在「派工」入口核查。 Recheck in Fleet.')
 })
 
 it('omits command and path details from the notice', () => {
@@ -444,14 +444,14 @@ it('omits command and path details from the notice', () => {
     state: 'ready', summary: '检查了 /workspace/data，并通过 pnpm check。\n$ cat a.txt',
     tests: [{ command: 'private-command', exitCode: 0 }],
     artifacts: [{ path: '/private/report', kind: 'file' }],
-  }, 'summary')).toBe('【Agent Fleet】#ticket 第 1 代《数据检查》已完成：检查了，并通过。在「派工」标签查看报告。 Ready · View in Fleet.')
+  }, 'summary')).toBe('【Agent Fleet】#ticket 第 1 代《数据检查》已完成：检查了，并通过。在「派工」入口查看报告。 Ready · View in Fleet.')
 })
 
 it('redacts summary notices and keeps executor text out of status notices', () => {
   const ticket = { id: '12345678-extra', generation: 7, title: '数据检查 sk-fixture' }
   const report = { state: 'blocked', summary: 'PRIVATE_BODY', question: { text: '选择 token=fixture' } } as const
-  expect(deliveryText(ticket, report)).toBe('【Agent Fleet】#12345678 第 7 代《数据检查 [REDACTED]》需要你回答。打开「派工」标签作答。 Answer in Fleet.')
-  expect(deliveryText(ticket, report, 'summary')).toContain('选择 token=[REDACTED]。打开「派工」标签作答。 Answer in Fleet.')
+  expect(deliveryText(ticket, report)).toBe('【Agent Fleet】#12345678 第 7 代《数据检查 [REDACTED]》需要你回答。打开「派工」入口作答。 Answer in Fleet.')
+  expect(deliveryText(ticket, report, 'summary')).toContain('选择 token=[REDACTED]。打开「派工」入口作答。 Answer in Fleet.')
   expect(deliveryText(ticket, report, 'panel')).toBeUndefined()
 })
 
@@ -608,5 +608,5 @@ it('keeps configuration failures distinct and clips long notices without droppin
   expect(Array.from(text).length).toBeLessThanOrEqual(200)
   expect(text).toContain('#12345678 第 9007199254740991 代')
   expect(text).toContain('配置受阻')
-  expect(text).toContain('在「派工」标签检查配置。')
+  expect(text).toContain('打开「派工」入口查看原因。')
 })

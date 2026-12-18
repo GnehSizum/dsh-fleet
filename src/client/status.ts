@@ -2,8 +2,7 @@ import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 
 export const statusZh = {
   dropped: '已放弃', pending: '待执行', in_progress: '执行中', completed: '已完成', escalate: '升级审查',
-  network_error: '网络连接失败', revision_conflict: '版本冲突', invalid_continuation: '续跑请求无效',
-  catalogTimeout: '模型目录探测超时', catalogFailed: '模型目录探测失败',
+  network_error: '网络连接失败', invalid_continuation: '续跑请求无效',
   codex_error: 'Codex 执行失败', agy_error: 'Antigravity 执行失败', ds_error: 'DeepSeek 执行失败',
   agy_resume_failed: 'Antigravity 续跑失败', agy_stop: 'Antigravity 提前停止',
   ds_binding_error: 'DeepSeek 会话绑定失败', ds_no_output: 'DeepSeek 未返回内容',
@@ -22,8 +21,7 @@ export const statusZh = {
 
 export const statusEn: Record<keyof typeof statusZh, string> = {
   dropped: 'Dropped', pending: 'Pending', in_progress: 'In progress', completed: 'Completed', escalate: 'Escalate',
-  network_error: 'Network request failed', revision_conflict: 'Revision conflict', invalid_continuation: 'Invalid continuation request',
-  catalogTimeout: 'Model catalog probe timed out', catalogFailed: 'Model catalog probe failed',
+  network_error: 'Network request failed', invalid_continuation: 'Invalid continuation request',
   codex_error: 'Codex execution failed', agy_error: 'Antigravity execution failed', ds_error: 'DeepSeek execution failed',
   agy_resume_failed: 'Antigravity could not resume', agy_stop: 'Antigravity stopped early',
   ds_binding_error: 'DeepSeek session binding failed', ds_no_output: 'DeepSeek returned no output',
@@ -42,7 +40,6 @@ export const statusEn: Record<keyof typeof statusZh, string> = {
 }
 
 const labels = new Map<string, Parameters<TranslateNS<'dshFleet'>>[0]>([
-  ['Model catalog probe timed out', 'catalogTimeout'], ['Model catalog probe failed', 'catalogFailed'],
   ['model selection failed; using executor default', 'modelSelectionFailed'], ['model dropped on fallback', 'modelReset'],
   ['回答续跑及其自动重试须保留原执行器', 'keepAnswerExecutor'], ['原会话恢复失败，保留原执行器', 'keepResumeExecutor'],
   ['降级会放宽写权限', 'fallbackScope'], ['Scheduler is closed', 'scheduler_closed'],
