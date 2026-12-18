@@ -64,6 +64,7 @@
 - 2026-12-17 三方插件精简评审：记录 [SIMPLIFICATION-PLAN](docs/SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](docs/reviews/AGY-2026-12-17-SIMPLIFY.md)；讨论室改为独立 `dsh-discussion-room`/脚本（不进入核心），P0 完成：默认关闭自动 codex→agy fallback、单票 Gate 0 默认 Bubblewrap 隔离（显式 host 回退标记 unisolated）、文档口径收敛（`6fdbf5f`）；P1-A 完成：删除 L3 专用 Reviewer 会话并折叠 Judge 路由、删除六个根目录重复 shim/类型并统一请求契约（`24ae95b`）。
 - 2026-12-17 P1-B 完成：团队状态迁入 SQLite v15 单库事务，审批/建队/绑定原子提交并移除文件账本主写/锁/双写与 v1 写入 API，旧账本只读导入/fail-closed；1148 项测试通过（`375e57d`）。
 - 2026-12-18 P1-C 完成：统一单票/团队证据绑定、范围/反作弊与用量下限逻辑，拆分 `db/runtime/scheduler` 领域模块并保持事务边界与公开接口；1152 项测试通过（`7382e44`）；P1 完成，下一步 P2。
+- 2026-12-18 P2-A 完成：统一收件箱与会话计数入口，移除重复集群/右侧栏详情、宿主 DOM 补丁、外部进程扫描、额度 UI 与高级设置编辑器；客户端净减 48%，1123 项测试通过（`9127403`）；P2-B 下一步。
 - 宿主决议成本门禁暂缓、功能优先：保留原 No-Go 与 1.5× 口径，进入 M3/M4 架构实现（新功能默认关闭、M4 并发上限 2、Agy 禁用、成本归因保留）。
 - M3-A 团队状态基础：新增默认关闭的 `team` 配置（`maxConcurrency` 硬上限 2）、七状态状态机与合法转换、`(teamId, taskKey)` 与唯一 `requestId` 1:N 重试历史/成本汇总、单写者单文件原子 ledger（锁、临时文件/fsync/rename/目录 fsync、残余恢复、损坏拒绝）；保持旧单票接口与工具兼容。
 - M2.5-B 更新 [R3 离线字节测量](evals/stage1/formal/M25-COST.md)，冻结 [8×4×3 真实配对复测方案](evals/stage1/formal/M25-REMEASURE.md)。未启动真实复测，宿主 No-Go 决议不变。

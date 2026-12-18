@@ -120,6 +120,11 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
 - 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
+### 插件精简 P2（进行中：P2-A 已完成 2026-12-18，提交 `9127403`）
+
+- **P2-A 已完成**：统一收件箱 + 会话顶栏计数入口；移除重复集群/右侧栏详情、宿主标签栏 DOM 补丁、外部进程扫描 `/fleet/api/external`、侧栏额度 footer 与高级设置编辑器；客户端 5,186 → 2,698 行（-48%）；保留核心工单/报告/diff/审查/回答/重试/recheck/健康/暂停与并发控制；服务端 HTTP/配置暂兼容，`pnpm check` 1123 passed / 4 skipped。
+- **P2-B 下一步**：确认 DSH 宿主 API 后迁移/下线额度、模型目录、Prompt/Judge 设置等宿主关注点或拆出可选 `fleet-console`，保持无 Web 宿主与旧配置兼容。
+
 ### 插件精简 P1（已完成 2026-12-18）
 
 - **P1-A 已完成**：删除 L3 专用 DSH 会话 Reviewer（`src/app/reviewer.ts`）并折叠为 Judge 可选无工具第二模型路由；移除根目录六个重复 shim/类型并收敛到 `src/contracts.ts`/`src/app/requests.ts`，解除 tools/HTTP 相互依赖并统一 128 KiB 等请求边界校验；全仓 `pnpm check` 1135 passed / 4 skipped。
