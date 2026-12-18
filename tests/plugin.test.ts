@@ -75,6 +75,52 @@ it('registers ten fleet tools with lossless JSON schemas for PTC projection', ()
   }
 })
 
+it('rejects Agy before delegation and fences persisted jobs and continuations without opt-in', async () => {
+  const stateDir = await tempDir('disabled-agy')
+  const root = hostAgent()
+  let close: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [root.agent] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { close = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const config = Config({ stateDir, agy: { model: 'old', timeoutMs: 1234 }, fallback: { enabled: true } })
+  expect(config.agy).toStrictEqual({ model: 'old', timeoutMs: 1234 })
+  const db = new TicketStore(join(stateDir, 'fleet.sqlite'))
+  for (const id of ['queued', 'running']) {
+    const ticket = db.createTicket({ id, kind: 'agy', repo: stateDir, cwd: stateDir, branch: 'main', title: id, brief: id })
+    if (id === 'running') db.beginRun(ticket, executionHostId)
+  }
+  db.close()
+  const start = vi.spyOn(AgyAdapter.prototype, 'start').mockRejectedValue(new Error('unexpected launch'))
+  const resume = vi.spyOn(AgyAdapter.prototype, 'resume').mockRejectedValue(new Error('unexpected resume'))
+  const lease = vi.spyOn(TicketStore.prototype, 'acquirePathLeases')
+  try {
+    const runtime = new FleetRuntime(ctx, config)
+    runtime.mount()
+    await runtime.whenRecovered()
+    const denied = { status: 400, code: 'agy_disabled', error: expect.stringContaining('agy.enabled') }
+    expect(await root.call('fleet_delegate', { kind: 'agy', repo: stateDir, brief: 'Test' })).toEqual(denied)
+    expect(runtime.status().total).toBe(2)
+    expect(runtime.detail('queued')).toMatchObject({ ticket: { state: 'failed', attempts: 0 },
+      report: { summary: expect.stringContaining('agy.enabled') } })
+    expect(runtime.detail('running')).toMatchObject({ ticket: { state: 'blocked' },
+      report: { summary: expect.stringContaining('agy.enabled') } })
+    expect(runtime.retry('queued', 'retry')).toEqual(denied)
+    expect(runtime.appendInput('queued', { requestId: 'input', text: 'redo' })).toEqual(denied)
+    expect(runtime.answer('running', { requestId: 'answer', attentionId: 'question', answer: 'ok' })).toEqual(denied)
+    expect(start).not.toHaveBeenCalled()
+    expect(resume).not.toHaveBeenCalled()
+    expect(lease).not.toHaveBeenCalled()
+  } finally {
+    await close?.()
+    start.mockRestore()
+    resume.mockRestore()
+    lease.mockRestore()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
 it('validates model and effort before creating tickets and traces ignored agy effort', async () => {
   const stateDir = await tempDir('plugin-model-args')
   const root = hostAgent()
@@ -85,7 +131,7 @@ it('validates model and effort before creating tickets and traces ignored agy ef
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as Context
   try {
-    const runtime = new FleetRuntime(ctx, Config({ stateDir }))
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true } }))
     runtime.mount()
     expect(root.tools.size).toBe(10)
     expect(runtime).not.toHaveProperty('externalRuns')
@@ -375,7 +421,7 @@ it('preserves the dispatched read-only ceiling after restart and refuses Antigra
     } finally {
       db.close()
     }
-    const stillReadOnly = new FleetRuntime(ctx, Config({ stateDir, codex: { autoReview: false, sandbox: 'read-only' } }))
+    const stillReadOnly = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true }, codex: { autoReview: false, sandbox: 'read-only' } }))
     stillReadOnly.mount()
     await vi.waitFor(() => expect(stillReadOnly.detail('handoff')).toMatchObject({
       ticket: { state: 'blocked', attempts: 0 }, report: { summary: expect.stringContaining('当前执行器无法保证工单的只读权限') },
@@ -388,7 +434,7 @@ it('preserves the dispatched read-only ceiling after restart and refuses Antigra
     expect(start).not.toHaveBeenCalled()
     await shutdown()
 
-    const reopened = new FleetRuntime(ctx, Config({ stateDir, fallback: { enabled: true } }))
+    const reopened = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true }, fallback: { enabled: true } }))
     reopened.mount()
     reopened.control({ pools: { codex: 1 }, paused: false })
     await vi.waitFor(() => expect(reopened.detail('saved')?.ticket.state).toBe('failed'))
@@ -862,7 +908,7 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
     const runtime = new FleetRuntime(ctx, Config({
-      stateDir, agy: { model: 'profile-agy' }, fallback: { enabled: true, from: 'codex', to: 'agy' },
+      stateDir, agy: { enabled: true, model: 'profile-agy' }, fallback: { enabled: true, from: 'codex', to: 'agy' },
     }))
     runtime.mount()
     const { ticketId } = await root.call('fleet_delegate', {
@@ -1368,7 +1414,7 @@ it('stops a drifted handoff before changing executor and checks the branch again
   const agy = vi.spyOn(AgyAdapter.prototype, 'start')
   try {
     const repo = await makeRepo(stateDir)
-    const runtime = new FleetRuntime(ctx, Config({ stateDir, fallback: { enabled: true } }))
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true }, fallback: { enabled: true } }))
     runtime.mount()
     const { ticketId } = runtime.delegate({ kind: 'codex', repo, brief: 'check branch' }, new AbortController().signal, 'root')
     await vi.waitFor(() => expect(runtime.detail(ticketId)?.report?.summary).toContain('切回'))

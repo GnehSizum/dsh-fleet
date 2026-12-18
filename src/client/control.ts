@@ -101,7 +101,7 @@ export function healthIssues(health: FleetHealth) {
   const { executors, circuit, queue: { oldestWaitMs }, lastFailure,
     pendingDeliveries = 0, stuckDeliveries = 0, droppedDeliveries = 0 } = health
   const issues: (
-    | { type: 'executor'; kind: AgentKind; reason: FleetHealth['executors']['codex']['reason'] }
+    | { type: 'executor'; kind: AgentKind; reason: Exclude<FleetHealth['executors']['codex']['reason'], 'disabled'> }
     | { type: 'circuit'; kind: AgentKind; until?: number }
     | { type: 'queue'; wait: number }
     | { type: 'failure'; failure: NonNullable<FleetHealth['lastFailure']> }
@@ -111,7 +111,8 @@ export function healthIssues(health: FleetHealth) {
     issues.push({ type: 'delivery', pending: pendingDeliveries, stuck: stuckDeliveries, dropped: droppedDeliveries })
   }
   for (const kind of executorKinds) {
-    if (!executors[kind].available) issues.push({ type: 'executor', kind, reason: executors[kind].reason })
+    const { available, reason } = executors[kind]
+    if (!available && reason !== 'disabled') issues.push({ type: 'executor', kind, reason })
     if (circuit[kind].open) issues.push({ type: 'circuit', kind, until: circuit[kind].until })
   }
   if (oldestWaitMs !== null && oldestWaitMs > queueBacklogMs) issues.push({ type: 'queue', wait: oldestWaitMs })

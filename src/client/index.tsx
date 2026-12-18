@@ -63,7 +63,7 @@ const zh = {
   checkGit: '在仓库内运行 git --version 和 git rev-parse --verify HEAD，确认 Git 可用且已有提交。',
   checkExecutor: '只读规划仅支持 Codex。运行 codex --version 并确认已登录。使用 GitHub 功能时再检查 gh --version 和 gh auth status。',
   checkPath: '从 macOS Finder 启动时，PATH 可能缺少 Homebrew 或 ~/.local/bin。用 command -v git codex 查找命令，再从能找到它们的终端启动 DSH。',
-  detected: '已检测到', undetected: '未检测到',
+  detected: '已检测到', undetected: '未检测到', executorDisabled: '已禁用',
   emptyHelp: '新的待办会自动出现在这里。', emptyFilterHelp: '调整筛选或搜索条件后再查看。',
   backToTickets: '返回工单列表', selectTicket: '请选择一张工单', tickets: '工单', detail: '工单详情',
   loadError: '无法加载任务数据。', noReport: '暂无报告', report: '报告', audit: '审计', trace: 'Trace',
@@ -164,7 +164,7 @@ const en: Record<keyof typeof zh, string> = {
   checkGit: 'In the repository, run git --version and git rev-parse --verify HEAD to check Git and the base commit.',
   checkExecutor: 'Only Codex supports read-only planning. Run codex --version and confirm you are signed in. For GitHub features, also check gh --version and gh auth status.',
   checkPath: 'When launched from macOS Finder, PATH may omit Homebrew or ~/.local/bin. Run command -v git codex and start DSH from a terminal that finds both commands.',
-  detected: 'Detected', undetected: 'Not detected',
+  detected: 'Detected', undetected: 'Not detected', executorDisabled: 'Disabled',
   emptyHelp: 'New items that need attention will appear here.', emptyFilterHelp: 'Try changing the filters or search terms.',
   backToTickets: 'Back to tickets', selectTicket: 'Select a ticket from the list', tickets: 'Tickets', detail: 'Ticket details',
   loadError: 'Could not load ticket data.', noReport: 'No report yet', report: 'Report', audit: 'Audit', trace: 'Trace',
@@ -403,7 +403,10 @@ function FirstTicket({ t, health, onSettings }: { t: T; health?: FleetHealth; on
     <p><code>{example}</code></p>
     <button type="button" onClick={() => void copyExample()}>{t('copyExample')}</button>
     <div role="status">{result && t(result)}</div>
-    {health && <p>{executorKinds.map(kind => `${agentLogos[kind].name} · ${t(health.executors[kind].available ? 'detected' : 'undetected')}`).join(' / ')}</p>}
+    {health && <p>{executorKinds.map(kind => {
+      const { reason, available } = health.executors[kind]
+      return `${agentLogos[kind].name} · ${t(reason === 'disabled' ? 'executorDisabled' : available ? 'detected' : 'undetected')}`
+    }).join(' / ')}</p>}
     <p>{t('checkGit')}</p>
     <p>{t('checkExecutor')}</p>
     <p>{t('checkPath')}</p>

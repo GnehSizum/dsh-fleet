@@ -1,3 +1,4 @@
+import { agyDisabled } from '../deployment.ts'
 import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter, RunHandle, RunResult, StartSpec } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
@@ -280,7 +281,8 @@ export abstract class SchedulerExecution {
           const { from, to } = fallback
           const reason = answerInput ? '回答续跑及其自动重试须保留原执行器'
             : session.resumeFailed ? '原会话恢复失败，保留原执行器'
-              : ticket.writeScope === 'read-only' ? '降级会放宽写权限' : undefined
+              : ticket.writeScope === 'read-only' ? '降级会放宽写权限'
+                : this.options.agyEnabled !== true ? agyDisabled.error : undefined
           if (reason) {
             this.store.appendAudit(ticket.id, 'scheduler', 'fallback_denied', JSON.stringify({ from, to, code, category, reason }))
             this.record(job, { event: 'fallback_denied', from, to, code, category, reason })

@@ -160,6 +160,7 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           }
           const answer = fleet.answer(ticketId, body)
           if (answer.status === 200) json(res, 200, answer.result)
+          else if (answer.status === 400) json(res, 400, answer)
           else if (answer.status === 409) {
             json(res, 409, { code: 'attention_conflict', ticketId, error: 'Attention or request conflicts' })
           } else json(res, 404, { error: 'Attention not found' })
@@ -177,6 +178,7 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
             ? fleet.appendInput(ticketId, { ...body, text: body.text })
             : fleet.retry(ticketId, body)
           if (continuation.status === 200) json(res, 200, continuation.result)
+          else if (continuation.status === 400) json(res, 400, continuation)
           else if (continuation.status === 409) {
             json(res, 409, { code: continuation.code ?? 'continuation_conflict', ticketId,
               currentGeneration: continuation.currentGeneration, error: 'Ticket state or request conflicts' })

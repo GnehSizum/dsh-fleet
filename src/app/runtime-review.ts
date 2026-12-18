@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { DeploymentConfig } from '../deployment.ts'
+import { agyDisabled, type DeploymentConfig } from '../deployment.ts'
 import { sumTokens, tokens } from '../store/cost.ts'
 import type { TicketStore, ContinuationResult, Ticket } from '../store/db.ts'
 import { sameRun } from '../store/identity.ts'
@@ -32,7 +32,7 @@ export class RuntimeReview {
   verifierHook = false
 
   constructor(private readonly ctx: Context, private readonly store: TicketStore, private readonly collector: EvidenceCollector,
-    private readonly reviewConfig: DeploymentConfig['review'], private readonly cleanup: AbortSignal,
+    private readonly reviewConfig: DeploymentConfig['review'], private readonly agyEnabled: boolean, private readonly cleanup: AbortSignal,
     private readonly scopedTicket: RuntimeOperations['scopedTicket'], private readonly scheduleContinuation: ScheduleInput) {}
 
   async evidence(ticketId: string, session?: string, signal?: AbortSignal, reviewer = session, runTests = true,
@@ -89,6 +89,7 @@ export class RuntimeReview {
       }
       return replay
     }
+    if (rework && ticket.kind === 'agy' && !this.agyEnabled) return agyDisabled
     const key = JSON.stringify([ticketId, requestId, options])
     const pending = this.pendingReviews.get(key)
     if (pending) {
@@ -182,6 +183,7 @@ export class RuntimeReview {
       }
       return this.scheduleContinuation('input', replay)
     }
+    if (request.rework && ticket.kind === 'agy' && !this.agyEnabled) return agyDisabled
     const digest = expectedEvidenceDigest ?? this.seenEvidence.get(JSON.stringify([reviewer, ticketId, expectedReportId]))
     if (!digest || ticket.generation !== expectedGeneration || ticket.currentRunId !== expectedRunId ||
         this.store.latestReportView(ticketId)?.reportId !== expectedReportId) {

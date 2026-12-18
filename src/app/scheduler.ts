@@ -1,4 +1,4 @@
-import { defaultPools } from '../deployment.ts'
+import { agyDisabled, defaultPools } from '../deployment.ts'
 import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter, RunProbe, RunResult, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
@@ -189,6 +189,10 @@ export class Scheduler extends SchedulerExecution {
       ticket, approved, confirmStop: !!approved, repo: ticket.repo, continuation, attempt: ticket.attempts,
       retryAllowed: !!marker && !rework && JSON.parse(marker).retryAllowed === true,
       controller: new AbortController(), promise, resolve, reject,
+    }
+    if (ticket.kind === 'agy' && this.options.agyEnabled !== true) {
+      this.settle(job, failure('unsupported_kind', agyDisabled.error, 'config'))
+      return promise
     }
     const currentScope = this.writeScope(ticket.fallbackFrom ?? ticket.kind, ticket.mode)
     const blocked = !ticket.writeScope && this.writeScope('codex') === 'read-only'

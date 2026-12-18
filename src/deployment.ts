@@ -28,7 +28,11 @@ const codex = Schema.object({
   autoReview: Schema.boolean().default(true),
 })
 
+export const agyDisabled = { status: 400, code: 'agy_disabled', error: 'Agy 已禁用，请在部署配置中设置 agy.enabled: true' } as const
+
 const agy = Schema.object({
+  // Keep omitted fields out of serialized legacy profiles and the frozen evaluation protocol.
+  enabled: Schema.boolean(),
   model: Schema.string().min(1),
   timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(900_000),
 })

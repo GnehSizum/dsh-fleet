@@ -5,7 +5,7 @@ import { queueBacklogMs, type AgentKind } from '../contracts.ts'
 export interface ExecutorHealth {
   available: boolean
   version?: string
-  reason?: 'not_found' | 'timeout' | 'probe_failed' | 'session_controller_missing'
+  reason?: 'disabled' | 'not_found' | 'timeout' | 'probe_failed' | 'session_controller_missing'
 }
 
 export interface DeliveryHealth {
@@ -42,10 +42,12 @@ async function probeVersion(command: string, run: RunVersion): Promise<ExecutorH
   }
 }
 
-export function probeExecutors(run: RunVersion = promisify(execFile), now = Date.now) {
+export function probeExecutors(run: RunVersion = promisify(execFile), now = Date.now, agyEnabled = false) {
   async function probe() {
     const [codex, agy, dsh] = await Promise.all([
-      probeVersion('codex', run), probeVersion('agy', run), probeVersion('dsh', run),
+      probeVersion('codex', run),
+      agyEnabled ? probeVersion('agy', run) : { available: false, reason: 'disabled' } as const,
+      probeVersion('dsh', run),
     ])
     return { codex, agy, dsh }
   }
@@ -83,7 +85,7 @@ export function assessHealth(
   deliveries: DeliveryHealth = { pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 0 },
 ): FleetHealth {
   const oldestWaitMs = oldestQueuedAt === null ? null : Math.max(0, checkedAt - oldestQueuedAt)
-  const degraded = Object.values(executors).some(({ available }) => !available) ||
+  const degraded = Object.values(executors).some(({ available, reason }) => !available && reason !== 'disabled') ||
     Object.values(circuit).some(({ open }) => open) || (oldestWaitMs ?? 0) > queueBacklogMs ||
     deliveries.stuckDeliveries > 0 || deliveries.droppedDeliveries > 0
   return {

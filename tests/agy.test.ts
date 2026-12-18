@@ -44,7 +44,7 @@ function schedule(adapter: AgyAdapter, prepare?: ConstructorParameters<typeof Sc
     ['agy', { sandbox: 'workspace-write', model, effort: 'high', timeoutMs: 900_000 }],
     ['codex', { sandbox: 'read-only', autoReview: false, model: 'codex-test', effort: 'medium', timeoutMs: 1_800_000 }],
   ])
-  scheduler = new Scheduler(store, adapters, { maxConcurrent: 1, defaults, prepare })
+  scheduler = new Scheduler(store, adapters, { agyEnabled: true, maxConcurrent: 1, defaults, prepare })
   return scheduler
 }
 

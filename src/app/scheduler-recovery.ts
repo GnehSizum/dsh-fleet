@@ -1,3 +1,4 @@
+import { agyDisabled } from '../deployment.ts'
 import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter, ProbeDetails } from '../executors/adapter.ts'
 import { executionHostId } from '../executors/process.ts'
@@ -98,6 +99,9 @@ export class SchedulerRecovery {
   }
 
   private async probe(ticket: Ticket, run: ExecutionRun, signal: AbortSignal): Promise<ProbeDetails> {
+    if (run.kind === 'agy' && this.options.agyEnabled !== true) {
+      return { probe: 'unknown', reason: agyDisabled.error + '。无法确认上一轮是否结束' }
+    }
     const adapter = this.adapters.get(run.kind)
     if (signal.aborted || !adapter?.probe) return { probe: 'unknown' }
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(5_000)])

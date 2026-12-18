@@ -14,6 +14,7 @@ it.skipIf(process.env.RUN_E2E_AGY !== '1')('runs agy ACP in a real worktree and 
   // The real deployment wires a judge; without one every grey-zone command is denied.
   const judge = { review: async () => ({ decision: 'allow' as const, reason: 'e2e permissive judge', cached: false }) }
   const scheduler = new Scheduler(store, new Map([['agy', new AgyAdapter(store, undefined, judge)]]), {
+    agyEnabled: true,
     maxConcurrent: 1,
     defaults: new Map([['agy', { sandbox: 'workspace-write', timeoutMs: 900_000 }]]),
     prepare: async ({ id, repo }, signal) => {

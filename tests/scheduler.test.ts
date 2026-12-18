@@ -72,11 +72,11 @@ const fallback = { enabled: true, from: 'codex', to: 'agy' } as const
 
 function schedule(adapter: AgentAdapter, maxConcurrent: number, timeoutMs = 5_000, other?: AgentAdapter,
   fallbackConfig?: ConstructorParameters<typeof Scheduler>[2]['fallback'],
-  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'repoConcurrency' | 'pathLeaseTtlMs' | 'defaults' | 'prepare' | 'quota' | 'budget'>>,
+  options?: Partial<Pick<ConstructorParameters<typeof Scheduler>[2], 'agyEnabled' | 'repoConcurrency' | 'pathLeaseTtlMs' | 'defaults' | 'prepare' | 'quota' | 'budget'>>,
 ): Scheduler {
   const adapters = other ? [adapter, other] : [adapter]
   return new Scheduler(store, new Map(adapters.map((entry) => [entry.kind, entry])), {
-    maxConcurrent, pools: { codex: 2, agy: 1, ds: 2 }, fallback: fallbackConfig,
+    agyEnabled: true, maxConcurrent, pools: { codex: 2, agy: 1, ds: 2 }, fallback: fallbackConfig,
     defaults: new Map(adapters.map(({ kind }) => [kind, { sandbox: 'workspace-write', timeoutMs }])),
     trace: (id, event) => trace.append(id, event),
     ...options,
@@ -787,6 +787,18 @@ it.each(['unsupported_model', 'model_not_found'])('fails only the affected Codex
   await vi.waitFor(() => expect(codex.order).toEqual(['bad-model', 'healthy-model']))
   codex.ready('healthy-model')
   await expect(healthy).resolves.toMatchObject({ ok: true })
+})
+
+it('denies explicit fallback when Agy is disabled even with an injected adapter', async () => {
+  const codex = new FakeAdapter()
+  const agy = new FakeAdapter('agy')
+  scheduler = schedule(codex, 1, 5_000, agy, fallback, { agyEnabled: false })
+  const result = scheduler.enqueue(ticket('no-handoff'))
+  await vi.waitFor(() => expect(codex.pending.has('no-handoff')).toBe(true))
+  codex.pending.get('no-handoff')!(executorFailure('codex_error', 'HTTP 429: throttled'))
+  await expect(result).resolves.toMatchObject({ ok: false, error: { message: expect.stringContaining('agy.enabled') } })
+  expect(store.getTicket('no-handoff')).toMatchObject({ kind: 'codex', state: 'failed', fallbackFrom: undefined })
+  expect(agy.order).toEqual([])
 })
 
 it.each(['HTTP 401: authentication failed', 'HTTP 403: forbidden', 'HTTP 429: throttled'])('opens the Codex circuit and hands off on %s', async (message) => {

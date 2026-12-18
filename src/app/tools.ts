@@ -69,7 +69,7 @@ export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
   const disposers: (() => void)[] = []
   const detach = () => { for (const dispose of disposers.splice(0).reverse()) dispose() }
   try {
-    disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, Antigravity and DeepSeek. Use mode="plan" with Codex for read-only planning. Optionally override the model and, for Codex or DeepSeek, reasoning effort.',
+    disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, DeepSeek and optionally Antigravity (requires agy.enabled=true). Use mode="plan" with Codex for read-only planning. Optionally override the model and, for Codex or DeepSeek, reasoning effort.',
       delegateSchema, (args, signal) => fleet.delegate(args, signal, agent.id)))
     disposers.push(register(agent, 'fleet_status', 'Read a fleet ticket or list up to 50 tickets and the total count. Set needs to true for tickets that require attention.',
       z.strictObject({ global, ticketId: ticketId.optional(), needs: z.literal(true).optional() }), ({ ticketId, needs, global }) => {

@@ -15,6 +15,7 @@ export interface SchedulerOptions {
   pathLeaseTtlMs?: number
   deferRecovery?: boolean
   pools?: Readonly<Record<AgentKind, number>>
+  agyEnabled?: boolean
   fallback?: DeploymentConfig['fallback']
   budget?: DeploymentConfig['budget']
   quota?: HostQuota

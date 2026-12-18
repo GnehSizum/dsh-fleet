@@ -163,10 +163,10 @@ HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下�
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
 | `review` | 默认启用，`agentPreset` 默认 `minimal`（只读），超时 180000 ms，`maxReworks` 默认 2。`requireCrossFamily` 默认 `true`，仅非生产调试可按[审查配置](VERIFIER.md)显式降级。 |
 | `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`。仅当适配器报告剩余比例低于阈值或额度用尽时告警，开启暂停后停止该次启动。 |
-| `fallback` | 默认关闭。只有显式配置 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
+| `fallback` | 默认关闭。只有同时显式配置 `agy: { enabled: true }` 和 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
-| `agy` | `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
+| `agy` | 默认禁用，设置 `enabled: true` 才启用。仅设置模型、超时或池容量不会启用。禁用时直接派工、回答、重试、追加输入和请求返工返回 400（`agy_disabled`）。恢复时排队票失败，无法确认结束的运行票保持阻塞，重新启用后再核查。默认 `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
 | `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 按 `deny` 处理。 |
 | `prompt` | 可选静态字符串 `boundary`、`verification`、`teamNotes`，详见[工单提示词](#工单提示词)。 |
@@ -282,7 +282,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 - 进程存活判定在 Linux 读取 `/proc/<pid>/stat`，在 macOS 读取内核启动时间加 `ps -o lstart=` 的起始时间标记。DSH 重启后仍能识别同一轮次的进程，进程消失或被复用时释放工单。
 - 可写的临时目录在 Linux 为 `/tmp`，在 macOS 同时接受 `/tmp` 与 `TMPDIR`。
-- 启动器从 Finder 启动时 `PATH` 可能缺少 `~/.local/bin`、Homebrew 等目录。确认 `codex`、`agy`、`git` 在 DSH 进程的 `PATH` 中，否则健康检查显示对应执行器不可用。
+- 启动器从 Finder 启动时 `PATH` 可能缺少 `~/.local/bin`、Homebrew 等目录。确认 `codex`、`git` 及启用时的 `agy` 在 DSH 进程的 `PATH` 中，否则健康检查显示对应执行器不可用。
 
 ## 常见问题
 
@@ -291,7 +291,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 - **Codex 无法恢复原会话**。CLI 明确报告会话丢失、不可恢复或续跑协议不支持时，调度器在原工作树开新会话，审计与 trace 记录 `resume_fallback`。其它续跑错误按各自原因处理。
 - **Antigravity 工具被拒绝**。检查工具名、路径与命令，查看 L0 审计及后续 Judge 的 L2/L3 裁决。灰区调用需要可核实的范围，judge 无法裁决时默认拒绝。
 - **DeepSeek worker 不可用或无输出**。确认 profile 提供 `sessionController` 并有可用的模型配置和登录。无 assistant 输出时查看 `ds_no_output` 的会话事件统计。Headless profile 也需要同一服务才能创建 worker。
-- **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex 和 Antigravity 探测 CLI 版本，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。这些信号反映 CLI 或服务存在情况。
+- **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex 和已启用的 Antigravity 探测 CLI 版本，禁用时跳过 Agy 探测并返回 `available: false, reason: "disabled"`，此项不触发降级，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。这些信号反映 CLI 或服务存在情况。
 
 ## SQLite 升级与回滚
 

@@ -1,6 +1,6 @@
 # dsh-fleet
 
-dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH 根会话把任务交给 Codex、Antigravity 或 DeepSeek，在独立 Git worktree 中执行。
+dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH 根会话把任务交给 Codex、DeepSeek 或显式启用的 Antigravity，在独立 Git worktree 中执行。
 适合希望由一个会话协调多个执行器、跟踪工单并收集报告和 Git 变更摘要的开发者。
 
 ## 快速开始
@@ -43,13 +43,17 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 ## 安全与配置
 
-- [配置示例](examples/fleet.config.yml)列出模型、并发与验证选项。Codex → Agy 自动交接默认关闭。Agy 无强制只读文件系统沙箱，独立 worktree 和路径租约不能替代权限隔离。
+- [配置示例](examples/fleet.config.yml)列出模型、并发与验证选项。Antigravity（Agy）默认禁用。要直接派工，在 Fleet 部署配置中设置 `agy: { enabled: true }`。旧配置的 `agy.model`、`agy.timeoutMs` 和 `pools.agy` 仍可解析，均不会启用适配器。Codex → Agy 自动交接还需单独设置 `fallback: { enabled: true }`，默认关闭。Agy 无强制只读文件系统沙箱，独立 worktree 和路径租约不能替代权限隔离。
 - 单票 Gate 0 默认使用 Linux Bubblewrap，隔离失败即报错。显式选择宿主执行会以宿主账号运行代码，详见[隔离要求](docs/OPERATOR.md#单票验证隔离)。
 - 请在合并前自行核对 diff 和验收记录。Fleet 不自动合并或推送。
 
 ### 团队账本与静态派发
 
-团队默认关闭。启用后新建团队需要宿主预批准的静态计划，见[审批与恢复](docs/OPERATOR.md#团队账本与静态派发)。
+团队默认关闭。启用后新建团队需要宿主预批准的静态计划，见[审批与恢复](docs/OPERATOR.md#团队账本与静态派发)。静态计划仅允许 Codex 和 DeepSeek，即使单票启用了 Agy。
+
+DSH 0.3.0-rc.3 的 `dsh-agent-team` 为共享检出目录的子代理提供任务板和任务归属更新。Fleet 静态团队还要协调独立工作树、路径租约、审批、恢复和验收。审批回执、建队与工单尝试绑定依赖同一 SQLite v15 事务，变更通知在提交后发布，旧 v1/v2 账本只读导入。
+
+暂不拆出 `dsh-fleet-team`。后续可把 Foreman 的启动、等待、报告和取消作为可选接口，核心保留事务、调度与证据校验，默认仍注册十个工具。M6 讨论室后续按独立插件或脚本推进，本阶段不创建 `dsh-discussion-room`，也不接入核心审批和租约。
 
 ### 升级到 P2-B
 

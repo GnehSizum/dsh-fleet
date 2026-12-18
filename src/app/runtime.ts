@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
-import { builtInModels, defaultLowQuotaPercent, type DeploymentConfig } from '../deployment.ts'
+import { agyDisabled, builtInModels, defaultLowQuotaPercent, type DeploymentConfig } from '../deployment.ts'
 import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter } from '../executors/adapter.ts'
 import { AgyAdapter } from '../executors/agy.ts'
@@ -57,6 +57,7 @@ export class FleetRuntime {
   private readonly store: TicketStore
   private readonly restrictedVerifiers = new WeakSet<Agent>()
   private readonly worktrees: WorktreeManager
+  private readonly agyEnabled: boolean
   private readonly scheduler: Scheduler
   private readonly traces: TraceStore
   private readonly dsHost: DshHost
@@ -67,7 +68,7 @@ export class FleetRuntime {
   private readonly reviews: RuntimeReview
   private readonly operations: RuntimeOperations
 
-  constructor(private readonly ctx: Context, config: DeploymentConfig, probe = probeExecutors(), quota?: HostQuota) {
+  constructor(private readonly ctx: Context, config: DeploymentConfig, probe?: ReturnType<typeof probeExecutors>, quota?: HostQuota) {
     const { stateDir, maxConcurrent, pools, timeoutMs, maxDurationMs, idleTimeoutMs, baseRef, fallback, deliver, codex, agy, ds } = config
     const totalTimeoutMs = maxDurationMs ?? timeoutMs
     const agyTimeoutMs = maxDurationMs ?? agy.timeoutMs
@@ -112,12 +113,13 @@ export class FleetRuntime {
     })
     const adapters = new Map<AgentKind, AgentAdapter>([
       ['codex', new CodexAdapter(join(stateDir, 'tmp'), undefined, this.store)],
-      ['agy', new AgyAdapter(this.store, undefined, judge, new AgyCapabilityGuard())],
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
+    this.agyEnabled = agy.enabled === true
+    if (this.agyEnabled) adapters.set('agy', new AgyAdapter(this.store, undefined, judge, new AgyCapabilityGuard()))
     this.scheduler = new Scheduler(this.store, adapters, {
       maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency, deferRecovery: config.team?.enabled,
-      fallback, budget: config.budget, quota, judgeRevision: this.policyRevision, prompt: config.prompt,
+      agyEnabled: this.agyEnabled, fallback, budget: config.budget, quota, judgeRevision: this.policyRevision, prompt: config.prompt,
       trace: (id, entry) => this.recordTrace(id, entry),
       flushDeliveries: this.deliveries && (() => { void this.deliveries?.flushDeliveries() }),
       onTicketError: (id, operation, error) => this.ctx.logger.error('Could not %s fleet ticket %s: %s', operation, id, redact(String(error))),
@@ -149,8 +151,8 @@ export class FleetRuntime {
       error: error => this.ctx.logger.error('Fleet Foreman stopped: %s', redact(String(error))),
     })
     this.operations = new RuntimeOperations(ctx, this.store, this.scheduler, this.teams, this.cleanup.signal,
-      () => this.recovery, probe)
-    this.reviews = new RuntimeReview(ctx, this.store, collector, config.review, this.cleanup.signal,
+      () => this.recovery, probe ?? probeExecutors(undefined, Date.now, this.agyEnabled))
+    this.reviews = new RuntimeReview(ctx, this.store, collector, config.review, this.agyEnabled, this.cleanup.signal,
       this.operations.scopedTicket.bind(this.operations), this.scheduleContinuation.bind(this))
   }
 
@@ -371,8 +373,11 @@ export class FleetRuntime {
     }
   }
 
-  delegate(input: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } {
+  delegate(input: Delegation & { kind: 'codex' | 'ds' }, signal: AbortSignal, initiatorSession: string): { ticketId: string }
+  delegate(input: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } | typeof agyDisabled
+  delegate(input: Delegation, signal: AbortSignal, initiatorSession: string) {
     signal.throwIfAborted()
+    if (input.kind === 'agy' && !this.agyEnabled) return agyDisabled
     const ticket = this.createTicket(randomUUID(), input, initiatorSession)
     this.enqueue(ticket)
     return { ticketId: ticket.id }
@@ -470,6 +475,10 @@ export class FleetRuntime {
     }
   }
 
+  private disabledTicket(ticketId: string) {
+    return !this.agyEnabled && this.store.getTicket(ticketId)?.kind === 'agy'
+  }
+
   answer(ticketId: string, body: AnswerRequest, caller?: Agent) {
     if (caller) {
       if (!isFleetRoot(caller)) return { status: 403 as const, error: '仅根会话可回答' }
@@ -477,6 +486,7 @@ export class FleetRuntime {
         return { status: 400 as const, error: '当前会话中不存在该工单' }
       }
     }
+    if (this.disabledTicket(ticketId)) return agyDisabled
     const answer = this.store.answer(ticketId, body)
     if (caller && answer.status === 404) return { status: 400 as const, error: '工单中不存在该问题' }
     if (caller && answer.status === 409) return { status: 409 as const, error: '问题已失效、已回答或请求冲突' }
@@ -486,11 +496,13 @@ export class FleetRuntime {
   }
 
   retry(ticketId: string, request: string | RetryRequest) {
+    if (this.disabledTicket(ticketId)) return agyDisabled
     const body = typeof request === 'string' ? { requestId: request } : request
     return this.scheduleContinuation('retry', this.store.retryTicket(ticketId, body))
   }
 
   appendInput(ticketId: string, body: AppendInputRequest) {
+    if (this.disabledTicket(ticketId)) return agyDisabled
     return this.scheduleContinuation('input', this.store.appendInput(ticketId, body))
   }
 

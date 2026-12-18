@@ -4,6 +4,14 @@ import { assessHealth, probeExecutors, type FleetHealth } from '../src/app/healt
 const executors: FleetHealth['executors'] = { codex: { available: true }, agy: { available: true }, ds: { available: true } }
 const closed: FleetHealth['circuit'] = { codex: { open: false }, agy: { open: false }, ds: { open: false } }
 
+it('skips disabled Agy without degrading healthy deployments', async () => {
+  const run = vi.fn(async (command: string) => ({ stdout: command }))
+  const result = await probeExecutors(run)(() => true)
+  expect(run.mock.calls.map(([command]) => command)).toEqual(['codex', 'dsh'])
+  expect(result.agy).toEqual({ available: false, reason: 'disabled' })
+  expect(assessHealth(0, result, closed, { queued: 0, oldestQueuedAt: null }).status).toBe('ok')
+})
+
 it('probes versions in parallel, classifies missing and timed out commands, and shares the 60-second cache', async () => {
   let now = 0
   const run = vi.fn(async (command: string) => {
@@ -11,7 +19,7 @@ it('probes versions in parallel, classifies missing and timed out commands, and 
     if (command === 'agy') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
     throw Object.assign(new Error('terminated'), { killed: true, signal: 'SIGKILL' })
   })
-  const health = probeExecutors(run, () => now)
+  const health = probeExecutors(run, () => now, true)
   const [withService, withoutService] = await Promise.all([health(() => true), health(() => false)])
   expect(withService).toEqual({
     codex: { available: true, version: 'codex-cli 1.2.3' }, agy: { available: false, reason: 'not_found' }, ds: { available: true },
@@ -35,7 +43,7 @@ it('probes versions in parallel, classifies missing and timed out commands, and 
 })
 
 it('handles other version probe failures without exposing raw diagnostics', async () => {
-  const health = probeExecutors(async () => { throw new Error('raw CLI output') })
+  const health = probeExecutors(async () => { throw new Error('raw CLI output') }, Date.now, true)
   expect(await health(() => true)).toEqual({
     codex: { available: false, reason: 'probe_failed' }, agy: { available: false, reason: 'probe_failed' }, ds: { available: true },
   })
