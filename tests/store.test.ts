@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { knownUsage, sumKnown, usageSince } from '../src/store/cost.ts'
 import { TicketStore, type Ticket } from '../src/store/db.ts'
 import { tempDir } from './support.ts'
 
@@ -835,4 +836,82 @@ it('counts each run and usage step once, preserving failed attempts, handoffs an
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('commits or rolls back approval, team indexes, leased run, evidence, review and delivery as one unit', () => {
+  const id = 'atomic'
+  const observed = vi.fn()
+  const unsubscribe = store.changes.subscribe(id, observed)
+  const tables = ['settings', 'teams', 'team_tasks', 'team_attempts', 'tickets', 'audit', 'path_leases', 'runs',
+    'run_usage', 'reports', 'evidence_snapshots', 'reviews', 'deliveries']
+  using reader = new DatabaseSync(dbPath, { readOnly: true })
+  const counts = () => tables.map(table => reader.prepare('SELECT count(*) AS n FROM ' + table).get()!.n)
+  const before = counts()
+  const write = (abort: boolean) => store.teamTransaction(db => {
+    const teamId = 'team'
+    const approvalId = 'approval'
+    const taskKey = 'task'
+    const requestId = 'dispatch'
+    store.updateVersionedSetting('team.approval.' + approvalId, () => ({
+      value: teamId, actor: 'host', action: 'team_approved', before: null, after: teamId,
+    }))
+    const ticket = store.createTicket({ id, title: id, brief: id, kind: 'codex', repo: dir, cwd: join(dir, id),
+      branch: id, initiatorSession: 'root' }, undefined, { teamId, requestId, taskKey, planDigest: 'a'.repeat(64) })
+    const leases = store.acquirePathLeases(id, 60000)!
+    const runId = store.beginRun(ticket, 'test-host', leases)!
+    const binding = { baseCommit: 'a'.repeat(40), head: 'b'.repeat(40), patchDigest: 'd'.repeat(64), evidenceDigest: 'c'.repeat(64) }
+    store.updateRun(runId, { baseCommit: binding.baseCommit })
+    store.finishRun(runId, 'ready', { state: 'ready', summary: 'done', usage: { inputTokens: 5 } }, 'done')
+    const { reportId } = store.latestReportView(id)!
+    store.evidenceSnapshot({ ticketId: id, runId, reportId, head: binding.head, generation: 1 })
+    expect(store.recordReview({ ticketId: id, expectedGeneration: 1, expectedRunId: runId, expectedReportId: reportId,
+      requestId: 'review', verdict: 'insufficient_evidence', summary: 'missing', findings: [] },
+      'root', binding, store.getTicket(id)!)).toMatchObject({ status: 200 })
+    expect(store.enqueueDelivery({ ticketId: id, runKey: runId, sessionId: 'root', text: 'done', messageId: 'm' })).toBe(true)
+    const attempt = { requestId, ticketId: id, generation: 1, runId }
+    db.prepare('INSERT INTO teams(team_id, payload) VALUES (?, ?)').run(teamId, JSON.stringify({
+      teamId, approval: { approvalId }, tasks: [{ taskKey, attempts: [attempt] }],
+    }))
+    store.teamTransaction(inner => {
+      expect(inner).toBe(db)
+      expect(inner.prepare('SELECT run_id FROM team_attempts').get()?.run_id).toBe(runId)
+      expect(store.listPathLeases()[0].runId).toBe(runId)
+      expect(counts()).toEqual(before)
+      expect(observed).not.toHaveBeenCalled()
+      if (abort) throw new Error('after delivery')
+    })
+  })
+  try {
+    expect(() => write(true)).toThrow('after delivery')
+    expect(counts()).toEqual(before)
+    expect(observed).not.toHaveBeenCalled()
+    write(false)
+    expect(observed).toHaveBeenCalledOnce()
+    expect(counts().every((count, i) => Number(count) > Number(before[i]))).toBe(true)
+  } finally { unsubscribe() }
+})
+
+it('keeps ticket totals and run lower bounds distinct across partial steps, replay and late notices', () => {
+  const { id } = insert('partial')
+  const runId = store.beginRun(store.getTicket(id)!, 'host')!
+  const known = () => knownUsage(store, id, runId)
+  expect(known()).toBeNull()
+  expect(sumKnown([null, null])).toEqual({ sum: null, missing: 2 })
+  expect(sumKnown([null, 0])).toEqual({ sum: 0, missing: 1 })
+  store.recordUsage(runId, { inputTokens: 5, outputTokens: 4, totalTokens: 7 }, 'executor', 1)
+  store.recordUsage(runId, { outputTokens: 2 }, 'executor', 2)
+  expect(store.knownTokens(id)).toBe(9)
+  expect(known()).toBe(11)
+  const cost = { runId, startedAt: 1, durationMs: 1, failed: false, usage: { inputTokens: 3, outputTokens: null, totalTokens: null } }
+  for (let i = 0; i < 2; i++) {
+    store.recordCost({ ...cost, stage: 'verifier', eventId: 'verify' })
+    store.recordCost({ ...cost, stage: 'verifier', eventId: 'duplicate', replay: true })
+    store.recordCost({ ...cost, stage: 'notification', eventId: 'notice' })
+  }
+  const settled = known()
+  expect(settled).toBe(17)
+  for (let i = 0; i < 2; i++) store.recordUsage(runId, { inputTokens: 8 }, 'notification', 1)
+  expect(known()).toBe(22)
+  expect(usageSince(known(), settled)).toBe(5)
+  expect(store.costSummary(id)).toMatchObject({ total: { totalTokens: 7, unknownUsage: 3 }, replay: { verify: 1 } })
 })

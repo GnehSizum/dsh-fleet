@@ -1,13 +1,14 @@
 import { isDeepStrictEqual } from 'node:util'
+import { ownsRun, sameReport, sameRun } from '../store/identity.ts'
 import { redact } from '../app/redact.ts'
 import type { Scheduler } from '../app/scheduler.ts'
 import type { DeploymentConfig } from '../deployment.ts'
+import { knownUsage } from '../store/cost.ts'
 import { frozenExpiry, type ExecutionRun, type PathLease, type Ticket, type TicketStore } from '../store/db.ts'
 import { WorktreeManager } from '../worktree/manager.ts'
 import { pathLeaseScopes, repositoryRoot } from '../worktree/path-leases.ts'
 import { readTeam } from './ledger.ts'
 import { importLegacy } from './legacy.ts'
-import { knownUsage } from './report.ts'
 import { TeamService } from './service.ts'
 import { pathsUnchanged, type PlannedTask } from './plan.ts'
 import { isStatic, isTerminal, type Attempt, type StaticTeam, type Task, type Team } from './state.ts'
@@ -161,7 +162,7 @@ export class TeamCoordinator extends TeamService {
         (run?.finishedAt === null && ticketState(ticket) && ticket.state !== 'blocked') ||
         (attempt.generation !== null && ticket.generation !== attempt.generation && !cancelledReservation) ||
         (attempt.runId && attempt.runId !== run?.runId) || (ticket.currentRunId && !run) ||
-        (run && (run.ticketId !== ticket.id || run.generation !== ticket.generation)) ||
+        (run && !ownsRun(ticket, run)) ||
         this.store.hasRunInWorktree(ticket, ticket.cwd, run?.runId)) return 'binding_mismatch'
     const declared = scopes(team.repo, task.ownedPaths)
     const actual = scopes(ticket.repo, ticket.context?.ownedPaths)
@@ -214,10 +215,10 @@ export class TeamCoordinator extends TeamService {
     if (attempt.generation !== run.generation) return
     attempt.runId ??= run.runId
     const view = this.store.latestReportView(ticket.id)
-    if (view?.runId === run.runId && view.generation === run.generation) {
+    if (view && sameRun(view, run)) {
       attempt.reportId ??= view.reportId
       const review = !team.verificationPolicy?.requireVerifier ? this.store.latestReview(ticket.id) : null
-      if (review?.runId === run.runId && review.generation === run.generation && review.reportId === attempt.reportId &&
+      if (review && sameReport(review, run, attempt.reportId) &&
           (!attempt.evidenceDigest || attempt.evidenceDigest === review.evidenceDigest) &&
           (!attempt.reviewVerdict || attempt.reviewVerdict === review.verdict)) {
         attempt.evidenceDigest ??= review.evidenceDigest

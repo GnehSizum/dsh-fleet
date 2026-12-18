@@ -1760,3 +1760,30 @@ it.each(['close', 'cancel'] as const)('releases a queued fallback lease on %s', 
   expect(agy.order).toEqual([])
   expect(store.listPathLeases()).toEqual([])
 })
+
+it('keeps one settlement and one lease while a resumed run falls back to a fresh session', async () => {
+  const adapter = new FakeAdapter()
+  const target = scopedTicket('resume-lease')
+  const old = store.beginRun(target, 'host')!
+  store.updateRun(old, { externalId: 'expired' })
+  store.finishRun(old, 'waiting', { state: 'waiting', summary: 'pause' }, 'pause')
+  const input = store.appendInput(target.id, { requestId: 'next', text: 'continue' })
+  if (input.status !== 200 || !input.queued) throw new Error('missing continuation')
+  const leases: string[] = []
+  const resume = vi.fn(async () => {
+    leases.push(store.listPathLeases()[0].token)
+    return { externalId: 'expired', done: Promise.resolve(failure(resumeUnavailable, 'expired')), cancel: async () => {} }
+  })
+  scheduler = schedule(Object.assign(adapter, { resume }), 1)
+  const settle = vi.spyOn(store, 'finishRun')
+  const done = scheduler.enqueue(input.queued)
+  await vi.waitFor(() => expect(adapter.order).toEqual([target.id]))
+  expect(resume).toHaveBeenCalledOnce()
+  expect(store.listPathLeases()).toMatchObject([{ token: leases[0], runId: store.getTicket(target.id)!.currentRunId }])
+  expect(scheduler.load()).toMatchObject({ active: 1, queued: 0 })
+  adapter.ready(target.id)
+  expect(await done).toMatchObject({ ok: true })
+  expect(settle).toHaveBeenCalledOnce()
+  expect(store.listPathLeases()).toEqual([])
+  expect(store.latestReportView(target.id)).toMatchObject({ generation: 3, report: { state: 'ready' } })
+})

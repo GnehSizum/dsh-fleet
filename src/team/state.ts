@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { sumKnown } from '../store/cost.ts'
 import { verdictSchema } from '../app/review.ts'
 import { conflictSchema, upstreamSchema } from './composition.ts'
 import { integrationSchema, type Integration } from './integration.ts'
@@ -270,10 +271,7 @@ export function isStatic(team: Team): team is StaticTeam {
 }
 
 function costs(attempts: Attempt[]) {
-  const metric = (key: 'tokens' | 'elapsedMs') => {
-    const known = attempts.flatMap(attempt => attempt[key] ?? [])
-    return { sum: known.length ? known.reduce((a, b) => a + b) : null, missing: attempts.length - known.length }
-  }
+  const metric = (key: 'tokens' | 'elapsedMs') => sumKnown(attempts.map(attempt => attempt[key]))
   return { count: attempts.length, tokens: metric('tokens'), elapsedMs: metric('elapsedMs') }
 }
 

@@ -183,3 +183,29 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
     scan: () => scanChanges(dir, changes, blobs, signal),
     patch: safe.subarray(0, maxPatch).toString().replace(/\uFFFD$/, '') }
 }
+
+type Patch = { head: string; fingerprint: string }
+
+export function samePatch(a: Patch, b: Patch | null) {
+  return b !== null && a.head === b.head && a.fingerprint === b.fingerprint
+}
+
+// Check the worktree registration on both sides. Only the second pass can
+// supply captured bytes, ownership and the incremental scan for this fingerprint.
+export async function readStablePatch(dir: string, base: string, verify: () => Promise<void>,
+  signal?: AbortSignal, ownedPaths?: string[], capture?: SnapshotFiles) {
+  await verify()
+  const before = await readPatch(dir, base, signal)
+  const { scan, ...after } = await readPatch(dir, base, signal, ownedPaths, capture)
+  await verify()
+  if (!samePatch(before, after)) throw new Error('取证期间工作树内容变化，请重新取证')
+  return { ...after, antiCheat: await scan() }
+}
+
+export type PatchEvidence = Awaited<ReturnType<typeof readStablePatch>>
+
+// Keep independent signals. A scope-only snapshot and a pass verdict have
+// different requirements, and existing callers report failures in different orders.
+export function patchViolations({ scope, antiCheat }: Pick<PatchEvidence, 'scope' | 'antiCheat'>) {
+  return { scope: scope.violations.length > 0, antiCheat: antiCheat.status === 'blocked' }
+}

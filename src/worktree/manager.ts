@@ -1,6 +1,6 @@
 import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
-import { readGit, readPatch, type SnapshotFiles } from './evidence.ts'
+import { readGit, readStablePatch, type SnapshotFiles } from './evidence.ts'
 import { runProcess } from '../executors/process.ts'
 
 export async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
@@ -80,12 +80,7 @@ export class WorktreeManager {
         throw new Error('工作树根目录不匹配')
       }
     }
-    await verify()
-    const before = await readPatch(ticket.cwd, ticket.baseCommit, signal)
-    const { scan, ...after } = await readPatch(ticket.cwd, ticket.baseCommit, signal, ticket.context?.ownedPaths, capture)
-    await verify()
-    if (before.head !== after.head || before.fingerprint !== after.fingerprint) throw new Error('取证期间工作树内容变化，请重新取证')
-    return { ...after, antiCheat: await scan() }
+    return readStablePatch(ticket.cwd, ticket.baseCommit, verify, signal, ticket.context?.ownedPaths, capture)
   }
 
   private async existing(repo: string, location: Worktree, baseCommit?: string | null, signal?: AbortSignal, run = git) {

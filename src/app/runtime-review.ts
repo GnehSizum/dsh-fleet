@@ -1,0 +1,232 @@
+import { randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { DeploymentConfig } from '../deployment.ts'
+import { sumTokens, tokens } from '../store/cost.ts'
+import type { TicketStore, ContinuationResult, Ticket } from '../store/db.ts'
+import { sameRun } from '../store/identity.ts'
+import { teamReviewContext } from '../team/verification.ts'
+import { agentIdentity, checkReviewModels, compareModels, type ModelIdentity, type ReviewPolicy } from './model-identity.ts'
+import { checksHash, reviewSchema, type AcceptanceCheck, type ReviewRequest, type VerifyRequest } from './review.ts'
+import { isFleetRoot } from './tools.ts'
+import { runVerifier, scopeTier, verifierPayload } from './verifier.ts'
+import { evidenceViolations } from './evidence-binding.ts'
+import type { Evidence, EvidenceCollector } from './evidence.ts'
+import type { RuntimeOperations } from './runtime-operations.ts'
+
+interface ActiveVerifier {
+  runId: string
+  requestId: string
+  steps: Map<number, ReturnType<typeof tokens>>
+  identity?: ModelIdentity
+}
+
+type ScheduleInput = (event: 'input', continuation: ContinuationResult) =>
+  Exclude<ContinuationResult, { status: 200 }> | { status: 200; result: Extract<ContinuationResult, { status: 200 }>['result'] }
+
+export class RuntimeReview {
+  private readonly seenEvidence = new Map<string, string | null>()
+  private readonly pendingReviews = new Map<string, ReturnType<RuntimeReview['verifyOnce']>>()
+  private readonly pendingManualReviews = new Map<string, ReturnType<RuntimeReview['recordReview']>>()
+  readonly activeVerifiers = new Map<string, ActiveVerifier>()
+  verifierHook = false
+
+  constructor(private readonly ctx: Context, private readonly store: TicketStore, private readonly collector: EvidenceCollector,
+    private readonly reviewConfig: DeploymentConfig['review'], private readonly cleanup: AbortSignal,
+    private readonly scopedTicket: RuntimeOperations['scopedTicket'], private readonly scheduleContinuation: ScheduleInput) {}
+
+  async evidence(ticketId: string, session?: string, signal?: AbortSignal, reviewer = session, runTests = true,
+    checks: AcceptanceCheck[] = []) {
+    const ticket = this.scopedTicket(ticketId, session)
+    if (!ticket) return { status: 404 as const, error: '工单不存在' }
+    const evidence = await this.collector.readEvidence(ticket, signal, runTests ? checks : undefined)
+    if (evidence.status !== 200) return evidence
+    const { patchDigest: _, ...result } = evidence
+    if (reviewer) {
+      // A digest may be omitted only if the caller saw a single unambiguous snapshot.
+      const key = JSON.stringify([reviewer, ticketId, result.reportId])
+      const previous = this.seenEvidence.get(key)
+      this.seenEvidence.set(key, previous === undefined || previous === result.evidenceDigest ? result.evidenceDigest : null)
+      if (this.seenEvidence.size > 256) this.seenEvidence.delete(this.seenEvidence.keys().next().value!)
+    }
+    return result
+  }
+
+  private markReplay(runId: string, requestId: string, stage: 'verifier' | 'review') {
+    this.store.recordCost({ runId, requestId, stage, eventId: 'replay:' + requestId,
+      startedAt: Date.now(), durationMs: 0, failed: false, replay: true })
+  }
+
+  private async reuseReview(ticket: Ticket, requestId: string, stage: 'verifier' | 'review', signal?: AbortSignal) {
+    const binding = this.store.reviewBinding(ticket.id, requestId)
+    if (!binding) return false
+    // A queued rework receipt acknowledges a past side effect. It cannot approve the successor generation.
+    if (!(binding.rework && ticket.generation > binding.generation)) {
+      if (!sameRun({ generation: ticket.generation, runId: ticket.currentRunId ?? null }, binding)) return false
+      // Recompute the digest from fresh HEAD/fingerprint and cached tests only. Never bill a replay again.
+      const current = await this.collector.collectEvidence(ticket, signal)
+      if (current.status !== 200 || current.evidenceDigest !== binding.evidenceDigest) return false
+    }
+    this.markReplay(binding.runId, requestId, stage)
+    return true
+  }
+
+  async verify(input: VerifyRequest, parent: Agent, signal: AbortSignal) {
+    const { ticketId, requestId = randomUUID(), rework, timeoutMs } = input
+    if (!isFleetRoot(parent)) return { status: 403, error: '仅根会话可验收' }
+    if (!this.reviewConfig.enabled) return { status: 403, code: 'disabled', error: '独立验收已禁用' }
+    if (timeoutMs !== undefined && timeoutMs > this.reviewConfig.timeoutMs) {
+      return { status: 400, error: 'timeoutMs 超过 review.timeoutMs' }
+    }
+    const ticket = this.scopedTicket(ticketId, parent.id)
+    if (!ticket) return { status: 404, error: '工单不存在' }
+    // Look up the original request before checking ready: its rework may already be running.
+    const options = JSON.stringify(input.checks?.length ? [rework, timeoutMs, checksHash(input.checks)] : [rework, timeoutMs])
+    const replay = this.store.replayVerify(ticketId, requestId, options)
+    if (replay) {
+      if (replay.status === 200 && !await this.reuseReview(ticket, requestId, 'verifier', signal)) {
+        return { status: 409, error: '证据已变化，请重新取证并独立审查' }
+      }
+      return replay
+    }
+    const key = JSON.stringify([ticketId, requestId, options])
+    const pending = this.pendingReviews.get(key)
+    if (pending) {
+      const result = await pending
+      if (result.status === 200 && ticket.currentRunId) this.markReplay(ticket.currentRunId, requestId, 'verifier')
+      return result
+    }
+    const active = AbortSignal.any([signal, this.cleanup])
+    const task = this.verifyOnce(ticket, parent, input, requestId, options, active)
+      .finally(() => this.pendingReviews.delete(key))
+    this.pendingReviews.set(key, task)
+    return task
+  }
+
+  private async verifyOnce(ticket: Ticket, parent: Agent, input: VerifyRequest, requestId: string, options: string, signal: AbortSignal) {
+    const evidence = await this.collector.readEvidence(ticket, signal, input.checks ?? [], requestId)
+    if (evidence.status !== 200) return evidence
+    const team = teamReviewContext(this.store, ticket.id, evidence.runId, this.cleanup)
+    if (!this.verifierHook) {
+      team?.reject()
+      return { status: 503, code: 'verifier_unavailable', error: '无法安装只读验收保护' }
+    }
+    const { agentPreset, timeoutMs } = this.reviewConfig
+    const payload = verifierPayload(evidence)
+    const active: ActiveVerifier = { runId: evidence.runId, requestId, steps: new Map() }
+    const startedAt = Date.now()
+    let outcome: Awaited<ReturnType<typeof runVerifier>> | undefined
+    let childId: string | undefined
+    let verifierInputBytes: number | undefined
+    try {
+      outcome = await runVerifier(this.ctx, parent, ticket.cwd, payload, agentPreset, input.timeoutMs ?? timeoutMs,
+        signal, (id, bytes) => {
+          // Register before activation: startup itself can synchronously publish session events.
+          childId = id
+          verifierInputBytes = bytes
+          this.activeVerifiers.set(id, active)
+          return active
+        })
+    } finally {
+      if (childId) this.activeVerifiers.delete(childId)
+      if (!this.cleanup.aborted) this.store.recordCost({
+        runId: active.runId, requestId: active.requestId, stage: 'verifier', eventId: childId ?? randomUUID(),
+        startedAt, durationMs: Math.max(0, Date.now() - startedAt), failed: outcome?.status !== 200,
+        target: outcome?.status === 200 ? outcome.verifier.model : undefined,
+        scopeTier: payload.scopeTier, verifierInputBytes, usage: sumTokens(active.steps.values()),
+      })
+    }
+    if (outcome.status !== 200) {
+      team?.reject()
+      return outcome
+    }
+    signal.throwIfAborted()
+    const { ticketId, generation, runId, reportId, evidenceDigest } = evidence
+    const result = await this.recordReview({
+      ...outcome.review, ticketId, requestId, expectedGeneration: generation, expectedRunId: runId,
+      expectedReportId: reportId, expectedEvidenceDigest: evidenceDigest,
+      // The static Foreman consumes the verify options after its own admission checks.
+      rework: !team && input.rework && outcome.review.verdict === 'changes_requested',
+    }, outcome.reviewer, outcome.verifier, parent.id, signal, options)
+    if (result.status !== 200) team?.reject()
+    return this.store.replayVerify(ticketId, requestId, options) ?? result
+  }
+
+  async review(input: ReviewRequest, reviewer: Agent | string, session?: string, signal?: AbortSignal) {
+    const id = typeof reviewer === 'string' ? reviewer : reviewer.id
+    const verifier = agentIdentity(this.ctx, reviewer)
+    // Identical concurrent reviews share one fresh binding check, even before the receipt exists.
+    const key = JSON.stringify([session, id, verifier, input])
+    const pending = this.pendingManualReviews.get(key)
+    if (pending) {
+      const result = await pending
+      if (result.status === 200) this.markReplay(input.expectedRunId, input.requestId, 'review')
+      return result
+    }
+    const task = this.recordReview(input, id, verifier, session, signal)
+      .finally(() => this.pendingManualReviews.delete(key))
+    this.pendingManualReviews.set(key, task)
+    return task
+  }
+
+  private async recordReview(input: ReviewRequest, reviewer: string, verifier: ModelIdentity,
+    session?: string, signal?: AbortSignal, verifyRequest?: string) {
+    const request = reviewSchema.parse(input)
+    const { ticketId, expectedGeneration, expectedRunId, expectedReportId, expectedEvidenceDigest } = request
+    const ticket = this.scopedTicket(ticketId, session)
+    if (!ticket) return { status: 404, error: '工单不存在' }
+    const replay = this.store.replayReview(request, reviewer)
+    if (replay) {
+      if (replay.status === 200 && !await this.reuseReview(ticket, request.requestId, 'review', signal)) {
+        return { status: 409, error: '证据已变化，请重新取证并独立审查' }
+      }
+      return this.scheduleContinuation('input', replay)
+    }
+    const digest = expectedEvidenceDigest ?? this.seenEvidence.get(JSON.stringify([reviewer, ticketId, expectedReportId]))
+    if (!digest || ticket.generation !== expectedGeneration || ticket.currentRunId !== expectedRunId ||
+        this.store.latestReportView(ticketId)?.reportId !== expectedReportId) {
+      return { status: 409, error: '缺少明确证据或工单已变化，请重新取证并传入 expectedEvidenceDigest' }
+    }
+    const evidence = await this.collector.readEvidence(ticket, signal, undefined, request.requestId)
+    if (evidence.status !== 200) {
+      // A duplicate request may have queued its rework while Git was being read.
+      return this.store.replayReview(request, reviewer) ?? evidence
+    }
+    const startedAt = Date.now()
+    let failed = true
+    try {
+      const result = this.decideReview(ticket, evidence, digest, request, reviewer, verifier, verifyRequest)
+      failed = result.status !== 200
+      return result
+    } finally {
+      this.store.recordCost({
+        runId: evidence.runId, requestId: request.requestId, stage: 'review',
+        eventId: failed ? randomUUID() : 'record:' + request.requestId,
+        startedAt, durationMs: Math.max(0, Date.now() - startedAt), failed, scopeTier: scopeTier(evidence.files),
+      })
+    }
+  }
+
+  private decideReview(ticket: Ticket, evidence: Evidence,
+    digest: string, request: ReviewRequest, reviewer: string, verifier: ModelIdentity, verifyRequest?: string) {
+    if (digest !== evidence.evidenceDigest) return { status: 409, error: '证据已变化，请重新取证并独立审查' }
+    const policy: ReviewPolicy = { models: compareModels(evidence.builder, verifier) }
+    if (request.verdict === 'passed') {
+      const violations = evidenceViolations(evidence)
+      if (violations.antiCheat) {
+        return { status: 409, code: 'anti_cheat_blocked', error: '增量反作弊检查未通过', antiCheat: evidence.antiCheat }
+      }
+      if (violations.checks) {
+        return { status: 409, code: 'check_failed', error: '验收检查失败或未执行，不能通过' }
+      }
+      if (violations.scope) return { status: 409, code: 'scope_violation', error: '变更超出 ownedPaths 范围' }
+      if (violations.gate0) return { status: 409,
+        code: violations.integrityMismatch ? 'integrity_mismatch' : 'gate0_failed', error: '宿主验证失败或与工单测试报告不一致' }
+      const decision = checkReviewModels(policy.models, this.reviewConfig)
+      if (decision.code) return { status: 409, ...decision, models: policy.models }
+      policy.degradation = decision.degradation
+    }
+    return this.scheduleContinuation('input', this.store.recordReview(request, reviewer, evidence, ticket,
+      this.reviewConfig.maxReworks, verifyRequest, policy))
+  }
+}

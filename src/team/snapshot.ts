@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { redact } from '../app/redact.ts'
 import type { Ticket, TicketStore } from '../store/db.ts'
-import { readBlobs, readGit, validatePath, type SnapshotFiles } from '../worktree/evidence.ts'
+import { patchViolations, readBlobs, readGit, validatePath, type SnapshotFiles } from '../worktree/evidence.ts'
 import type { WorktreeManager } from '../worktree/manager.ts'
 import { oid } from './plan.ts'
 
@@ -26,7 +26,7 @@ export function recordedTree(store: TicketStore, ticketId: string) {
 export async function taskTree(manager: WorktreeManager, ticket: Ticket, signal: AbortSignal) {
   const files: SnapshotFiles = new Map()
   const evidence = await manager.evidence(ticket, signal, files)
-  const { head, fingerprint, scope } = evidence
+  const { head, fingerprint } = evidence
   // Git diff intentionally omits some changes for skip-worktree and
   // assume-unchanged entries. They cannot certify a complete snapshot.
   const index = await readGit(ticket.cwd, ['ls-files', '-v', '--stage', '-z'], signal)
@@ -61,7 +61,7 @@ export async function taskTree(manager: WorktreeManager, ticket: Ticket, signal:
     }
   }
   const tree = treeSchema.parse({ baseCommit: ticket.baseCommit, head, fingerprint, files: evidence.files, diffstat })
-  return { tree, files, valid: !scope.violations.length && (ticket.mode !== 'plan' || !files.size) }
+  return { tree, files, valid: !patchViolations(evidence).scope && (ticket.mode !== 'plan' || !files.size) }
 }
 
 export class SnapshotError extends Error {

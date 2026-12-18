@@ -1,28 +1,11 @@
+import { sameReport } from '../store/identity.ts'
 import { redactedJson } from '../app/redact.ts'
-import { summarizeEvents } from '../store/cost.ts'
+import { knownUsage, sumKnown, summarizeEvents, usageSince, type CostRow } from '../store/cost.ts'
 import type { TicketStore } from '../store/db.ts'
 import { recordedTree } from './snapshot.ts'
 import { isTerminal, summarizeTeam, type Team } from './state.ts'
 
-type Events = Parameters<typeof summarizeEvents>[0]
-
-// run_usage is per step, while costSummary groups steps and removes replays.
-// Count a notification delivery only once when its usage arrives separately.
-export function knownUsage(store: TicketStore, ticketId: string, runId: string,
-  events = store.costSummary(ticketId, { runId })?.events ?? []) {
-  let sum = store.knownTokens(ticketId, 'executor', runId)
-  const notices = store.knownTokens(ticketId, 'notification', runId)
-  if (notices !== null) sum = (sum ?? 0) + notices
-  for (const event of events) {
-    if (['builder', 'retry', 'fallback'].includes(event.stage) || (event.stage === 'notification' && notices !== null)) continue
-    if (event.totalTokens !== null || event.inputTokens !== null || event.outputTokens !== null) {
-      sum = (sum ?? 0) + Math.max(event.totalTokens ?? 0, (event.inputTokens ?? 0) + (event.outputTokens ?? 0))
-    }
-  }
-  return sum
-}
-
-function costs(events: Events, missingAttempts: number) {
+function costs(events: CostRow[], missingAttempts: number) {
   const { total, stages } = summarizeEvents(events)
   const metrics = ({ count, inputTokens, outputTokens, totalTokens, unknownUsage, durationMs, failed }: typeof total) => ({
     count, inputTokens, outputTokens, totalTokens, unknownUsage, durationMs: count ? durationMs : null, failed,
@@ -35,14 +18,13 @@ function costs(events: Events, missingAttempts: number) {
 
 export function teamReport(team: Team, store: TicketStore) {
   const summary = summarizeTeam(team)
-  const events: Events = []
+  const events: CostRow[] = []
   const intervals: { at: number; change: number }[] = []
-  const counted = new Set<string>()
+  const counted = new Map<string, number | null>()
   let missing = 0
-  let knownTokens: number | null = null
   let lateUsage = 0
   const tasks = team.tasks.map(task => {
-    const taskEvents: Events = []
+    const taskEvents: CostRow[] = []
     let missingAttempts = 0
     const attempts = task.attempts.map(({ initial, ...attempt }) => {
       const run = attempt.runId ? store.getRun(attempt.runId) : undefined
@@ -53,17 +35,15 @@ export function teamReport(team: Team, store: TicketStore) {
       const latest = ticket && (team.verificationPolicy?.requireVerifier
         ? run && attempt.reviewRequestId && store.teamReview(ticket.id, run.runId)
         : store.latestReview(ticket.id, run?.runId))
-      const review = latest && latest.runId === run?.runId && latest.generation === run.generation &&
-        latest.reportId === reportId ? latest : null
+      const review = latest && run && sameReport(latest, run, reportId) ? latest : null
       const evidenceDigest = review?.evidenceDigest ?? attempt.evidenceDigest
       const verification = ticketId && reportId && evidenceDigest && store.verificationInfo(ticketId, reportId, evidenceDigest)
       const cost = ticket && run && run.ticketId === ticket.id ? store.costSummary(ticket.id, { runId: run.runId }) : null
       const known = run && ticket && cost ? knownUsage(store, ticket.id, run.runId, cost.events) : null
-      const late = isTerminal(team.state) && known !== null ? Math.max(0, known - (attempt.tokens ?? 0)) : 0
+      const late = isTerminal(team.state) ? usageSince(known, attempt.tokens) : 0
       if (run && cost && !counted.has(run.runId)) {
-        if (known !== null) knownTokens = (knownTokens ?? 0) + known
+        counted.set(run.runId, known)
         lateUsage += late
-        counted.add(run.runId)
         taskEvents.push(...cost.events)
         if (run.startedAt !== null) {
           intervals.push({ at: run.startedAt, change: 1 })
@@ -87,7 +67,7 @@ export function teamReport(team: Team, store: TicketStore) {
     const last = attempts.at(-1)
     const tree = last?.ticketId ? recordedTree(store, last.ticketId) : null
     const failure = task.baselineConflicts && team.audit?.find(e => e.action === 'baseline_failed' && e.taskKey === task.taskKey)
-    const durations = attempts.flatMap(a => a.elapsedMs ?? [])
+    const durations = sumKnown(attempts.map(a => a.elapsedMs))
     return {
       waitReason: task.waitReason ?? null, taskKey: task.taskKey, title: task.title, state: task.state, ownedPaths: task.ownedPaths,
       executor: task.executor, dependsOn: task.dependsOn ?? null, mode: task.mode, model: task.model, effort: task.effort,
@@ -98,7 +78,7 @@ export function teamReport(team: Team, store: TicketStore) {
       reportId: last?.reportId ?? null, review: last?.review ?? null, reviewVerdict: last?.reviewVerdict ?? null,
       ...(last?.isolation && { isolation: last.isolation, verificationLevel: last.verificationLevel }),
       evidenceDigest: last?.evidenceDigest ?? null, productionAccepted: last?.productionAccepted ?? null,
-      elapsedMs: durations.length ? durations.reduce((a, b) => a + b) : null, missingDurations: attempts.length - durations.length,
+      elapsedMs: durations.sum, missingDurations: durations.missing,
       attempts, cost: costs(taskEvents, missingAttempts),
     }
   })
@@ -111,6 +91,7 @@ export function teamReport(team: Team, store: TicketStore) {
   }
   const endedAt = isTerminal(team.state) ? team.updatedAt : null
   const result = team.integrationResult
+  const knownTokens = sumKnown(counted.values()).sum
   const report = {
     status: 200, teamId: team.teamId, schemaVersion: team.schemaVersion, state: team.state, repo: team.repo,
     baseCommit: team.baseCommit ?? null, approval: team.approval ?? null, planDigest: team.planDigest ?? null,

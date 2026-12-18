@@ -319,6 +319,12 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 ## 开发与验收
 
+维护单票与团队行为时，沿用三个入口。每个运行时只创建一个调度器，工单与团队共用同一 SQLite 连接。
+
+- [FleetRuntime](src/app/runtime.ts) 组装宿主服务。单票和团队共用[工作树双遍取证](src/worktree/evidence.ts)与[证据绑定](src/app/evidence-binding.ts)。团队按缓存重建摘要，[团队门禁](src/team/verification.ts)另行校验必选检查和独立审查回执。
+- [Scheduler](src/app/scheduler.ts) 负责队列、并发和取消。[执行与结算](src/app/scheduler-execution.ts)在同一任务上处理重试及显式启用的交接，等待重新准入时保留路径租约。
+- [TicketStore](src/store/db.ts) 通过[运行与租约](src/store/runs.ts)及[记录与事务](src/store/records.ts)操作同一账本。[成本汇总](src/store/cost.ts)保留两种预算口径。单票按步骤优先使用已报总数，团队逐次取总数与已知分项之和的较大值，并计入验收、通知等用量。缺测与实测零值分开记录。
+
 ```sh
 pnpm check
 RUN_E2E=1 RUN_E2E_AGY=1 pnpm check

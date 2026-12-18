@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, link, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -9,6 +9,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { approve } from '../scripts/approve-team.ts'
 import { fileHash } from '../src/team/approval.ts'
 import { createModelCatalog } from '../src/app/model-catalog.ts'
+import { matchesEvidence, matchesReview, matchesTree } from '../src/app/evidence-binding.ts'
+import { summarizeChecks, summarizeVerification } from '../src/app/verification.ts'
+import { recordedTree } from '../src/team/snapshot.ts'
+import { patchViolations } from '../src/worktree/evidence.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { Config } from '../src/deployment.ts'
 import { failure, type RunResult, type StartSpec } from '../src/executors/adapter.ts'
@@ -1473,6 +1477,40 @@ it('waits for Gate 0 across restart, frees the only slot and never runs a verifi
   expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(2)
 })
 
+it('rebuilds the public evidence digest from the frozen team tree and the original v1 field order', async () => {
+  await start({ ...plan(gated()), verificationPolicy: { requireGate0: true } })
+  await launched('a')
+  await writeFile(join(current().cwd, 'a'), 'accepted')
+  await checked()
+  const ticket = current()
+  const view = store.latestReportView(ticket.id)!
+  const tree = recordedTree(store, ticket.id)!
+  const evidence = await fleet.evidence(ticket.id, 'root')
+  if (evidence.status !== 200) throw new Error(evidence.error)
+  const { head, fingerprint, baseCommit } = tree
+  const identity = { ticketId: ticket.id, generation: ticket.generation, runId: ticket.currentRunId!,
+    reportId: view.reportId, baseCommit, head }
+  const snapshot = store.evidenceSnapshot(identity)
+  const publicTests = summarizeVerification(true, evidence.hostVerifiedTests, view.report.tests)
+  const acceptance = { checksHash: createHash('sha256').update('[]').digest('hex'), ...summarizeChecks([], []) }
+  const evidenceDigest = createHash('sha256').update(JSON.stringify([
+    identity, fingerprint, ticket.brief, ticket.context, view.report, snapshot, evidence.scope,
+    publicTests, acceptance, evidence.antiCheat, evidence.builder,
+  ])).digest('hex')
+  expect(evidence).toMatchObject({ ...identity, evidenceDigest })
+  expect(evidence).not.toHaveProperty('patchDigest')
+  expect((await settled('succeeded')).tasks[0].attempts[0]).toMatchObject({ evidenceDigest, gate0Passed: true })
+  const proof = { ...identity, patchDigest: fingerprint, evidenceDigest }
+  expect(matchesTree(proof, tree)).toBe(true)
+  expect(matchesEvidence(proof, ticket, view.reportId, evidenceDigest)).toBe(true)
+  expect(matchesReview(proof, proof)).toBe(true)
+  for (const field of ['generation', 'runId', 'reportId', 'head', 'baseCommit', 'patchDigest', 'evidenceDigest']) {
+    expect(matchesReview({ ...proof, [field]: 'changed' }, proof)).toBe(false)
+  }
+  expect(matchesEvidence({ ...proof, ticketId: 'other' }, ticket, view.reportId, evidenceDigest)).toBe(false)
+  expect(runVerifier).not.toHaveBeenCalled()
+})
+
 it.each(['skipped', 'rejected', 'failed', 'integrity', 'antiCheat', 'checks', 'drift'])(
   'does not accept %s evidence or launch the dependent', async cause => {
     const commands = cause === 'skipped' ? [] : cause === 'failed' ? ['false'] : cause === 'rejected' ? ['true', 'forbidden'] : ['true']
@@ -1487,9 +1525,12 @@ it.each(['skipped', 'rejected', 'failed', 'integrity', 'antiCheat', 'checks', 'd
     else await checked()
     await settled('waiting')
     if (cause === 'drift') await writeFile(join(current().cwd, 'outside'), 'changed')
-    await call('fleet_evidence', { ticketId: current().id,
-      ...(cause === 'checks' && { checks: [{ id: 'bad', command: 'false' }] }) })
+    const evidence = await call('fleet_evidence', { ticketId: current().id,
+      ...(cause === 'checks' && { checks: [{ id: 'bad', command: 'false' }] }) }) as Awaited<ReturnType<FleetRuntime['evidence']>>
+    if (evidence.status !== 200) throw new Error(evidence.error)
+    expect(patchViolations(evidence)).toEqual({ scope: cause === 'drift', antiCheat: cause === 'antiCheat' })
     const team = await settled('failed')
+    if (cause === 'antiCheat') expect(team.stopReason).toBe('anti_cheat_blocked')
     expect(team.tasks.map(t => t.state)).toEqual(['failed', 'cancelled'])
     expect(store.listTickets()).toHaveLength(1)
     expect(store.listPathLeases()).toEqual([])

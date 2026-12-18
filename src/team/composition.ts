@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { redact } from '../app/redact.ts'
-import type { TicketStore } from '../store/db.ts'
+import type { Ticket, TicketStore } from '../store/db.ts'
 import { gitBytes, readGit, type SnapshotFiles } from '../worktree/evidence.ts'
 import type { WorktreeManager } from '../worktree/manager.ts'
 import { isSharedConfig, pathsConflict } from '../worktree/path-leases.ts'
@@ -28,6 +28,16 @@ function upstream(tasks: Composition['tasks']) {
   return tasks.map(({ taskKey, ticketId, baseCommit, fingerprint }) => ({ taskKey, ticketId, baseCommit, fingerprint }))
 }
 
+// Recheck the recorded files and diffstat as well as HEAD and fingerprint.
+async function capturedDelta(manager: WorktreeManager, ticket: Ticket, signal: AbortSignal,
+  recorded: () => ReturnType<typeof recordedTree>, source?: { fingerprint: string }) {
+  const { tree, files, valid } = await taskTree(manager, ticket, signal)
+  if (!valid || (source && tree.fingerprint !== source.fingerprint) || !isDeepStrictEqual(tree, recorded())) {
+    throw new SnapshotError('unsafe_or_changed_tree')
+  }
+  return files
+}
+
 // A scheduler slot can open long after reservation. Recheck the captured
 // sources immediately before creating a dependent worktree.
 export async function recheckUpstream(sources: z.output<typeof upstreamSchema>, store: TicketStore,
@@ -36,10 +46,7 @@ export async function recheckUpstream(sources: z.output<typeof upstreamSchema>, 
   for (const source of sources) {
     const ticket = store.getTicket(source.ticketId)
     if (!ticket || ticket.baseCommit !== source.baseCommit) throw new SnapshotError('base_mismatch')
-    const { tree, files, valid } = await taskTree(manager, ticket, signal)
-    if (!valid || tree.fingerprint !== source.fingerprint || !isDeepStrictEqual(tree, recordedTree(store, source.ticketId))) {
-      throw new SnapshotError('unsafe_or_changed_tree')
-    }
+    const files = await capturedDelta(manager, ticket, signal, () => recordedTree(store, source.ticketId), source)
     for (const [path, file] of files) changes.set(path, file)
   }
   return changes
@@ -185,8 +192,7 @@ export async function compose(team: StaticTeam, result: Composition, store: Tick
         if (!isDeepStrictEqual(task.attempts.at(-1)!.upstream, sources)) throw new SnapshotError('base_mismatch')
         await verifyBase(team.repo, root, base.entries, overlay(deltas, parents), recorded.baseCommit, signal)
       }
-      const { tree, files, valid } = await taskTree(manager, ticket, signal)
-      if (!valid || !isDeepStrictEqual(tree, recorded)) throw new SnapshotError('unsafe_or_changed_tree')
+      const files = await capturedDelta(manager, ticket, signal, () => recorded)
       for (const [path, file] of files) {
         bytes += file?.data.length ?? 0
         if (bytes > maxSnapshotBytes || redact(path) !== path ||

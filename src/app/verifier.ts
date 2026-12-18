@@ -5,7 +5,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { isSharedConfig } from '../worktree/path-leases.ts'
 import { testPath } from './anti-cheat.ts'
 import { compactContext } from './context.ts'
-import type { FleetRuntime } from './runtime.ts'
+import type { Evidence } from './evidence.ts'
 import { agentIdentity, type ModelIdentity } from './model-identity.ts'
 import { verdictSchema } from './review.ts'
 import { service } from './service.ts'
@@ -50,10 +50,8 @@ export function scopeTier(files: string[]): ScopeTier {
   return tiers.size === 1 ? [...tiers][0] : 'mixed'
 }
 
-type Evidence = Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }>
-
 // Whitelist decision evidence. In particular, report artifacts may contain duplicate diff stats and local paths.
-export function verifierPayload(evidence: Evidence) {
+export function verifierPayload(evidence: Omit<Evidence, 'patchDigest'>) {
   const { ticketId, generation, runId, reportId, head, baseCommit, evidenceDigest, builder, brief, context,
     files, patch, truncated, scope, gate0, integrityMismatch, unverifiedCommands, antiCheat, checksSummary,
     acceptanceChecks, hostVerifiedTests, report, tests, audit, snapshotVersion } = evidence

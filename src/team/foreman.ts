@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
-import { compareModels, modelIdentity } from '../app/model-identity.ts'
-import type { FleetRuntime } from '../app/runtime.ts'
+import type { Evidence } from '../app/evidence.ts'
 import type { Scheduler } from '../app/scheduler.ts'
-import { verifierPrefix } from '../app/verifier.ts'
 import type { DeploymentConfig } from '../deployment.ts'
+import { knownUsage } from '../store/cost.ts'
 import { frozenExpiry, type TeamBinding, type Ticket, type TicketStore } from '../store/db.ts'
 import { pathsConflict } from '../worktree/path-leases.ts'
 import { approvedPlan } from './approval.ts'
@@ -13,11 +11,8 @@ import { acceptanceFor, bindingFor, TeamCoordinator, ticketState } from './coord
 import { beginIntegration, integrate, removeSnapshot, snapshotPath, type Integration } from './integration.ts'
 import { readTeam } from './ledger.ts'
 import { pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
-import { knownUsage } from './report.ts'
-import { isStatic, isTerminal, type Attempt, type StaticTask, type StaticTeam, type Team } from './state.ts'
-
-type Evidence = Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }> & { patchDigest: string }
-type Proofs = Map<string, Evidence | undefined>
+import { isStatic, isTerminal, type StaticTask, type StaticTeam, type Team } from './state.ts'
+import { teamGate, type Proofs } from './verification.ts'
 
 interface Host {
   evidence(ticket: Ticket, signal: AbortSignal): Promise<Evidence | undefined>
@@ -365,58 +360,6 @@ export class Foreman extends TeamCoordinator {
     return proofs
   }
 
-  private gate(team: StaticTeam, ticket: Ticket, attempt: Attempt, proofs: Proofs) {
-    const policy = team.verificationPolicy
-    if (!policy?.requireGate0 && !policy?.requireVerifier) return {}
-    const { id, generation, currentRunId: runId } = ticket
-    if (!runId || ticket.state !== 'ready') return { failure: 'missing_evidence' }
-    if (policy.requireVerifier && this.store.teamAudit(id, 'team_verifier_failed', generation)) {
-      return { failure: 'verifier_failed' }
-    }
-    const view = this.store.latestReportView(id)!
-    if (attempt.reportId && attempt.reportId !== view.reportId) return { failure: 'stale_report' }
-    attempt.reportId = view.reportId
-    if (!proofs.has(runId)) {
-      const verifier = policy.requireVerifier && (!policy.requireGate0 || attempt.gate0Passed)
-      return { wait: verifier ? 'verifier' as const : 'gate0' as const }
-    }
-    const evidence = proofs.get(runId)
-    if (!evidence || evidence.ticketId !== id || evidence.runId !== runId || evidence.generation !== generation ||
-        evidence.reportId !== view.reportId || evidence.baseCommit !== ticket.baseCommit ||
-        this.store.teamAudit(id, 'team_evidence', generation) !== evidence.evidenceDigest) return { failure: 'stale_evidence' }
-    attempt.evidenceDigest = evidence.evidenceDigest
-    if (evidence.scope.violations.length) return { failure: 'scope_violation' }
-    if (evidence.antiCheat.status === 'blocked') return { failure: 'anti_cheat_blocked' }
-    if (evidence.integrityMismatch) return { failure: 'integrity_mismatch' }
-    const { gate0, hostVerifiedTests, checksSummary, acceptanceChecks } = evidence
-    const commands = [...new Set(ticket.context?.commands?.map(c => c.replace(/ +/g, ' ')))]
-    attempt.gate0Passed = gate0.status === 'passed' && gate0.executed > 0 && gate0.executed === commands.length &&
-      hostVerifiedTests.length === commands.length && hostVerifiedTests.every((t, i) =>
-        t.command === commands[i] && t.status === 'completed' && t.exitCode === 0 && !!t.outputHash)
-    if ((policy.requireGate0 || ticket.context?.commands?.length) && !attempt.gate0Passed) return { failure: 'gate0_failed' }
-    if (checksSummary.failed || checksSummary.rejected || checksSummary.passed !== acceptanceChecks.length ||
-        acceptanceChecks.some(c => c.status !== 'passed' || !c.outputHash)) return { failure: 'check_failed' }
-    if (!policy.requireVerifier) return {}
-    if (!this.store.latestReview(id, runId)) return { wait: 'verifier' as const }
-    const review = this.store.teamReview(id, runId)
-    if (!review?.reviewer?.startsWith(verifierPrefix) || review.generation !== generation || review.reportId !== view.reportId ||
-        review.evidenceDigest !== evidence.evidenceDigest || review.patchDigest !== evidence.patchDigest ||
-        review.baseCommit !== evidence.baseCommit || review.head !== evidence.head) return { failure: 'unbound_review' }
-    attempt.reviewRequestId = review.requestId
-    attempt.reviewVerdict = review.verdict
-    attempt.productionAccepted = false
-    const verifier = modelIdentity(review.models?.verifier?.provider, review.model)
-    const models = compareModels(evidence.builder, verifier)
-    if (!models.crossFamily || !isDeepStrictEqual(models, review.models) || review.degraded) return { failure: 'review_identity' }
-    if (review.verdict === 'passed' && review.productionAccepted) {
-      attempt.productionAccepted = true
-      return {}
-    }
-    if (review.verdict === 'changes_requested' && review.requested &&
-        generation <= Math.min(policy.maxReworks, this.config.review.maxReworks)) return { rework: true }
-    return { failure: review.verdict === 'passed' ? 'review_not_accepted' : review.verdict }
-  }
-
   // Settle every known run before deciding on success, integration or another reservation.
   private budget(team: StaticTeam, write: boolean) {
     let total = 0
@@ -507,7 +450,7 @@ export class Foreman extends TeamCoordinator {
         attempt.generation ??= run.generation
       }
       if (!state) continue
-      const gate = state === 'succeeded' && !budget ? this.gate(team, ticket, attempt, proofs) : {}
+      const gate = state === 'succeeded' && !budget ? teamGate(this.store, this.config.review.maxReworks, team, ticket, attempt, proofs) : {}
       if (gate.wait) {
         task.state = attempt.state = 'waiting'
         task.waitReason = gate.wait
