@@ -120,11 +120,11 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
 - 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
-### 插件精简 P1（进行中：P1-A、P1-B 已完成 2026-12-17）
+### 插件精简 P1（已完成 2026-12-18）
 
 - **P1-A 已完成**：删除 L3 专用 DSH 会话 Reviewer（`src/app/reviewer.ts`）并折叠为 Judge 可选无工具第二模型路由；移除根目录六个重复 shim/类型并收敛到 `src/contracts.ts`/`src/app/requests.ts`，解除 tools/HTTP 相互依赖并统一 128 KiB 等请求边界校验；全仓 `pnpm check` 1135 passed / 4 skipped。
 - **P1-B 已完成（提交 `375e57d`）**：团队状态 SQLite schema v15 单存储/单事务；审批回执/建队/工单/尝试绑定原子提交；移除文件 `ledger.json` 主写、`.writer.lock`、`bindings.json` 双写与 v1 写入 API；旧 v1/v2 只读导入/fail-closed 隔离，普通单票队列不受损；M5 冻结 hash 与历史结果不变；1148 passed / 4 skipped。
-- **P1-C 后续**：统一证据/范围/反作弊/用量下限重复逻辑，拆分 `runtime.ts`/`scheduler.ts`/`db.ts`。
+- **P1-C 已完成（提交 `7382e44`）**：统一单票/团队证据绑定、取证/范围/反作弊与用量下限重复逻辑；`db.ts`/`runtime.ts`/`scheduler.ts` 拆分为领域模块并保持单连接事务和公开 API；1152 passed / 4 skipped。
 
 ### 插件精简 P0（已完成，2026-12-17，提交 `6fdbf5f`）
 

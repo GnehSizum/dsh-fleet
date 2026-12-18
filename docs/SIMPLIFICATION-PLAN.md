@@ -18,11 +18,11 @@
 - 冻结新核心功能，清理文档口径/兼容基线（README、VERIFIER、示例配置、CHANGELOG 与工具数量/状态口径）；M5 冻结协议 hash 和历史结果保持不变。
 - 合并后 `pnpm check` 1127 passed，4 skipped。
 
-## P1（进行中）：收敛存储与重复逻辑
+## P1（已完成 2026-12-18）：收敛存储与重复逻辑
 
 - **P1-A（已完成 2026-12-17，提交 `24ae95b`）**：删除 `src/app/reviewer.ts` 的 L3 专用 DSH 会话 glue（fleet-reviewer 会话、review dir、archive/restrict/消息流解析），L3 升级复核折叠进 Judge 的无工具单轮第二模型路由（默认继承 L2，可独立覆盖；保留取消/超时/不可用/无效响应/过期 revision 拒绝与审计）；删除根目录六个重复 shim/类型（`judge-settings`/`model-settings`/`prompt-settings`/`quota`/`health`/`ticket-input`），收敛到 `src/contracts.ts` 与 `src/app/requests.ts`；解除 tools 与 HTTP 相互依赖并统一请求边界校验。最终 `pnpm check` 1135 passed / 4 skipped，M5 冻结 hash 不变。
 - **P1-B（已完成 2026-12-17，提交 `375e57d`）**：团队状态迁入 SQLite schema v15 单库事务；审批回执/建队/工单与尝试绑定原子提交，提交后才发布 changes；移除 `ledger.json` 主写、`.writer.lock`、`bindings.json` 双写与 v1 命令式写入 API；旧 v1/v2 `ledger.json` 只读导入（损坏/绑定冲突/残留锁隔离且不阻断普通单票恢复）；`src/team/legacy.ts` 提供只读迁移；M5 评测审计改读 SQLite，冻结协议 hash `48ebb050...` 与历史结果不变。最终 `pnpm check` 1148 passed / 4 skipped。
-- **P1-C（后续）**：统一单票/团队证据绑定、范围/反作弊、用量下限等重复逻辑；拆分 `runtime.ts`/`scheduler.ts`/`db.ts` 但保持事务边界。
+- **P1-C（已完成 2026-12-18，提交 `7382e44`）**：统一单票/团队证据绑定、双遍取证、范围/反作弊判定与用量下限/迟到用量等重复逻辑（团队专属审批/门禁保留在 team 层）；`db.ts`、`runtime.ts`、`scheduler.ts` 分别拆分至约 352/551/455 行（store/app 领域模块），保持同一 SQLite 连接与事务边界、公开接口及行为不变；新增事务回滚/提交后通知/用量与续跑测试；全仓 `pnpm check` 1152 passed / 4 skipped，M5 冻结 hash 与历史结果不变。
 
 ## P2：控制台瘦身与宿主关注点归位
 
