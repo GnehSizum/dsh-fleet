@@ -24,10 +24,10 @@
 - **P1-B（已完成 2026-12-17，提交 `375e57d`）**：团队状态迁入 SQLite schema v15 单库事务；审批回执/建队/工单与尝试绑定原子提交，提交后才发布 changes；移除 `ledger.json` 主写、`.writer.lock`、`bindings.json` 双写与 v1 命令式写入 API；旧 v1/v2 `ledger.json` 只读导入（损坏/绑定冲突/残留锁隔离且不阻断普通单票恢复）；`src/team/legacy.ts` 提供只读迁移；M5 评测审计改读 SQLite，冻结协议 hash `48ebb050...` 与历史结果不变。最终 `pnpm check` 1148 passed / 4 skipped。
 - **P1-C（已完成 2026-12-18，提交 `7382e44`）**：统一单票/团队证据绑定、双遍取证、范围/反作弊判定与用量下限/迟到用量等重复逻辑（团队专属审批/门禁保留在 team 层）；`db.ts`、`runtime.ts`、`scheduler.ts` 分别拆分至约 352/551/455 行（store/app 领域模块），保持同一 SQLite 连接与事务边界、公开接口及行为不变；新增事务回滚/提交后通知/用量与续跑测试；全仓 `pnpm check` 1152 passed / 4 skipped，M5 冻结 hash 与历史结果不变。
 
-## P2（进行中：P2-A 已完成 2026-12-18）：控制台瘦身与宿主关注点归位
+## P2（已完成 2026-12-18）：控制台瘦身与宿主关注点归位
 
 - **P2-A（已完成 2026-12-18，提交 `9127403`）**：三套工单视图收敛为统一收件箱 + 会话顶栏计数入口（复用主面板按会话筛选）；移除右侧栏重复详情/`FleetCluster`/`SessionCluster`、`conversation-tabs.ts` 宿主 DOM MutationObserver 补丁、`external-runs.ts` 与 `/fleet/api/external`、侧栏额度 footer，以及主 UI 中的模型目录/Prompt/Judge/会话模型高级编辑器（服务端 HTTP/配置暂保留以兼容，P2-B 再对接宿主 API/可选 console）；保留报告/diff/审查、blocked 回答、取消/重试/recheck、健康、暂停/并发控制；客户端 5,186 → 2,698 行（-48%），`pnpm check` 1123 passed / 4 skipped，隔离 Web 验证通过。
-- **P2-B（下一步）**：确认 DSH 宿主额度/模型目录/非 PTC worker 等 API 后，迁移/下线 `quota.ts`、`model-catalog.ts`、`model-settings.ts`、`prompt-settings.ts`、`judge-settings.ts` 相关宿主关注点与 HTTP API，或提供独立可选 `fleet-console`，保持无 Web/旧配置兼容。
+- **P2-B（已完成 2026-12-18，提交 `be37330`）**：核对 DSH 0.3.0-rc.3 宿主类型后，移除插件自持额度探测、凭据读取与额度 HTTP API（保留可选额度适配接口，缺失时告警并继续派工）；删除模型目录 CLI 探测、模型/会话模型/Prompt/Judge 动态设置 API 与 `runtime-settings`/`model-catalog`/`prompt-settings`/`judge-settings` 等（旧 DB 表/旧覆盖保留并忽略/告警）；模型按 ticket/部署配置解析，Judge L2/L3 直接使用部署配置并保留过期拒绝与审计；无 Web 宿主与旧配置兼容；净减约 2,255 行；`pnpm check` 1056 passed / 4 skipped，M5 冻结 hash 与历史结果不变。
 
 ## P3：模块化与仓库解耦
 
