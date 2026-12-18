@@ -5,6 +5,8 @@ import type { DeploymentConfig } from '../deployment.ts'
 import { frozenExpiry, type ExecutionRun, type PathLease, type Ticket, type TicketStore } from '../store/db.ts'
 import { WorktreeManager } from '../worktree/manager.ts'
 import { pathLeaseScopes, repositoryRoot } from '../worktree/path-leases.ts'
+import { readTeam } from './ledger.ts'
+import { importLegacy } from './legacy.ts'
 import { knownUsage } from './report.ts'
 import { TeamService } from './service.ts'
 import { pathsUnchanged, type PlannedTask } from './plan.ts'
@@ -59,10 +61,11 @@ export function acceptanceFor(attempt: Attempt) {
 }
 
 export class TeamCoordinator extends TeamService {
+  readonly quarantined = new Set<string>()
   protected readonly worktrees: WorktreeManager
 
-  constructor(config: DeploymentConfig, protected readonly store: TicketStore, protected readonly scheduler: Scheduler) {
-    super(config)
+  constructor(config: DeploymentConfig, store: TicketStore, protected readonly scheduler: Scheduler) {
+    super(config, store)
     this.worktrees = new WorktreeManager(config.stateDir, config.baseRef)
   }
 
@@ -70,9 +73,18 @@ export class TeamCoordinator extends TeamService {
     return attempt.ticketId ?? (attempt.runId ? this.store.getRun(attempt.runId)?.ticketId : undefined)
   }
 
+  // Check session ownership against the same read snapshot as the report and costs.
+  scoped<T>(teamId: string, session: string, project: (team: Team) => T) {
+    return this.store.teamTransaction(db => {
+      const team = readTeam(db, teamId)?.team
+      if (!team || !this.inScope(team, session)) return { status: 404, code: 'team_not_found' }
+      return project(team)
+    }, 'read')
+  }
+
   // Old v1 snapshots had no owner. Require positive proof from all bound tickets
   // even when the caller only asks about one task.
-  inScope(team: Team, session: string) {
+  private inScope(team: Team, session: string) {
     if (!session || (team.initiatorSession && team.initiatorSession !== session)) return false
     let owned = team.initiatorSession === session
     for (const task of team.tasks) {
@@ -91,7 +103,7 @@ export class TeamCoordinator extends TeamService {
     const entry = { action, tickets, taskKey, reason: redact(reason).trim() || action, actor: redact(actor), at: Date.now() }
     team.audit ??= []
     team.audit.push(entry)
-    for (const id of tickets) this.store.appendAudit(id, actor, action, JSON.stringify({ teamId: team.teamId, ...entry }))
+    for (const id of tickets) this.ticketAudit(team, id, actor, action, JSON.stringify({ teamId: team.teamId, ...entry }))
   }
 
   protected inspect(team: Team, task: Task, attempt: Attempt): Binding | 'orphan' | 'binding_mismatch' | 'lease_mismatch' {
@@ -259,20 +271,10 @@ export class TeamCoordinator extends TeamService {
   protected afterReconcile?(team: Team): Promise<void>
   protected cancelIntegration?(team: StaticTeam): Promise<void>
 
-  async quarantine(stage: 'reconcile' | 'resume', onError: (error: unknown) => void) {
-    const ids = new Set<string>()
+  async quarantine(stage: 'reconcile' | 'resume', onError: (error: unknown) => void, only?: Set<string>) {
     const leases = new Set(this.store.listPathLeases().map(row => row.ticketId))
-    for (const { ticketId, runId } of await this.recoveryExclusions().catch(error => {
-      onError(error)
-      return []
-    })) {
-      if (ticketId) ids.add(ticketId)
-      const owner = runId && this.store.getRun(runId)?.ticketId
-      if (owner) ids.add(owner)
-    }
-    // Inspect individual markers without parsing the failed dispatch history.
+    const affected = this.store.listTickets().filter(ticket => only ? only.has(ticket.id) : this.store.isTeamTicket(ticket.id))
     // Fence the whole set before attempting any per-ticket audit writes.
-    const affected = this.store.listTickets().filter(ticket => ids.has(ticket.id) || this.store.teamBinding(ticket.id) !== undefined)
     for (const ticket of affected) this.scheduler.freeze(ticket.id)
     for (const ticket of affected) {
       const { id, state } = ticket
@@ -292,52 +294,49 @@ export class TeamCoordinator extends TeamService {
   }
 
   async reconcile(signal: AbortSignal) {
-    const snapshots = await this.listTeams()
-    // SQLite can be ahead of a restored ledger. A missing reservation must
-    // never turn an already dispatched task back into fresh work.
-    const owners = new Map<string, string>()
-    for (const team of snapshots.filter(isStatic)) {
-      const { teamId, planDigest, approval } = team
-      if ('approvalId' in approval && this.store.getSetting('team.approval.' + approval.approvalId) !==
-          JSON.stringify({ teamId, planDigest, approval })) throw new Error('Missing team approval receipt')
-      for (const task of team.tasks) {
-        for (const attempt of task.attempts) {
-          if (attempt.ticketId) owners.set(attempt.requestId, JSON.stringify([team.teamId, task.taskKey, attempt.ticketId]))
+    importLegacy(this.store, this.stateDir)
+    const blocked = new Set<string>()
+    const complete = this.store.teamTransaction(db => {
+      for (const row of db.prepare('SELECT team_id FROM team_imports WHERE error IS NOT NULL').all()) {
+        this.quarantined.add(String(row.team_id))
+      }
+      if (this.quarantined.size) {
+        for (const row of db.prepare(`SELECT ticket_id FROM team_denied UNION
+          SELECT runs.ticket_id FROM runs JOIN team_denied USING (run_id) WHERE runs.run_id IS NOT NULL UNION
+          SELECT ticket_id FROM team_attempts JOIN team_imports USING (team_id) WHERE error IS NOT NULL`).all()) {
+          if (row.ticket_id) blocked.add(String(row.ticket_id))
         }
       }
-    }
-    for (const { ticketId, detail } of this.store.teamDispatches()) {
-      const { teamId, taskKey, requestId } = JSON.parse(detail)
-      if (owners.get(requestId) !== JSON.stringify([teamId, taskKey, ticketId])) {
-        this.scheduler.freeze(ticketId)
-        const ticket = this.store.getTicket(ticketId)
-        if (ticket) this.store.freezePathLeases(ticketId, [scopes(ticket.repo, ticket.context?.ownedPaths)])
-        throw new Error('Missing team dispatch reservation')
+      // A restored legacy snapshot must account for every existing dispatch.
+      const owner = db.prepare(`SELECT 1 FROM team_attempts WHERE request_id = ? AND team_id = ?
+        AND task_key = ? AND ticket_id = ?`)
+      for (const { ticketId, detail } of this.store.teamDispatches()) {
+        const { teamId, taskKey, requestId } = JSON.parse(detail)
+        if (this.quarantined.has(teamId)) blocked.add(ticketId)
+        else if (!owner.get(requestId, teamId, taskKey, ticketId)) {
+          this.scheduler.freeze(ticketId)
+          const ticket = this.store.getTicket(ticketId)
+          if (ticket) this.store.freezePathLeases(ticketId, [scopes(ticket.repo, ticket.context?.ownedPaths)])
+          return false
+        }
       }
-    }
-    const teams = snapshots.filter(team => !isTerminal(team.state))
-    const claims = new Map<string, number>()
+      return true
+    })
+    if (!complete) throw new Error('Missing team dispatch reservation')
+    if (blocked.size) await this.quarantine('reconcile', error => { throw error }, blocked)
+    const teams = (await this.listTeams()).filter(team => !isTerminal(team.state))
     const held = new Set(this.store.listPathLeases().map(row => row.runId))
-    for (const team of teams) {
-      for (const task of team.tasks) {
-        const attempt = active(task)
-        const id = attempt && this.ticketId(attempt)
-        if (id) claims.set(id, (claims.get(id) ?? 0) + 1)
-      }
-    }
     // A finished sibling can still own a residual lease. Never infer its
     // ownership from ticketId alone after another generation has started.
     const pending = (task: Task) => active(task) ?? task.attempts.find(a => a.runId && held.has(a.runId))
     for (const snapshot of teams) {
       if (!snapshot.tasks.some(pending)) continue
-      await this.update(snapshot.teamId, async team => {
+      await this.coordinate(snapshot.teamId, async team => {
         for (const task of team.tasks) {
           signal.throwIfAborted()
           const attempt = pending(task)
           if (!attempt) continue
-          const id = this.ticketId(attempt)
-          if (id && (claims.get(id) ?? 0) > 1) this.freeze(team, task, attempt, 'duplicate_binding')
-          else await this.reconcileTask(team, task, attempt, signal)
+          await this.reconcileTask(team, task, attempt, signal)
         }
         await this.afterReconcile?.(team)
       })
@@ -400,7 +399,7 @@ export class TeamCoordinator extends TeamService {
   async cancelTeam(teamId: string, reason: string, session: string) {
     const snapshot = await this.getTeam(teamId)
     if (!snapshot || !this.inScope(snapshot, session)) return { status: 404 }
-    const team = await this.update(teamId, async team => {
+    const team = await this.coordinate(teamId, async team => {
       if (!this.inScope(team, session)) return
       if (isTerminal(team.state) || (isStatic(team) && team.audit?.some(a => a.action === 'team_cancel'))) return team
       const tickets = new Set<string>()
@@ -430,9 +429,11 @@ export class TeamCoordinator extends TeamService {
       const attempt = active(task)
       return attempt && this.ticketId(attempt) === ticketId
     }
-    for (const snapshot of await this.listTeams()) {
-      if (!snapshot.tasks.some(matches)) continue
-      await this.update(snapshot.teamId, async team => {
+    const owner = this.store.teamTransaction(db => db.prepare(
+      'SELECT team_id FROM team_attempts WHERE ticket_id = ? LIMIT 1').get(ticketId), 'read')
+    if (owner && !this.quarantined.has(String(owner.team_id))) {
+      await this.coordinate(String(owner.team_id), async team => {
+        if (!team.tasks.some(matches)) return
         for (const task of team.tasks) {
           if (!matches(task) || task.frozenReason) continue
           const attempt = active(task)!

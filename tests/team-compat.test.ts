@@ -4,6 +4,7 @@ import { readdir, rm } from 'node:fs/promises'
 import { expect, it, vi } from 'vitest'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { Config } from '../src/deployment.ts'
+import { TicketStore } from '../src/store/db.ts'
 import { TeamService } from '../src/team/service.ts'
 import { tempDir } from './support.ts'
 
@@ -12,7 +13,10 @@ it('parses legacy profiles and limits team concurrency independently of the tick
   const legacy = Config({ stateDir, maxConcurrent: 6, schedule: { repoConcurrency: 3 } })
   expect(legacy.team).toEqual({ enabled: false, maxConcurrency: 2 })
   expect(legacy).toMatchObject({ maxConcurrent: 6, schedule: { repoConcurrency: 3 } })
-  expect(() => new TeamService(legacy)).toThrow(/disabled/)
+  const store = new TicketStore(':memory:')
+  try {
+    expect(() => new TeamService(legacy, store)).toThrow(/disabled/)
+  } finally { store.close() }
   expect(Config({ stateDir, team: { enabled: true } }).team).toEqual({ enabled: true, maxConcurrency: 2 })
   expect(Config({ stateDir, team: { maxConcurrency: 1 } }).team.enabled).toBe(false)
   for (const maxConcurrency of [0, 1.5, 3]) expect(() => Config({ stateDir, team: { maxConcurrency } })).toThrow()

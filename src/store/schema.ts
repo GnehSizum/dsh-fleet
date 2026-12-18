@@ -241,10 +241,60 @@ function addCostEvents(db: DatabaseSync): void {
   )`)
 }
 
+function addTeams(db: DatabaseSync): void {
+  // SQLite maintains lookup keys from the validated document. An index
+  // constraint failure aborts the entire snapshot change.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS teams (
+      team_id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+      payload TEXT NOT NULL CHECK (json_valid(payload) AND payload ->> '$.teamId' IS team_id),
+      approval_id TEXT GENERATED ALWAYS AS (payload ->> '$.approval.approvalId') UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS team_tasks (
+      team_id TEXT NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
+      task_key TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY (team_id, task_key)
+    );
+    CREATE TABLE IF NOT EXISTS team_attempts (
+      request_id TEXT PRIMARY KEY NOT NULL, team_id TEXT NOT NULL, task_key TEXT NOT NULL,
+      position INTEGER NOT NULL, ticket_id TEXT, generation INTEGER NOT NULL, run_id TEXT UNIQUE,
+      FOREIGN KEY (team_id, task_key) REFERENCES team_tasks(team_id, task_key) ON DELETE CASCADE,
+      UNIQUE (team_id, task_key, position), UNIQUE (ticket_id, generation)
+    );
+    CREATE TABLE IF NOT EXISTS team_imports (
+      team_id TEXT PRIMARY KEY NOT NULL, digest TEXT, recorded_at INTEGER NOT NULL, error TEXT,
+      denied TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(denied))
+    );
+    CREATE INDEX IF NOT EXISTS team_import_errors ON team_imports (team_id) WHERE error IS NOT NULL;
+    CREATE VIEW IF NOT EXISTS team_denied AS
+      SELECT i.team_id, b.value ->> '$.ticketId' AS ticket_id, b.value ->> '$.runId' AS run_id
+      FROM team_imports i, json_each(i.denied) b WHERE i.error IS NOT NULL;
+  `)
+  for (const event of ['INSERT', 'UPDATE']) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS teams_index_${event} AFTER ${event} ON teams BEGIN
+      DELETE FROM team_tasks WHERE team_id = NEW.team_id;
+      INSERT INTO team_tasks SELECT NEW.team_id, value ->> '$.taskKey', key
+        FROM json_each(NEW.payload, '$.tasks');
+      INSERT INTO team_attempts
+        SELECT a.value ->> '$.requestId', NEW.team_id, t.value ->> '$.taskKey', a.key,
+          coalesce(a.value ->> '$.ticketId', r.ticket_id), coalesce(a.value ->> '$.generation', r.generation, 1),
+          a.value ->> '$.runId'
+        FROM json_each(NEW.payload, '$.tasks') t, json_each(t.value, '$.attempts') a
+        LEFT JOIN runs r ON r.run_id = a.value ->> '$.runId';
+      SELECT RAISE(ABORT, 'Conflicting team run binding') WHERE EXISTS (
+        SELECT 1 FROM team_attempts a JOIN runs r USING (run_id)
+        WHERE a.team_id = NEW.team_id AND a.ticket_id <> r.ticket_id);
+      -- A rework can reuse a ticket only within its original logical task.
+      SELECT RAISE(ABORT, 'Conflicting team ticket binding') WHERE EXISTS (
+        SELECT 1 FROM team_attempts a JOIN team_attempts b USING (ticket_id)
+        WHERE a.team_id = NEW.team_id AND (a.team_id <> b.team_id OR a.task_key <> b.task_key));
+    END`)
+  }
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
   addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
-  addPathLeases, addReviewModels, addCostEvents,
+  addPathLeases, addReviewModels, addCostEvents, addTeams,
 ]
 
 function version(db: DatabaseSync): number {

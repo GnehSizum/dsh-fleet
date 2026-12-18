@@ -267,6 +267,7 @@ export class FleetRuntime {
         repo, kind: task.executor, title: task.title, brief: task.brief, context: task.context,
         mode: task.mode, model: task.model ?? undefined, effort: task.effort,
       }, session, binding),
+      dispatched: ({ id, kind, mode, attempts }) => this.recordTrace(id, { event: 'delegate', kind, mode, attempt: attempts }),
       evidence: async (ticket, signal) => {
         // Reconstruct the exact public evidence from host caches. Never run tests or a model here.
         const current = await this.collectEvidence(ticket, signal)
@@ -423,7 +424,7 @@ export class FleetRuntime {
         child.effect(() => () => this.dsHost.setAgentPresets(undefined))
       })
     }
-    const ordinary = (ticket: Ticket) => !this.scheduler.isFrozen(ticket.id) && this.store.teamBinding(ticket.id) === undefined
+    const ordinary = (ticket: Ticket) => !this.scheduler.isFrozen(ticket.id) && !this.store.isTeamTicket(ticket.id)
     const cleanWorkers = () => {
       if (cleanup.signal.aborted) return
       void this.dsHost.cleanupLegacy(this.store.listTickets({ kind: 'ds' }).filter(ordinary), cleanup.signal).catch((error) => {
@@ -508,7 +509,7 @@ export class FleetRuntime {
   async startTeam(input: PlanInput, signal: AbortSignal, session: string) {
     await this.recovery
     signal.throwIfAborted()
-    if (!this.teams?.available || this.cleanup.signal.aborted) return { status: 409, code: 'team_unavailable' }
+    if (!this.teams?.available || this.teams.quarantined.has(input.teamId) || this.cleanup.signal.aborted) return { status: 409, code: 'team_unavailable' }
     try {
       return { status: 200, ...await this.teams.start(input, session) }
     } catch (error) {
@@ -534,7 +535,7 @@ export class FleetRuntime {
       writeScope: this.scheduler.writeScope(kind, mode), initiatorSession,
       policyRevision: this.store.getVersionedSetting(judgeKey).revision,
     }, note, binding)
-    this.recordTrace(id, { event: 'delegate', kind, mode, attempt: ticket.attempts })
+    if (!binding) this.recordTrace(id, { event: 'delegate', kind, mode, attempt: ticket.attempts })
     if (kind === 'agy' && effort) {
       this.recordTrace(id, { event: 'warning', message: 'effort ignored for agy', kind, attempt: ticket.attempts })
     }
@@ -1309,27 +1310,21 @@ export class FleetRuntime {
         }
       })
     }
-    if (teams.recoveryFailure) return { status: 409, code: 'team_unavailable' }
-    return waitForChange(teams.changes, teamId!, timeoutMs, lifetime, async () => {
-      const team = await teams.getTeam(teamId!)
-      lifetime.throwIfAborted()
-      if (!team || !teams.inScope(team, session)) return { status: 404, code: 'team_not_found' }
-      return teamSnapshot(team, taskKey)
-    })
+    if (teams.recoveryFailure || teams.quarantined.has(teamId!)) return { status: 409, code: 'team_unavailable' }
+    return waitForChange(teams.changes, teamId!, timeoutMs, lifetime,
+      () => teams.scoped(teamId!, session, team => teamSnapshot(team, taskKey)))
   }
 
   async teamReport(teamId: string, session: string) {
     if (!this.teams || !session) return { status: 403 }
-    if (this.teams.recoveryFailure) return { status: 409, code: 'team_unavailable' }
-    const team = await this.teams.getTeam(teamId)
-    if (!team || !this.teams.inScope(team, session)) return { status: 404, code: 'team_not_found' }
-    return teamReport(team, this.store)
+    if (this.teams.recoveryFailure || this.teams.quarantined.has(teamId)) return { status: 409, code: 'team_unavailable' }
+    return this.teams.scoped(teamId, session, team => teamReport(team, this.store))
   }
 
   async cancelTeam(teamId: string, reason: string, session: string) {
     if (!this.teams) return { status: 403 }
     await this.recovery
-    if (!this.teams.available) return { status: 409, code: 'team_unavailable' }
+    if (!this.teams.available || this.teams.quarantined.has(teamId)) return { status: 409, code: 'team_unavailable' }
     return this.teams.cancelTeam(teamId, reason, session)
   }
 

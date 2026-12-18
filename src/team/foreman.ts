@@ -11,6 +11,7 @@ import { approvedPlan } from './approval.ts'
 import { prepareBaseline } from './composition.ts'
 import { acceptanceFor, bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
 import { beginIntegration, integrate, removeSnapshot, snapshotPath, type Integration } from './integration.ts'
+import { readTeam } from './ledger.ts'
 import { pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
 import { knownUsage } from './report.ts'
 import { isStatic, isTerminal, type Attempt, type StaticTask, type StaticTeam, type Team } from './state.ts'
@@ -22,6 +23,7 @@ interface Host {
   evidence(ticket: Ticket, signal: AbortSignal): Promise<Evidence | undefined>
   resolve(task: RequestedTask, session: string): Pick<PlannedTask, 'model' | 'effort'>
   create(ticketId: string, task: PlannedTask, repo: string, session: string, binding: TeamBinding): Ticket
+  dispatched(ticket: Ticket): void
   error(error: unknown): void
 }
 
@@ -60,18 +62,10 @@ export class Foreman extends TeamCoordinator {
     }
     const { teamId, planDigest, approval, baseCommit } = plan
     const now = Date.now()
-    const team = await this.create({
+    const team = this.create({
       ...plan, schemaVersion: 2, createdAt: now, updatedAt: now, state: 'queued',
       tasks: plan.tasks.map(task => ({ ...task, state: 'queued', attempts: [] })),
       audit: [{ action: 'team_approved', approval, baseCommit, actor: approval.approvedBy, reason: approval.reason, at: now, planDigest, tickets: [] }],
-    }, () => {
-      // Burn the approval before publication. A crash can require reapproval,
-      // but even a lost ledger must not permit a second start.
-      const receipt = { teamId, planDigest, approval }
-      const claim = this.store.updateVersionedSetting('team.approval.' + approval.approvalId, before => before === undefined
-        ? { value: JSON.stringify(receipt), actor: approval.approvedBy, action: 'team_approved', before: null, after: receipt }
-        : undefined)
-      if (!claim) throw new Error('Replayed approval')
     })
     this.watch(team)
     return { teamId, planDigest }
@@ -84,7 +78,7 @@ export class Foreman extends TeamCoordinator {
       if (isStatic(team) && team.integrationResult?.status === 'running') {
         // The process may have exited after executing any subset of the checks.
         // An outstanding claim is never permission to replay it.
-        await this.update(team.teamId, async current => {
+        await this.coordinate(team.teamId, async current => {
           if (!isStatic(current) || current.integrationResult?.status !== 'running') return
           const result = current.integrationResult
           result.reason = 'interrupted'
@@ -171,7 +165,7 @@ export class Foreman extends TeamCoordinator {
       const requestId = randomUUID()
       // Git inspection never holds the ledger writer or starts a verifier.
       const proofs = await this.proofs(watch.team)
-      const { team, ticket, claim, candidate } = await this.update(watch.team.teamId, async team => {
+      const { team, ticket, claim, candidate } = await this.update(watch.team.teamId, team => {
         if (!isStatic(team) || team.planDigest !== watch.team.planDigest ||
             watch.team.tasks.some((task, index) => task.attempts.some((a, i) =>
               a.requestId !== team.tasks[index].attempts[i]?.requestId))) {
@@ -180,13 +174,13 @@ export class Foreman extends TeamCoordinator {
         if (isTerminal(team.state) || team.integrationResult || this.closed) return { team }
         const fault = this.observe(team, true, proofs)
         if (fault) {
-          await this.halt(team, fault)
+          this.recordStop(team, fault)
           return { team }
         }
         if (team.integration?.checks.length && team.tasks.every(t => t.state === 'succeeded')) {
           const tickets = team.tasks.map(t => t.attempts.at(-1)!.ticketId!)
           if (tickets.some(id => this.store.teamAudit(id, 'integration_started'))) {
-            await this.halt(team, { reason: 'integration_claim_exists' })
+            this.recordStop(team, { reason: 'integration_claim_exists' })
             return { team }
           }
           team.integrationResult = beginIntegration(team)
@@ -201,37 +195,37 @@ export class Foreman extends TeamCoordinator {
           : !task.dependsOn.length && team.baseCommit ? { baseCommit: team.baseCommit, upstream: [] }
           : prepared?.key === task.taskKey ? prepared.baseline : undefined
         if (!baseline) return { team, candidate: task }
-        if (!await this.reserve(team, task, requestId, baseline)) return { team }
-        // Publish the marked ticket before the ledger references it, so even
-        // immediate wait/cancel can verify ownership. Only enqueue after fsync.
-        // Recovery rejects a ticket left between these two commits.
+        if (!this.reserve(team, task, requestId, baseline)) return { team }
+        // The ticket, audit marker and attempt commit together. Never enqueue
+        // or emit a trace for a reservation rejected by a SQLite constraint.
         const attempt = task.attempts.at(-1)!
-        try {
-          const binding = bindingFor(team, task, attempt)
-          if (previous?.retryKind === 'rework') {
-            const ticket = this.store.queueTeamRework(this.store.getTicket(attempt.ticketId!)!, previous.reviewRequestId!,
-              binding, Math.min(team.verificationPolicy!.maxReworks, this.config.review.maxReworks))
-            if (ticket) return { team, ticket }
-            // No SQL reservation was made, so discard only the unpublished claim.
-            task.attempts.pop()
-            team.audit!.pop()
-            previous.retry = false
-            delete previous.retryKind
-            task.state = 'failed'
-            await this.halt(team, { reason: 'rework_rejected', taskKey: task.taskKey })
-            return { team }
-          }
-          const ticket = this.host.create(attempt.ticketId!, task, team.repo, team.initiatorSession, binding)
-          return { team, ticket }
-        } catch (error) {
-          this.host.error(error)
-          await this.halt(team, this.observe(team) ?? { reason: 'dispatch_failed', taskKey: task.taskKey })
+        const binding = bindingFor(team, task, attempt)
+        if (previous?.retryKind === 'rework') {
+          const ticket = this.store.queueTeamRework(this.store.getTicket(attempt.ticketId!)!, previous.reviewRequestId!,
+            binding, Math.min(team.verificationPolicy!.maxReworks, this.config.review.maxReworks))
+          if (ticket) return { team, ticket }
+          task.attempts.pop()
+          team.audit!.pop()
+          previous.retry = false
+          delete previous.retryKind
+          task.state = 'failed'
+          this.recordStop(team, { reason: 'rework_rejected', taskKey: task.taskKey })
           return { team }
         }
-      }, requestId)
+        const ticket = this.host.create(attempt.ticketId!, task, team.repo, team.initiatorSession, binding)
+        return { team, ticket }
+      })
+      if (ticket && !ticket.generation) this.host.dispatched(ticket)
+      if (team.stopReason && !isTerminal(team.state)) {
+        // Persist the stop before signalling executors. Recovery completes an
+        // interrupted cascade without admitting any new work.
+        await this.coordinate(team.teamId, async current => {
+          if (!isTerminal(current.state)) await this.cascade(current, team.stopReason!)
+        })
+        return watch.detach()
+      }
       watch.team = team
-      // Git inspection can be slow. Let cancellation and other teams take the
-      // writer lock, then repeat admission against the latest durable ledger.
+      // Prepare Git objects outside the transaction, then repeat admission.
       if (candidate && isStatic(team)) {
         const baseline = await prepareBaseline(team, candidate, this.store, this.worktrees, this.config.stateDir, this.shutdown.signal)
         prepared = { key: candidate.taskKey, baseline }
@@ -240,11 +234,11 @@ export class Foreman extends TeamCoordinator {
       }
       prepared = undefined
       if (claim && isStatic(team)) {
-        // Run only after the claim is durable, outside the shared ledger lock.
+        // Run only after the claim commits.
         if (this.closed) claim.controller.abort()
         claim.work = integrate(team, this.store, this.worktrees, this.config, claim.controller.signal)
         const result = await claim.work
-        await this.update(team.teamId, async current => {
+        await this.coordinate(team.teamId, async current => {
           if (!isStatic(current) || current.integrationResult?.id !== result.id ||
               current.integrationResult.status !== 'running') return
           const fault = this.observe(current)
@@ -262,7 +256,14 @@ export class Foreman extends TeamCoordinator {
       const approved = () => {
         if (this.closed || this.watches.get(team.teamId) !== watch) return false
         try {
-          return !this.observe(watch.team, false)
+          // A queued slot can outlive the snapshot that reserved it. Recheck
+          // the durable receipt and request at both scheduler admission points.
+          return this.store.teamTransaction(db => {
+            const current = readTeam(db, team.teamId)?.team
+            return !!current && isStatic(current) && current.planDigest === team.planDigest &&
+              current.tasks.some(t => t.state === 'running' && t.attempts.at(-1)?.requestId === requestId) &&
+              !this.observe(current, false)
+          }, 'read')
         } catch {
           return false
         }
@@ -279,8 +280,7 @@ export class Foreman extends TeamCoordinator {
   protected override async cancelIntegration(team: StaticTeam) {
     const active = this.watches.get(team.teamId)?.integration
     active?.controller.abort()
-    // Only wait for process exit and cleanup here. Publishing the result also
-    // needs the writer lock, which this cancellation already owns.
+    // Only wait for process exit and cleanup. The cancellation publishes the result.
     const result = await active?.work ?? team.integrationResult!
     if (result.reason !== 'cleanup_failed') result.reason = 'host_cancel'
     this.finishIntegration(team, result)
@@ -296,7 +296,7 @@ export class Foreman extends TeamCoordinator {
       this.audit(team, 'team_stop', team.stopReason, tickets, undefined, 'foreman')
     }
     this.audit(team, 'integration_finished', result.reason ?? 'passed', tickets, undefined, 'foreman')
-    this.store.appendAudit(tickets[0], 'foreman', 'integration_result', JSON.stringify(result))
+    this.ticketAudit(team, tickets[0], 'foreman', 'integration_result', JSON.stringify(result))
   }
 
   private candidate(team: StaticTeam) {
@@ -319,7 +319,7 @@ export class Foreman extends TeamCoordinator {
     return task
   }
 
-  private async reserve(team: StaticTeam, task: StaticTask, requestId: string,
+  private reserve(team: StaticTeam, task: StaticTask, requestId: string,
     baseline: Awaited<ReturnType<typeof prepareBaseline>>) {
     if (baseline.conflicts) {
       const reason = 'baseline_' + baseline.conflicts[0].reason
@@ -329,8 +329,8 @@ export class Foreman extends TeamCoordinator {
       const entry = { actor: 'foreman', action: 'baseline_failed' as const, at: Date.now(), tickets, reason,
         taskKey: task.taskKey, conflicts: baseline.conflicts, upstream: baseline.upstream }
       team.audit!.push(entry)
-      for (const id of tickets) this.store.appendAudit(id, 'foreman', entry.action, JSON.stringify({ teamId: team.teamId, ...entry }))
-      await this.halt(team, { reason, taskKey: task.taskKey })
+      for (const id of tickets) this.ticketAudit(team, id, 'foreman', entry.action, JSON.stringify({ teamId: team.teamId, ...entry }))
+      this.recordStop(team, { reason, taskKey: task.taskKey })
       return
     }
     const previous = task.attempts.at(-1)
@@ -519,7 +519,7 @@ export class Foreman extends TeamCoordinator {
       const target = state === 'succeeded' && (failure || retryKind) ? 'failed' : state
       this.sync(team, task, attempt, ticket, run, target)
       if (target === 'succeeded' && (team.verificationPolicy?.requireGate0 || team.verificationPolicy?.requireVerifier)) {
-        this.store.appendAudit(id, 'foreman', 'team_accepted', acceptanceFor(attempt))
+        this.ticketAudit(team, id, 'foreman', 'team_accepted', acceptanceFor(attempt))
       }
       if (failure || retryKind === 'rework') attempt.stopReason = failure ?? 'changes_requested'
       if (retryKind) {
@@ -538,12 +538,16 @@ export class Foreman extends TeamCoordinator {
     if (fault) await this.halt(team, fault)
   }
 
-  private async halt(team: StaticTeam, { reason, taskKey }: Fault) {
+  private recordStop(team: StaticTeam, { reason, taskKey }: Fault) {
     if (!team.stopReason) {
       team.stopReason = reason
       const tickets = team.tasks.flatMap(task => task.attempts.map(attempt => attempt.ticketId!))
       this.audit(team, reason.includes('budget') ? 'team_budget' : 'team_stop', reason, tickets, taskKey, 'foreman')
     }
-    await this.cascade(team, reason)
+  }
+
+  private async halt(team: StaticTeam, fault: Fault) {
+    this.recordStop(team, fault)
+    await this.cascade(team, fault.reason)
   }
 }

@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { projectToolSchema, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -12,7 +12,10 @@ import { failure, type RunResult } from '../src/executors/adapter.ts'
 import { CodexAdapter } from '../src/executors/codex.ts'
 import { executionHostId, processIdentity } from '../src/executors/process.ts'
 import { TicketStore } from '../src/store/db.ts'
+import { importLegacy } from '../src/team/legacy.ts'
+import { deriveTeamState, type Attempt, type Team } from '../src/team/state.ts'
 import { TeamService } from '../src/team/service.ts'
+import { teamSnapshot, waitForChange } from '../src/team/wait.ts'
 import { WorktreeManager } from '../src/worktree/manager.ts'
 import { tempDir } from './support.ts'
 
@@ -26,7 +29,37 @@ const teamId = 'team'
 const session = 'root'
 const config = (enabled = true) => Config({ stateDir: dir, team: { enabled }, deliver: { enabled: false } })
 const task = (taskKey: string) => ({ taskKey, ownedPaths: [taskKey], title: taskKey, brief: 'work', executor: 'codex' as const })
-const create = (...keys: string[]) => ledger.createTeam({ teamId, initiatorSession: session, repo: dir, tasks: keys.map(task) })
+// Serialize historical fixtures before import, never mutate live service state.
+let fixture: Team
+function create(...keys: string[]) {
+  fixture = { schemaVersion: 1, teamId, initiatorSession: session, repo: dir, createdAt: 1, updatedAt: 1,
+    state: 'queued', tasks: keys.map(key => ({ ...task(key), state: 'queued', attempts: [] })) }
+}
+function bind(key: string, { requestId, ticketId = null, runId = null, generation = null }: {
+  requestId: string; ticketId?: string | null; runId?: string | null; generation?: number | null
+}, result: Partial<Attempt> = {}) {
+  const initial = { ticketId, runId, generation }
+  const attempt: Attempt = { requestId, initial, ...initial, tokens: null, elapsedMs: null, state: 'running', startedAt: 1,
+    endedAt: null, retry: false, reportId: null, reviewVerdict: null, productionAccepted: null, evidenceDigest: null,
+    error: null, stopReason: null, ...result }
+  const t = fixture.tasks.find(t => t.taskKey === key)!
+  t.state = attempt.retry ? 'waiting' : attempt.state
+  t.attempts.push(attempt)
+  fixture.state = deriveTeamState(fixture.tasks)
+  return attempt
+}
+async function publishLegacy(team = fixture) {
+  const root = join(dir, 'teams', team.teamId)
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, 'ledger.json'), JSON.stringify(team))
+  const rows = team.tasks.flatMap(t => t.attempts.filter(a => a.ticketId || a.runId)
+    .map(({ ticketId, runId }) => ({ ticketId, runId })))
+  if (rows.length) await writeFile(join(root, 'bindings.json'), JSON.stringify(rows))
+}
+async function importFixture() {
+  await publishLegacy()
+  importLegacy(store, dir)
+}
 const call = (name: string, args: unknown, signal = new AbortController().signal) =>
   tools.get(name)!.execute(args, { signal } as ToolRunContext)
 const wait = (args: unknown, signal?: AbortSignal) => call('fleet_wait', args, signal)
@@ -43,7 +76,7 @@ async function running(id: string, host = executionHostId, ttl = 60_000) {
   const t = ticket(id)
   const lease = store.acquirePathLeases(id, ttl)!
   const runId = store.beginRun(t, host, lease)!
-  await ledger.startAttempt(teamId, id, { requestId: id, ticketId: id, runId, generation: 1 })
+  bind(id, { requestId: id, ticketId: id, runId, generation: 1 })
   return runId
 }
 
@@ -70,7 +103,7 @@ async function mount(enabled = true, recoveryFailed = false) {
 beforeEach(async () => {
   dir = await tempDir('team-runtime')
   store = new TicketStore(join(dir, 'fleet.sqlite'))
-  ledger = new TeamService(config())
+  ledger = new TeamService(config(), store)
   vi.spyOn(CodexAdapter.prototype, 'start').mockRejectedValue(new Error('No live calls'))
 })
 afterEach(async () => {
@@ -92,15 +125,17 @@ it('projects strict tool schemas and rejects out-of-session, ambiguous and unown
     expect(await wait(input)).toMatchObject({ status: 400 })
   }
   ticket('secret', 'other')
-  await create('secret')
-  await ledger.startAttempt(teamId, 'secret', { requestId: 'x', ticketId: 'secret' })
+  create('secret')
+  bind('secret', { requestId: 'x', ticketId: 'secret' })
+  await importFixture()
   expect(await wait({ ticketId: 'secret' })).toMatchObject({ status: 404 })
   expect(await wait({ teamId })).toMatchObject({ status: 404 })
   expect(await cancel()).toMatchObject({ status: 404 })
   expect(await cancel({ teamId, global: true })).toMatchObject({ status: 400 })
   expect(await cancel({ teamId, ticketId: 'secret' })).toMatchObject({ status: 400 })
   expect(store.getTicket('secret')?.state).toBe('queued')
-  await ledger.createTeam({ teamId: 'legacy', repo: dir })
+  await publishLegacy({ ...fixture, teamId: 'legacy', tasks: [], state: 'queued', initiatorSession: undefined })
+  importLegacy(store, dir)
   expect(await wait({ teamId: 'legacy' })).toMatchObject({ status: 404 })
   expect(await cancel({ teamId: 'legacy' })).toMatchObject({ status: 404 })
 })
@@ -154,35 +189,30 @@ it.each(['failed', 'ready', 'cancelled'] as const)('wakes on %s, including a que
   expect(await wait({ ticketId: t.id })).toEqual(await pending)
 })
 
-it('wakes on ledger replacement during an outstanding read, with task, retry and terminal snapshots', async () => {
+it('wakes on a SQLite commit during an outstanding read and preserves retry history', async () => {
+  create('a', 'b')
+  bind('a', { requestId: 'one' }, { state: 'failed', retry: true, tokens: 7, endedAt: 1 })
+  await publishLegacy()
   await mount()
-  await create('a', 'b')
-  const teams = runtime.teams!
-  const before = await snapshot()
   const gate = Promise.withResolvers<void>()
-  vi.spyOn(teams, 'getTeam').mockImplementationOnce(async () => { await gate.promise; return before })
-  const taskWait = wait({ teamId, taskKey: 'a' })
-  const teamWait = wait({ teamId })
-  await ledger.startAttempt(teamId, 'a', { requestId: 'one' })
-  await ledger.finalizeAttempt(teamId, 'a', 'one', 'failed', { retry: true, tokens: 7 })
+  const taskWait = waitForChange(ledger.changes, teamId, 3000, new AbortController().signal, async () => {
+    const team = await snapshot()
+    await gate.promise
+    return teamSnapshot(team!, 'a')
+  })
+  expect(await wait({ teamId })).toMatchObject({ status: 200, state: 'waiting', summary: { total: { count: 1 } } })
+  expect(await cancel()).toMatchObject({ status: 200, state: 'cancelled' })
   gate.resolve()
-  for (const pending of [teamWait, taskWait]) {
-    expect(await pending).toMatchObject({ status: 200, state: 'waiting', summary: { total: { count: 1 } },
-      tasks: expect.arrayContaining([expect.objectContaining({ taskKey: 'a', state: 'waiting',
-        attempts: [expect.objectContaining({ requestId: 'one', state: 'failed', retry: true, tokens: 7 })] })]) })
-  }
-  await ledger.startAttempt(teamId, 'a', { requestId: 'two' })
-  await ledger.finalizeAttempt(teamId, 'a', 'two', 'succeeded')
-  expect(await wait({ teamId, taskKey: 'a' })).toMatchObject({ state: 'succeeded', teamState: 'running' })
-  await ledger.transitionTask(teamId, 'b', 'timed_out')
-  expect(await wait({ teamId })).toMatchObject({ state: 'timed_out', summary: { partialFailure: true } })
+  expect(await taskWait).toMatchObject({ state: 'cancelled', tasks: [{ taskKey: 'a',
+    attempts: [{ requestId: 'one', state: 'failed', retry: true, tokens: 7 }] }] })
   expect(await wait({ teamId, taskKey: 'no' })).toMatchObject({ status: 404 })
 })
 
 it('aborts outstanding ticket and ledger waits on plugin cleanup', async () => {
   await mount()
   ticket('a')
-  await create('a')
+  create('a')
+  await importFixture()
   const pending = Promise.allSettled([wait({ ticketId: 'a' }), wait({ teamId })])
   await close!()
   close = undefined
@@ -191,11 +221,9 @@ it('aborts outstanding ticket and ledger waits on plugin cleanup', async () => {
 
 it('cascades to an active executor, queued work and waiting retry, keeping paths until cancel confirms shutdown', async () => {
   await mount()
-  await create('a', 'b', 'queued', 'retry', 'done')
-  await ledger.startAttempt(teamId, 'done', { requestId: 'done' })
-  const done = await ledger.finalizeAttempt(teamId, 'done', 'done', 'succeeded', { tokens: 4 })
-  await ledger.startAttempt(teamId, 'retry', { requestId: 'retry' })
-  const retry = await ledger.finalizeAttempt(teamId, 'retry', 'retry', 'failed', { retry: true })
+  create('a', 'b', 'queued', 'retry', 'done')
+  const done = bind('done', { requestId: 'done' }, { state: 'succeeded', endedAt: 1, tokens: 4 })
+  const retry = bind('retry', { requestId: 'retry' }, { state: 'failed', retry: true, endedAt: 1 })
   const launched = Promise.withResolvers<void>()
   const stopping = Promise.withResolvers<void>()
   const stopped = Promise.withResolvers<void>()
@@ -214,8 +242,9 @@ it('cascades to an active executor, queued work and waiting retry, keeping paths
     new AbortController().signal, session)
   const a = delegate('a')
   const b = delegate('b')
-  await ledger.startAttempt(teamId, 'a', { requestId: 'one', ...a })
-  await ledger.startAttempt(teamId, 'b', { requestId: 'two', ...b })
+  bind('a', { requestId: 'one', ...a })
+  bind('b', { requestId: 'two', ...b })
+  await importFixture()
   runtime.control({ paused: false })
   await launched.promise
   const waiting = wait(a)
@@ -249,15 +278,18 @@ it('cascades to an active executor, queued work and waiting retry, keeping paths
     expect(JSON.parse(entries[0].detail)).toMatchObject({ teamId, tickets: [a.ticketId, b.ticketId], reason: 'stop work' })
   }
   const bytes = await ledgerBytes()
+  const settled = await snapshot()
   expect(await cancel()).toEqual(await pending)
   expect(await ledgerBytes()).toBe(bytes)
+  expect(await snapshot()).toEqual(settled)
 })
 
 it('preserves single-ticket cancellation shape and synchronizes only the linked active attempt', async () => {
   await mount()
-  await create('a', 'b')
+  create('a', 'b')
   ticket('a')
-  await ledger.startAttempt(teamId, 'a', { ticketId: 'a', requestId: 'a' })
+  bind('a', { ticketId: 'a', requestId: 'a' })
+  await importFixture()
   expect(await cancel({ ticketId: 'a' })).toEqual({ cancelled: true })
   expect(await cancel({ ticketId: 'a' })).toEqual({ cancelled: false })
   expect(await snapshot()).toMatchObject({ state: 'running', tasks: [
@@ -266,10 +298,10 @@ it('preserves single-ticket cancellation shape and synchronizes only the linked 
 })
 
 it('reconciles v1 ready and failed results with bound review and usage, once, preserving missing metrics', async () => {
-  await ledger.createTeam({ teamId, repo: dir, tasks: [task('a'), task('b')] })
+  create('a', 'b')
+  delete fixture.initiatorSession
   const a = await running('a')
   const b = await running('b')
-  expect((await snapshot())?.initiatorSession).toBeUndefined()
   store.updateRun(a, { baseCommit: 'base' })
   store.finishRun(a, 'ready', { state: 'ready', summary: 'done', usage: { totalTokens: 17 } }, 'ok')
   const reportId = store.latestReportView('a')!.reportId
@@ -278,6 +310,7 @@ it('reconciles v1 ready and failed results with bound review and usage, once, pr
   { baseCommit: 'base', head: 'head', evidenceDigest: 'digest', patchDigest: 'patch' }, store.getTicket('a')!).status).toBe(200)
   store.finishRun(b, 'failed', { state: 'failed', summary: 'no' }, 'failed')
   const released = vi.spyOn(TicketStore.prototype, 'releasePathLease')
+  await publishLegacy()
   await mount()
   expect(await wait({ teamId })).toMatchObject({ state: 'failed', summary: {
     partialFailure: true, total: { tokens: { sum: 17, missing: 1 } },
@@ -288,20 +321,25 @@ it('reconciles v1 ready and failed results with bound review and usage, once, pr
   ] })
   expect(store.listPathLeases()).toEqual([])
   const bytes = await ledgerBytes()
+  const settled = await snapshot()
   await close!()
   await mount()
   expect(await ledgerBytes()).toBe(bytes)
+  expect(await snapshot()).toEqual(settled)
+  expect(settled?.initiatorSession).toBeUndefined()
   expect(released).toHaveBeenCalledTimes(2)
   expect(await cancel()).toMatchObject({ state: 'failed', cancelled: false })
   expect(await ledgerBytes()).toBe(bytes)
+  expect(await snapshot()).toEqual(settled)
 })
 
 it('fails an orphan and an unlaunched reservation without dispatch or loss of the reason', async () => {
-  await create('a', 'b')
-  await ledger.startAttempt(teamId, 'a', { requestId: 'a' })
+  create('a', 'b')
+  bind('a', { requestId: 'a' })
   ticket('b')
   store.acquirePathLeases('b', 120_000)
-  await ledger.startAttempt(teamId, 'b', { requestId: 'b', ticketId: 'b' })
+  bind('b', { requestId: 'b', ticketId: 'b' })
+  await publishLegacy()
   await mount()
   expect(await snapshot()).toMatchObject({ state: 'failed', tasks: [
     { attempts: [{ state: 'failed', error: 'orphan_attempt', runId: null }] },
@@ -313,7 +351,7 @@ it('fails an orphan and an unlaunched reservation without dispatch or loss of th
 })
 
 it('reclaims a dead executor without restarting it, while ordinary recovery still requeues an unrelated ticket', async () => {
-  await create('a')
+  create('a')
   const runId = await running('a')
   const other = store.beginRun(ticket('other'), executionHostId)!
   const child = spawn('sleep', ['30'], { detached: true })
@@ -324,6 +362,7 @@ it('reclaims a dead executor without restarting it, while ordinary recovery stil
   expect(identity).toBeDefined()
   store.updateRun(runId, identity)
   store.updateRun(other, identity)
+  await publishLegacy()
   await mount()
   expect(await snapshot()).toMatchObject({ state: 'failed', tasks: [{ attempts: [{ stopReason: 'executor_exited' }] }] })
   expect(store.getRun(runId)).toMatchObject({ outcome: 'failed', finishedAt: expect.any(Number) })
@@ -333,7 +372,7 @@ it('reclaims a dead executor without restarting it, while ordinary recovery stil
 })
 
 it.each(['alive', 'unknown', 'group'] as const)('freezes an %s executor across restarts and refuses takeover', async condition => {
-  await create('a')
+  create('a')
   const runId = await running('a', condition === 'unknown' ? 'foreign' : executionHostId, 1)
   const child = spawn('sleep', ['30'], { detached: true })
   const exit = once(child, 'close')
@@ -343,6 +382,7 @@ it.each(['alive', 'unknown', 'group'] as const)('freezes an %s executor across r
     if (condition === 'group') identity.pidStart += '1'
     store.updateRun(runId, identity)
     const [{ token }] = store.listPathLeases()
+    await publishLegacy()
     await mount()
     const reason = condition === 'unknown' ? 'executor_unknown' : 'executor_alive'
     const frozen = { taskKey: 'a', ownedPaths: ['a'], reason }
@@ -365,16 +405,17 @@ it.each(['alive', 'unknown', 'group'] as const)('freezes an %s executor across r
   ticket('other', session, ['a/child'])
   expect(store.acquirePathLeases('other', 120)).toBeUndefined()
   expect(store.getRun(runId)?.finishedAt).toBeNull()
-  await expect(ledger.transitionAttempt(teamId, 'a', 'a', 'running')).rejects.toThrow(/frozen/)
+  expect((await snapshot())?.tasks[0].frozenReason).toBeDefined()
 })
 
 it('protects expired misbound leases even for a finished ticket and freezes the missing scope', async () => {
-  await create('a')
+  create('a')
   const runId = await running('a', executionHostId, 1)
   store.finishRun(runId, 'ready', { state: 'ready', summary: 'ok' }, 'ok')
   using db = new DatabaseSync(join(dir, 'fleet.sqlite'))
   db.exec("UPDATE path_leases SET path = 'wrong', run_id = NULL, expires_at = 0")
   const [{ token }] = store.listPathLeases()
+  await publishLegacy()
   await mount()
   expect(await ledger.summary(teamId)).toMatchObject({ state: 'waiting', frozen: [{ reason: 'lease_mismatch' }] })
   expect(store.listPathLeases()).toContainEqual(expect.objectContaining({ token, path: 'wrong' }))
@@ -385,11 +426,12 @@ it('protects expired misbound leases even for a finished ticket and freezes the 
 })
 
 it('cancels waiting and blocked tickets without replacing completed run outcomes or leaving pending attention', async () => {
-  await create('a', 'b')
+  create('a', 'b')
   const a = await running('a')
   const b = await running('b')
   store.finishRun(a, 'waiting', { state: 'waiting', summary: 'next' }, 'next')
   store.finishRun(b, 'blocked', { state: 'blocked', summary: 'help', question: { text: 'help?' } }, 'help')
+  await publishLegacy()
   await mount()
   expect(await ledger.summary(teamId)).toMatchObject({ state: 'waiting', attempts: { waiting: 2 } })
   expect(store.pendingAttention('b')).toBeDefined()
@@ -402,9 +444,10 @@ it('cancels waiting and blocked tickets without replacing completed run outcomes
 })
 
 it('does not even enumerate the teams directory during disabled recovery', async () => {
-  await create('a')
+  create('a')
   const a = await running('a')
   store.finishRun(a, 'ready', { state: 'ready', summary: 'ok' }, 'ok')
+  await publishLegacy()
   const old = await ledgerBytes()
   const list = vi.spyOn(TeamService.prototype, 'listTeams')
   const read = vi.spyOn(TeamService.prototype, 'getTeam')
@@ -420,9 +463,10 @@ it('does not even enumerate the teams directory during disabled recovery', async
 })
 
 it('keeps frozen leases immune to stale release, renewal and lifecycle changes while approval is pending', async () => {
-  await create('a')
+  create('a')
   const run = await running('a')
   const [{ token }] = store.listPathLeases()
+  await publishLegacy()
   await mount()
   expect(store.renewPathLease(token, 100)).toBe(false)
   expect(store.releasePathLease(token)).toBe(false)
@@ -431,21 +475,24 @@ it('keeps frozen leases immune to stale release, renewal and lifecycle changes w
 })
 
 it('freezes both claims rather than letting duplicate bindings release a shared ticket', async () => {
-  await create('a')
+  create('a')
   const runId = await running('a')
-  await ledger.createTeam({ teamId: 'other', repo: dir, tasks: [task('a')] })
-  await ledger.startAttempt('other', 'a', { requestId: 'other', ticketId: 'a', runId })
+  const other = structuredClone(fixture)
+  other.teamId = 'other'
+  other.tasks[0].attempts[0].requestId = 'other'
+  await publishLegacy(other)
   store.finishRun(runId, 'ready', { state: 'ready', summary: 'ok' }, 'ok')
+  await publishLegacy()
   await mount()
   for (const id of [teamId, 'other']) {
-    expect(await ledger.summary(id)).toMatchObject({ state: 'waiting', frozen: [{ reason: 'duplicate_binding' }] })
+    await expect(ledger.getTeam(id)).rejects.toThrow(/quarantined/)
   }
   expect(store.listPathLeases()).toMatchObject([{ runId }])
 })
 
 it('retains the lease and freezes the attempt if an executor rejects stop after completing its result', async () => {
   await mount()
-  await create('a')
+  create('a')
   const launched = Promise.withResolvers<void>()
   const result = Promise.withResolvers<RunResult>()
   vi.spyOn(WorktreeManager.prototype, 'create').mockResolvedValue({ dir, branch: 'b', baseCommit: 'base' })
@@ -458,7 +505,8 @@ it('retains the lease and freezes the attempt if an executor rejects stop after 
   })
   const a = runtime.delegate({ kind: 'codex', repo: dir, brief: 'a', context: { ownedPaths: ['a'] } },
     new AbortController().signal, session)
-  await ledger.startAttempt(teamId, 'a', { requestId: 'one', ...a })
+  bind('a', { requestId: 'one', ...a })
+  await importFixture()
   runtime.control({ paused: false })
   await launched.promise
   expect(await cancel()).toMatchObject({ status: 409, cancelled: false })
@@ -468,10 +516,13 @@ it('retains the lease and freezes the attempt if an executor rejects stop after 
 })
 
 it('reclaims a terminal sibling lease without rewriting prior results or running its queued sibling', async () => {
-  await create('a', 'b')
+  create('a', 'b')
   const runId = await running('a')
   store.finishRun(runId, 'failed', { state: 'failed', summary: 'no' }, 'no')
-  const original = await ledger.finalizeAttempt(teamId, 'a', 'a', 'failed', { tokens: 5 })
+  const original = fixture.tasks[0].attempts[0]
+  Object.assign(original, { state: 'failed', endedAt: 1, tokens: 5 })
+  fixture.tasks[0].state = 'failed'
+  await publishLegacy()
   await mount()
   expect(store.listPathLeases()).toEqual([])
   expect((await snapshot())?.tasks[0].attempts).toEqual([original])
@@ -481,9 +532,10 @@ it('reclaims a terminal sibling lease without rewriting prior results or running
 
 it('rejects a stale binding without cancelling a newer queued ticket', async () => {
   await mount()
-  await create('a')
+  create('a')
   ticket('a')
-  await ledger.startAttempt(teamId, 'a', { requestId: 'stale', ticketId: 'a', generation: 5 })
+  bind('a', { requestId: 'stale', ticketId: 'a', generation: 5 })
+  await importFixture()
   expect(await cancel()).toMatchObject({ status: 409, cancelled: false })
   expect(store.getTicket('a')?.state).toBe('queued')
   expect(await ledger.summary(teamId)).toMatchObject({ frozen: [{ reason: 'binding_mismatch' }] })
@@ -492,10 +544,11 @@ it('rejects a stale binding without cancelling a newer queued ticket', async () 
 
 it('recognizes a cancelled generation-zero reservation without rebinding it to a synthetic run', async () => {
   await mount()
-  await create('a')
+  create('a')
   ticket('a')
   store.acquirePathLeases('a', 60_000)
-  await ledger.startAttempt(teamId, 'a', { ticketId: 'a', generation: 0, requestId: 'a' })
+  bind('a', { ticketId: 'a', generation: 0, requestId: 'a' })
+  await importFixture()
   expect(await cancel({ ticketId: 'a' })).toEqual({ cancelled: true })
   expect(await snapshot()).toMatchObject({ state: 'cancelled', tasks: [
     { attempts: [{ state: 'cancelled', generation: 0, runId: null }] },
@@ -504,11 +557,12 @@ it('recognizes a cancelled generation-zero reservation without rebinding it to a
 })
 
 it('maps cancelled and timed out runs without inferring acceptance or rerunning work', async () => {
-  await create('a', 'b')
+  create('a', 'b')
   const a = await running('a')
   const b = await running('b')
   store.finishRun(a, 'cancelled', { state: 'dropped', summary: 'stop' }, 'cancelled: stop')
   store.finishRun(b, 'failed', { state: 'failed', summary: 'idle' }, 'idle_timeout: idle')
+  await publishLegacy()
   await mount()
   expect(await wait({ teamId })).toMatchObject({ state: 'timed_out', tasks: [
     { state: 'cancelled', attempts: [{ state: 'cancelled', productionAccepted: null }] },
@@ -519,14 +573,17 @@ it('maps cancelled and timed out runs without inferring acceptance or rerunning 
 })
 
 it('uses v1 binding exclusions on corruption and retains expired leases and frozen queued tickets', async () => {
-  await create('a', 'b')
+  create('a', 'b')
   const run = await running('a', executionHostId, 1)
   ticket('b')
-  await ledger.startAttempt(teamId, 'b', { requestId: 'b', ticketId: 'b' })
+  bind('b', { requestId: 'b', ticketId: 'b' })
   ticket('unrelated')
+  await publishLegacy()
   await writeFile(join(dir, 'teams', teamId, 'ledger.json'), '{')
-  await mount(true, true)
-  expect(runtime.teams?.available).toBe(false)
+  await mount()
+  expect(runtime.teams?.quarantined.has(teamId)).toBe(true)
+  expect(await wait({ teamId })).toMatchObject({ status: 409 })
+  expect(await cancel()).toMatchObject({ status: 409 })
   expect(runtime.control().load.queued).toBe(1)
   expect(store.getTicket('a')?.state).toBe('running')
   expect(store.getRun(run)?.outcome).toBeNull()
@@ -535,4 +592,20 @@ it('uses v1 binding exclusions on corruption and retains expired leases and froz
   expect(await cancel({ ticketId: 'unrelated' })).toEqual({ cancelled: true })
   expect(store.getTicket('b')?.state).toBe('queued')
   expect(await ledgerBytes()).toBe('{')
+})
+
+it('keeps ordinary queued work recoverable while a root writer lock fences old tickets', async () => {
+  create('member')
+  ticket('member')
+  bind('member', { requestId: 'reserved', ticketId: 'member' })
+  ticket('ordinary')
+  await publishLegacy()
+  const path = join(dir, 'teams', '.writer.lock')
+  await writeFile(path, 'stale')
+  await mount(true, true)
+  expect(runtime.teams?.available).toBe(false)
+  expect(runtime.control().load.queued).toBe(1)
+  expect(await cancel({ ticketId: 'member' })).toEqual({ cancelled: false })
+  expect(await cancel({ ticketId: 'ordinary' })).toEqual({ cancelled: true })
+  expect(await readFile(path, 'utf8')).toBe('stale')
 })

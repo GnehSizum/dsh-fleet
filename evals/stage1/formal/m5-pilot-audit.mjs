@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { builderIdentity, compareModels, modelIdentity } from '../../../src/app/model-identity.ts'
 import { checksHash, findingSignature } from '../../../src/app/review.ts'
 import { summarizeChecks, summarizeVerification } from '../../../src/app/verification.ts'
 import { TicketStore } from '../../../src/store/db.ts'
 import { acceptanceFor, bindingFor } from '../../../src/team/coordination.ts'
 import { teamReport } from '../../../src/team/report.ts'
-import { teamSchema } from '../../../src/team/state.ts'
+import { readTeam } from '../../../src/team/ledger.ts'
 import { WorktreeManager } from '../../../src/worktree/manager.ts'
 import { openFleet } from './m25-wait.mjs'
-import { readJson, selection, sha } from './m25-environment.mjs'
+import { selection, sha } from './m25-environment.mjs'
 import { pilot } from './m5-pilot.mjs'
 
 export function receipt(db, frozen) {
@@ -29,12 +27,11 @@ export function receipt(db, frozen) {
   return expected
 }
 
-function ledger(host) {
-  const { frozen, stateDir } = host
+function ledger(db, host) {
+  const { frozen } = host
   if (!frozen) return
-  const path = join(stateDir, 'teams', frozen.teamId, 'ledger.json')
-  if (!existsSync(path)) return
-  const team = teamSchema.parse(readJson(path))
+  const team = readTeam(db, frozen.teamId)?.team
+  if (!team) return
   assert.equal(team.planDigest, frozen.planDigest)
   assert.equal(team.initiatorSession, host.sessionId)
   assert.deepEqual(team.approval, frozen.approval)
@@ -117,7 +114,7 @@ export class Audit {
     this.meter = meter
     this.db = openFleet(host.stateDir)
     this.db.exec('PRAGMA busy_timeout=50')
-    assert.equal(this.db.prepare('PRAGMA user_version').get().user_version, 14)
+    assert.equal(this.db.prepare('PRAGMA user_version').get().user_version, 15)
     // Reuse Fleet's readers on a readOnly handle. TicketStore's constructor
     // would migrate, change journal mode and compete with the actual owner.
     this.store = Object.create(TicketStore.prototype, { db: { value: this.db } })
@@ -166,7 +163,7 @@ export class Audit {
       run.generation === generation && view.runId === runId && view.generation === generation && view.report.state === 'ready')
     assert.ok(!this.captures.has(runId) && !store.latestReview(ticketId, runId))
     if (host.frozen) {
-      const team = ledger(host)
+      const team = ledger(this.db, host)
       const task = team.tasks.find(t => t.taskKey === key)
       const attempt = task.attempts.at(-1)
       assert.ok(task.state === 'waiting' && task.waitReason && attempt.runId === runId &&
@@ -239,7 +236,7 @@ export class Audit {
     const { host, store, db } = this
     const tickets = this.tickets.map(t => this.details(t))
     const runs = tickets.flatMap(t => t.runs)
-    const data = ledger(host)
+    const data = ledger(this.db, host)
     for (const task of data?.tasks ?? []) {
       for (const attempt of task.attempts) {
         if (attempt.retryKind !== 'transient') continue
@@ -259,7 +256,7 @@ export class Audit {
     const all = tickets.flatMap(t => t.runs)
     assert.ok(all.every(r => r.model === pilot.worker.model && r.effort === pilot.worker.effort && r.modelSource &&
       r.effortSource && r.kind === pilot.worker.executor && r.finishedAt))
-    const data = ledger(host)
+    const data = ledger(this.db, host)
     if (team) {
       assert.equal(protocol.report.state, data.state)
       if (team.state !== 'succeeded') return false

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { Changes } from '../changes.ts'
-import { isTerminal, summarizeTeam, taskSpecSchema, teamIdSchema, type Team } from './state.ts'
+import { taskSpecSchema, teamIdSchema } from './plan.ts'
+import { isTerminal, summarizeTeam, type Team } from './state.ts'
 
 export const waitSchema = z.strictObject({
   ticketId: z.string().min(1).max(128).refine(value => value.trim() === value).optional(),
@@ -31,8 +32,8 @@ export function waitForChange(changes: Changes, id: string, timeoutMs: number, s
   let reading = false
   let dirty = false
   let closed = false
-  // Subscribe before the first read. Coalesce events during asynchronous ledger reads,
-  // but always check again if a replacement raced the snapshot.
+  // Subscribe before the first read. Coalesce notifications during
+  // asynchronous reads and recheck if a commit raced the snapshot.
   async function check() {
     dirty = true
     if (reading || closed) return

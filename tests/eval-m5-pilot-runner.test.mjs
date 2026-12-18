@@ -8,6 +8,7 @@ import { tempDir } from './support.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { createModelCatalog } from '../src/app/model-catalog.ts'
 import { CodexAdapter } from '../src/executors/codex.ts'
+import { waitForChange } from '../src/team/wait.ts'
 import { approvedPlan } from '../src/team/approval.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { selection } from '../evals/stage1/formal/m25-environment.mjs'
@@ -583,6 +584,9 @@ it.each(pilot.order)('binds %s evidence through the actual Fleet tools and read-
     const first = await call(teamId ? 'fleet_team_start' : 'fleet_delegate', host.input)
     if (teamId) {
       expect(receipt(audit.db, host.frozen).planDigest).toBe(first.planDigest)
+      expect(audit.db.prepare("SELECT payload ->> '$.planDigest' AS digest FROM teams WHERE team_id = ?").get(teamId))
+        .toEqual({ digest: first.planDigest })
+      expect(existsSync(join(host.stateDir, 'teams', teamId, 'ledger.json'))).toBe(false)
       expect(await fleet.startTeam(host.input, new AbortController().signal, host.sessionId)).toMatchObject({ status: 409 })
     }
     for (let i = 0; i < 80 && !protocol.done; i++) {
@@ -595,6 +599,15 @@ it.each(pilot.order)('binds %s evidence through the actual Fleet tools and read-
         const result = await call('fleet_verify', { ticketId, checks, rework: generation === 1,
           requestId: [pilot.batchId, group, key, 'g' + generation, 'verify'].join('-') })
         expect(result.review.productionAccepted).toBe(result.review.verdict === 'passed')
+        // SQLite reads can return the same waiting snapshot without yielding to
+        // Git I/O. Let Foreman consume this review before requesting another turn.
+        if (teamId) {
+          const consumed = await waitForChange(fleet.teams.changes, teamId, 8000, AbortSignal.timeout(9000), async () => {
+            const task = (await fleet.teams.getTeam(teamId)).tasks.find(t => t.taskKey === key)
+            return task.waitReason && task.attempts.at(-1).generation === generation ? undefined : { consumed: true }
+          })
+          expect(consumed).toEqual({ consumed: true })
+        }
       } else if (teamId) await call('fleet_wait', { teamId, timeoutMs: 120000 })
       else await call('bash', singleWait(first.ticketId))
     }

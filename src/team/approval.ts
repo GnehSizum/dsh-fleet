@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { DeploymentConfig } from '../deployment.ts'
+import type { Team } from './state.ts'
 import { approvalMetadata, checkPolicy, freezeTemplate, frozenFields, id, oid, planDigest, planSchema, templateSchema,
   type PlanInput } from './plan.ts'
 
@@ -54,6 +56,14 @@ async function readApproval(config: DeploymentConfig, approvalId: string) {
     return { data, hash }
   } finally {
     await file.close()
+  }
+}
+
+export function checkReceipt(db: DatabaseSync, { teamId, planDigest, approval }: Team) {
+  if (!approval || !('approvalId' in approval)) return
+  const row = db.prepare('SELECT value, revision FROM settings WHERE key = ?').get('team.approval.' + approval.approvalId)
+  if (row?.revision !== 1 || row.value !== JSON.stringify({ teamId, planDigest, approval })) {
+    throw new Error('Missing team approval receipt')
   }
 }
 

@@ -6,7 +6,6 @@ import { integrationSchema, type Integration } from './integration.ts'
 import {
   createTeamSchema, frozenFields, id, oid, topology, planDigest, planFields, receiptSchema, serialReason, taskSpecSchema, text, type Plan, type PlannedTask,
 } from './plan.ts'
-export { createTeamSchema, taskSpecSchema, teamIdSchema } from './plan.ts'
 
 const terminal = ['succeeded', 'failed', 'cancelled', 'timed_out'] as const
 export const states = ['queued', 'running', 'waiting', ...terminal] as const
@@ -54,17 +53,13 @@ export function ledgerState(team: {
 }
 
 const count = z.int().nonnegative()
-export type TaskSpec = z.input<typeof taskSpecSchema>
 
 const binding = z.strictObject({ ticketId: id.nullable(), runId: id.nullable(), generation: count.nullable() })
-export const startSchema = binding.partial().extend({ requestId: id })
 const result = binding.extend({
   reportId: id.nullable(), evidenceDigest: text.nullable(), reviewVerdict: verdictSchema.shape.verdict.nullable(),
   productionAccepted: z.boolean().nullable(), error: text.nullable(), stopReason: text.nullable(),
   tokens: count.nullable(), elapsedMs: count.nullable(),
 })
-export const resultSchema = result.partial()
-export type AttemptResult = z.input<typeof resultSchema>
 
 const attemptSchema = result.extend({
   baseCommit: oid.optional(), upstream: upstreamSchema.optional(),
@@ -81,10 +76,9 @@ const taskSchema = taskSpecSchema.extend({
 })
 export type Task = z.output<typeof taskSchema>
 
-export const schemaVersion = 1
 export const teamSchema = createTeamSchema.extend({
   ...planFields.partial().shape, baseCommit: oid.optional(), planDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(), stopReason: text.optional(),
-  schemaVersion: z.union([z.literal(schemaVersion), z.literal(2)]), createdAt: count, updatedAt: count, state: z.enum(states),
+  schemaVersion: z.union([z.literal(1), z.literal(2)]), createdAt: count, updatedAt: count, state: z.enum(states),
   tasks: z.array(taskSchema),
   integrationResult: integrationSchema.optional(),
   cancelledByHost: z.literal(true).optional(),

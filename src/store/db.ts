@@ -280,12 +280,15 @@ function toTicket(row: unknown): Ticket {
 
 export class TicketStore {
   readonly changes: Changes
-  private changedTicket?: string
+  readonly teamChanges: Changes
+  private changedTickets = new Set<string>()
   private readonly db: DatabaseSync
   private readonly deliveryForResult?: ResultDelivery
 
   constructor(path: string, deliveryForResult?: ResultDelivery) {
-    this.changes = new Changes(path === ':memory:' || !path ? randomUUID() : path)
+    const source = path === ':memory:' || !path ? randomUUID() : path
+    this.changes = new Changes(source)
+    this.teamChanges = new Changes(source + '\0teams')
     this.db = new DatabaseSync(path)
     this.deliveryForResult = deliveryForResult
     try {
@@ -304,20 +307,26 @@ export class TicketStore {
     this.db.close()
   }
 
-  private write<T>(operation: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE')
+  // Foreman composes synchronous ticket/receipt writes with the team update.
+  // Never suspend this connection across Git, process probes or cancellation.
+  teamTransaction<T>(operation: (db: DatabaseSync) => T, mode: 'read' | 'write' = 'write'): T {
+    return this.write(() => operation(this.db), mode)
+  }
+
+  private write<T>(operation: () => T, mode: 'read' | 'write' = 'write'): T {
+    if (this.db.isTransaction) return operation()
+    this.db.exec(mode === 'read' ? 'BEGIN' : 'BEGIN IMMEDIATE')
     let result: T
-    this.changedTicket = undefined
+    const tickets = this.changedTickets = new Set<string>()
     try {
       result = operation()
+      if (result instanceof Promise) throw new Error('Expected synchronous SQLite transaction')
       this.db.exec('COMMIT')
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
       throw error
     }
-    // State transitions affect one ticket per transaction. Attention and report
-    // bindings must be visible together with the new state.
-    if (this.changedTicket) this.changes.publish(this.changedTicket)
+    for (const id of tickets) this.changes.publish(id)
     return result
   }
 
@@ -506,12 +515,20 @@ export class TicketStore {
           mode === 'plan' ? 'read-only' : input.writeScope ?? null, input.initiatorSession ?? null, input.policyRevision ?? null,
           input.model ?? null, input.effort ?? null, now, now,
           input.context === undefined ? null : JSON.stringify(contextSchema.parse(input.context)))
-      this.changedTicket = input.id
+      this.changedTickets.add(input.id)
       this.insertAudit(input.id, 'main', 'delegate', mode === 'plan' ? JSON.stringify({ mode, note }) : note ?? '')
       // Publish the immutable team marker in the same transaction as the ticket.
       if (team) this.insertAudit(input.id, 'foreman', 'team_dispatch', JSON.stringify(team))
       return this.requireTicket(input.id)
     })
+  }
+
+  // An imported v1 binding or a damaged legacy file may lack a dispatch audit.
+  // Deny ordinary recovery even if team tools are disabled on the next boot.
+  isTeamTicket(id: string) {
+    return this.teamBinding(id) !== undefined || !!this.db.prepare(`SELECT 1 FROM team_attempts WHERE ticket_id = ?
+      UNION ALL SELECT 1 FROM team_denied d LEFT JOIN runs r ON r.run_id = d.run_id
+        WHERE d.ticket_id = ? OR r.ticket_id = ? LIMIT 1`).get(id, id, id)
   }
 
   teamDispatches() {
@@ -661,7 +678,7 @@ export class TicketStore {
     const previous = this.requireTicket(id)
     const ticket = { ...previous, ...patch, updatedAt: Date.now() }
     if (previous.state !== ticket.state) {
-      this.changedTicket = id
+      this.changedTickets.add(id)
       this.withdrawDeliveries(id)
     }
     this.db.prepare(`UPDATE tickets SET cwd = ?, branch = ?, state = ?, attempts = ?,
@@ -672,7 +689,7 @@ export class TicketStore {
 
   updateTicket(id: string, patch: TicketUpdate): Ticket {
     return this.write(() => {
-      if (this.teamBinding(id) !== undefined) this.changedTicket = id
+      if (this.teamBinding(id) !== undefined) this.changedTickets.add(id)
       return this.saveTicket(id, patch)
     })
   }
@@ -782,7 +799,7 @@ export class TicketStore {
   private costChanged(runId: string) {
     const id = this.db.prepare('SELECT ticket_id FROM runs WHERE run_id = ?').get(runId)?.ticket_id
     if (typeof id !== 'string') return
-    if (this.db.isTransaction) this.changedTicket = id
+    if (this.db.isTransaction) this.changedTickets.add(id)
     else this.changes.publish(id)
   }
 
@@ -830,7 +847,7 @@ export class TicketStore {
     this.write(() => {
       if (!this.getTicket(ticketId)) return
       this.db.prepare('UPDATE path_leases SET expires_at = ? WHERE ticket_id = ?').run(frozenExpiry, ticketId)
-      this.changedTicket = ticketId
+      this.changedTickets.add(ticketId)
       const now = Date.now()
       const insert = this.db.prepare(`INSERT INTO path_leases
         (token, repo, ticket_id, path, acquired_at, renewed_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -847,6 +864,11 @@ export class TicketStore {
       SELECT 1 FROM runs WHERE ticket_id = path_leases.ticket_id AND finished_at IS NULL
     ) AND NOT EXISTS (
       SELECT 1 FROM audit WHERE ticket_id = path_leases.ticket_id AND actor = 'foreman' AND action = 'team_dispatch'
+    ) AND NOT EXISTS (
+      SELECT 1 FROM team_attempts WHERE ticket_id = path_leases.ticket_id
+    ) AND NOT EXISTS (
+      SELECT 1 FROM team_denied d LEFT JOIN runs r ON r.run_id = d.run_id
+        WHERE d.ticket_id = path_leases.ticket_id OR r.ticket_id = path_leases.ticket_id
     )`).run(now).changes)
   }
 
@@ -912,7 +934,7 @@ export class TicketStore {
 
   private bindRun(ticket: Ticket, hostId: string, startedAt: number | null, generation = ticket.generation + 1): string {
     this.withdrawDeliveries(ticket.id)
-    this.changedTicket = ticket.id
+    this.changedTickets.add(ticket.id)
     const runId = this.insertRun(ticket, hostId, startedAt, generation)
     this.db.prepare('UPDATE tickets SET current_run_id = ?, generation = ? WHERE id = ?')
       .run(runId, generation, ticket.id)
@@ -970,7 +992,7 @@ export class TicketStore {
       if (baseCommit && !ticket.baseCommit) {
         this.db.prepare('UPDATE tickets SET base_commit = ? WHERE id = ?').run(baseCommit, ticket.id)
       }
-      if (this.teamBinding(ticket.id) !== undefined) this.changedTicket = ticket.id
+      if (this.teamBinding(ticket.id) !== undefined) this.changedTickets.add(ticket.id)
       const updated = this.saveTicket(ticket.id, ticketPatch)
       this.db.prepare(`UPDATE runs SET external_id = ?, pid = ?, pid_start = ?,
         prompt_version = ?, prompt_fragments = ?, package_version = ?, prompt_revision = ?, prompt_overrides = ?,
@@ -1030,7 +1052,7 @@ export class TicketStore {
   deleteTicket(id: string): boolean {
     return this.write(() => {
       this.withdrawDeliveries(id)
-      this.changedTicket = id
+      this.changedTickets.add(id)
       return this.db.prepare('DELETE FROM tickets WHERE id = ?').run(id).changes > 0
     })
   }
@@ -1130,7 +1152,7 @@ export class TicketStore {
 
   answer(ticketId: string, { attentionId, requestId, answer }: AnswerRequest): AnswerResult {
     return this.write(() => {
-      if (this.teamBinding(ticketId) !== undefined) return { status: 409 }
+      if (this.isTeamTicket(ticketId)) return { status: 409 }
       const replay = this.db.prepare('SELECT * FROM attention WHERE request_id = ?').get(requestId)
       if (replay) {
         if (replay.ticket_id !== ticketId || replay.attention_id !== attentionId || replay.answer !== answer) return { status: 409 }
@@ -1150,7 +1172,7 @@ export class TicketStore {
       this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = 0, updated_at = ?
         WHERE id = ?`).run(generation, now, ticketId)
       this.withdrawDeliveries(ticketId)
-      this.changedTicket = ticketId
+      this.changedTickets.add(ticketId)
       this.insertAudit(ticketId, 'host', 'answer', JSON.stringify({ attentionId, requestId }))
       return { status: 200, result: { ticketId, attentionId, requestId, generation }, queued: this.requireTicket(ticketId) }
     })
@@ -1180,7 +1202,7 @@ export class TicketStore {
     const { requestId } = request
     const ticket = this.getTicket(ticketId)
     if (!ticket) return { status: 404 }
-    if (!teamRework && this.teamBinding(ticketId) !== undefined) return { status: 409, code: 'static_team' }
+    if (!teamRework && this.isTeamTicket(ticketId)) return { status: 409, code: 'static_team' }
     const retryModel = overrides ? JSON.stringify({ model: overrides.model, effort: overrides.effort }) : null
     const replay = this.db.prepare('SELECT ticket_id, generation, kind, text, retry_model FROM inputs WHERE request_id = ?').get(requestId)
     if (replay) {
@@ -1217,7 +1239,7 @@ export class TicketStore {
     this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, attempts = ?, updated_at = ?
       WHERE id = ?`).run(generation, attempts, now, ticketId)
     this.withdrawDeliveries(ticketId)
-    this.changedTicket = ticketId
+    this.changedTickets.add(ticketId)
     this.insertAudit(ticketId, 'host', kind, JSON.stringify({ requestId, generation }))
     if (teamRework) this.insertAudit(ticketId, 'foreman', 'team_dispatch', JSON.stringify(teamRework))
     return { status: 200, result: { ticketId, requestId, generation }, queued: this.requireTicket(ticketId) }
@@ -1398,7 +1420,7 @@ export class TicketStore {
       const replay = this.replayReview(request, reviewer)
       if (replay) return replay
       const { ticketId, requestId, expectedGeneration, expectedRunId, expectedReportId, verdict, summary, findings, rework } = request
-      if (rework && this.teamBinding(ticketId) !== undefined) return { status: 409, code: 'static_team' }
+      if (rework && this.isTeamTicket(ticketId)) return { status: 409, code: 'static_team' }
       const degradation = policy?.degradation
       if (verdict === 'passed' && !policy?.models.crossFamily && !degradation) return { status: 409, code: 'cross_family_required' }
       if (degradation && (!degradation.reason.trim() || !degradation.scope.trim() || verdict !== 'passed')) {
@@ -1441,7 +1463,7 @@ export class TicketStore {
         .run(ticketId, expectedGeneration, expectedRunId, expectedReportId, binding.baseCommit, binding.head,
           verdict, summary, JSON.stringify(findings), redact(reviewer), Date.now(), binding.evidenceDigest, requestId, Number(!!rework),
           binding.patchDigest, verifyRequest ?? null, Number(!!degradation), models)
-      if (this.teamBinding(ticketId)) this.changedTicket = ticketId
+      if (this.teamBinding(ticketId)) this.changedTickets.add(ticketId)
       if (degradation) this.insertAudit(ticketId, 'host', 'review_degraded', JSON.stringify({
         requestId, runId: expectedRunId, ...degradation, ...policy.models,
       }))
@@ -1682,7 +1704,7 @@ export class TicketStore {
       this.db.prepare('DELETE FROM path_leases WHERE ticket_id = ? AND run_id = ?').run(ticketId, runId)
       if (rechecking) {
         this.withdrawDeliveries(ticketId)
-        this.changedTicket = ticketId
+        this.changedTickets.add(ticketId)
         // With no current binding, beginRun uses the reserved generation.
         this.db.prepare(`UPDATE tickets SET state = 'queued', generation = ?, current_run_id = NULL, updated_at = ?
           WHERE id = ?`).run(ticket.generation + 1, Date.now(), ticketId)

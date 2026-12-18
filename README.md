@@ -200,7 +200,7 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 ### 团队账本与静态派发
 
-仅 `team.enabled: true` 时提供宿主内部的 `FleetRuntime.teams` 服务。首次写入时才创建 `<stateDir>/teams/`。启用后根会话增加 `fleet_team_start`、`fleet_team_report` 和 `fleet_wait`，`fleet_cancel` 可按团队取消。旧 v1 账本仍由宿主管理，不会自动派工。
+默认关闭团队，保留原有 10 个工具。仅在 `team.enabled: true` 时提供 `FleetRuntime.teams`，根会话增加 `fleet_team_start`、`fleet_team_report` 和 `fleet_wait`，`fleet_cancel` 可按团队取消。新团队只支持宿主审批的静态 v2 计划。
 
 **宿主预批准静态团队（v2）**。每次启动须有一份绑定根会话的一次性批准文件和宿主部署配置中独立登记的文件哈希。Fleet 工具只接受 `approval: { approvalId }`，没有签发或修改批准文件和哈希清单的接口。
 
@@ -224,7 +224,7 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 3. 运行 `node --import ./tests/support/register-ts.mjs scripts/approve-team.ts "$STATE_DIR" request.json HEAD`，末参数使用部署的 `baseRef`。脚本生成 UUID、审批时间、Git 基准和路径解析结果，独占创建 `<stateDir>/team-approvals/<approvalId>.json`。目录权限为 0700，文件为 0600，均须归本账号所有，拒绝链接和超过 1 MiB 的文件。
 4. 核对生成文件，按脚本输出的 `fileHash` 在可信部署配置中设置 `team: { enabled: true, approvalHashes: ["<64 位小写 SHA-256>"] }`，可一次登记多项。待配置生效后，把输出的 `input` 原样交给指定根会话调用 `fleet_team_start`。服务会再次检查模型、并发、命令白名单、基准提交、路径和完整模板。修改计划或文件后须重新批准。
 
-发布账本前，宿主在 SQLite 中一次性登记审批回执。即使发布中断或账本丢失，也不可重复使用该 ID。账本、工单审计与团队报告保留批准人、原因、审批和过期时间、文件哈希及 `planDigest`。过期或移除哈希只阻止新启动，已发布计划按持久回执恢复。旧 v1/v2 继续按原摘要和绑定读取，不补造回执。备份和恢复须保留对应的 SQLite、账本和审计记录。
+宿主在同一 SQLite 事务中创建团队、消费批准 ID 并记录一次性回执和审计。事务回滚时不会消耗批准，提交后即使团队记录丢失也不能重用已有回执的 ID。团队报告保留批准人、原因、审批和过期时间、文件哈希及 `planDigest`。过期或移除哈希只阻止新启动，已发布计划按持久回执恢复。
 
 - Foreman 不调用模型做决策。它按清单顺序派发所有前置任务均成功的任务。并发上限为 1 或 2，且不得超过 `team.maxConcurrency`。只有双方显式声明非空、互不重叠的独立路径，且均无需整仓租约时才可双并发。冲突时串行，原因记入 `team_serial`，次数见 `summary.serialFallbacks`。全局、仓库、执行器池上限及 M2 租约继续生效。
 - 创建时将 `baseRef` 解析为团队 `baseCommit` 并纳入计划摘要。无依赖任务从该提交切出，用户工作区的暂存、未暂存和未跟踪文件不会带入。需要传递代码时显式填写 `dependsOn`，串行执行本身不会传递改动。
@@ -273,21 +273,21 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 - `fleet_team_report` 汇总审批、各票 `baseCommit`、拓扑排序的 `upstream` 及指纹、`baselineConflicts`、差异、审查引用、用量和集成明细。组合失败时查看冲突路径、关联任务及停止原因。检查输出视为不可信数据。派发和集成记录写入账本与工单审计，首票另存完整集成结果。旧记录缺少的字段保留 `null`，无法证明依赖基线时停止组合。集成结果仅覆盖该快照和指定检查，不代表 Gate 3 或生产验收。
 - `peakConcurrency` 按实际运行时间区间计算。`elapsedMs` 是团队从创建到终态或查询时的墙钟耗时，含排队和集成。`cost` 按运行去重并排除重放，阶段耗时可重叠，按查询时已有记录统计。`totalTokens` 仅合计已知总数，`unknownUsage` 标记用量不全的事件数，`missingAttempts` 标记无法关联运行的尝试数。预算计数还包含部分上报的已知下限。
 
-**旧 v1 账本接口** 保留以下行为。
+**SQLite v15 与旧账本导入**
 
-- `createTeam` 和 `addTask` 固定任务内容、执行器和 `ownedPaths`。同一团队的 `taskKey` 唯一。同一 `stateDir` 中，`startAttempt` 仅对同一任务、相同初始参数的 `requestId` 返回已有记录。
-- 有活动尝试时，用 `transitionAttempt` 在运行与等待间切换。`recordAttemptResult` 可补齐缺失字段。`finalizeAttempt` 封存结果并结束任务，失败或超时时可显式传入 `{ retry: true }` 让任务等待新 `requestId`。终态不可回退。
-- 除宿主主动取消团队外，团队在所有任务结束后按 `failed`、`timed_out`、`cancelled`、`succeeded` 的优先级取终态。`summary` 中的 `partialFailure` 表示成功与未成功的终态任务并存。尝试消耗按已知值求和，全部缺测时返回 `null`，另列缺测次数。`elapsedMs` 合计可能包含并行重叠时间。
-- 每个团队只从 `teams/<teamId>/ledger.json` 恢复，忽略未发布的临时文件。同一进程按状态目录串行写入，跨进程遇到 `teams/.writer.lock` 拒写。遇到残留锁或损坏账本，保留现场并由宿主核实进程身份和账本后处理，服务不会自动抢锁或重建损坏文件。
+- `<stateDir>/fleet.sqlite` 是唯一可写账本。`teams` 保存完整状态，`team_tasks` 和 `team_attempts` 在同一事务中索引任务、请求和工单绑定。任务键在团队内唯一，尝试 `requestId` 和运行 ID 跨团队唯一，原票返工保留各代记录。工单、派发审计和尝试一起提交，提交后才通知和入队。
+- 升级前停止旧宿主并备份对应的数据库、审批和团队目录。启用团队时，启动对账检查 `teams/*/ledger.json`，只读导入尚未入库的 v1/v2 快照。旧版没有回执的记录沿用原摘要与绑定。导入来源的 SHA-256、时间和异常记在 `team_imports`。旧文件原样保留，后续启动仅比对，不覆盖数据库。新建团队只在组合依赖或集成时使用临时目录。
+- 旧账本损坏、来源冲突、非法或不匹配的 `bindings.json`、团队目录残留锁会隔离相关团队，操作返回 409。核查 `team_imports.error` 和原件，保留现场，由宿主核实后处理。根目录 `teams/.writer.lock` 涉及整个旧写入方，会停止团队恢复。Fleet 不创建、抢占或清理旧锁。
+- 已移除 v1 创建、增补任务、状态转换和尝试写入接口。旧团队保留会话内等待、报告、取消和重启对账，不自动派发新任务。终态不可回退，成本保留失败尝试和缺测次数，全部缺测时返回 `null`。
 
 ### 会话、等待与恢复
 
-- 建议 `createTeam` 传入根会话的 `initiatorSession`。团队等待、报告和取消均核验全部关联工单的归属，不接受 `global`。旧 v1 账本没有会话字段时，至少需要一个可验证的关联工单且全部属于当前会话。无法确认归属与目标不存在均返回 404。
-- `fleet_wait` 在订阅后立即读取快照，之后仅响应同一宿主进程内的 SQLite 提交或账本发布事件。工单在 `ready/failed/cancelled/blocked` 或旧 `done` 时返回，含 `generation`、`runId` 和待答时的 `attentionId`。工单 `waiting` 仍继续等待。团队或指定任务在 `waiting` 或终态时返回状态、任务及尝试摘要和成本汇总。静态团队有待验收任务时，即使其他任务仍在运行，团队等待也会返回。各请求独立，超时或中止均不取消目标。
+- 团队等待、报告和取消均核验全部关联工单的归属，不接受 `global`。旧 v1 账本没有会话字段时，至少需要一个可验证的关联工单且全部属于当前会话。无法确认归属与目标不存在均返回 404。
+- `fleet_wait` 在订阅后立即读取快照，之后仅响应同一宿主进程内的 SQLite 提交事件。工单在 `ready/failed/cancelled/blocked` 或旧 `done` 时返回，含 `generation`、`runId` 和待答时的 `attentionId`。工单 `waiting` 仍继续等待。团队或指定任务在 `waiting` 或终态时返回状态、任务及尝试摘要和成本汇总。静态团队有待验收任务时，即使其他任务仍在运行，团队等待也会返回。各请求独立，超时或中止均不取消目标。
 - 团队取消并行中止在途执行，等执行器确认退出后释放路径，保留已有终态和重试历史。重复取消已取消团队不再写入。单票取消同步其关联的活动尝试。团队操作记录在账本 `audit` 和相关工单审计中。
 - 启用后，宿主先对账再恢复普通队列。已完成工单按当前代次和运行绑定补齐报告、审查及已知成本。配置逐票验证时，重启后仍须通过相同的门禁，其他计划的 `ready` 映射到 `succeeded`，不代表生产验收。孤儿尝试和确认已退出但未结算的执行记为失败，不自动重跑。仍存活、身份未确认、进程组未退出或租约与绑定冲突时，冻结相关路径并暂停该尝试。宿主可在 `await runtime.whenRecovered()` 后用 `runtime.teams.summary(teamId)` 查看 `frozen` 列表和原因。冻结不随 TTL 或重启解除，须由宿主核实进程、账本及数据库绑定后人工处理。
 - 对账或恢复失败时，`fleet_control` 返回 `team.available: false` 和 `team.recoveryFailure`（阶段、时间），团队操作返回 409。查看宿主错误日志和相关票的 `team_recovery_failed` 审计。普通票继续恢复和派发，冲突路径仍受租约保护。宿主核查并修复后重启对账。
-- SQLite 中的静态派发记录、已有冻结租约与可识别的团队绑定均阻止普通重派。新写入的 v1 绑定另存 `teams/<teamId>/bindings.json`，只用于损坏时排除票号与运行号。旧 v1 若唯一的绑定记录已完全损毁且无冻结租约，无法从普通票反推归属，需宿主从备份核对。
+- SQLite 中的静态派发记录、已有冻结租约与可识别的团队绑定均阻止普通重派。损坏文件中能识别的工单号和运行号仅用于禁止普通重派，不授权执行或释放租约。旧 v1 若唯一的绑定记录已完全损毁且无冻结租约，无法从普通票反推归属，需宿主从备份核对。
 
 ## 预设兼容性
 
@@ -313,7 +313,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 ## SQLite 升级与回滚
 
-1. 升级前停止使用该 `stateDir` 的 DSH 实例，再用新版插件启动。首次启动会把 WAL 刷入主库，在同目录生成 `fleet.sqlite.bak-v<旧 schema 版本>`，然后逐级迁移。0.18.0 支持 schema 2，早期无版本标记的数据库按 schema 0 处理。启动失败时可根据错误中的版本和备份路径定位，迁移事务失败会回滚。
+1. 升级前停止使用该 `stateDir` 的 DSH 实例，再用新版插件启动。首次启动会把 WAL 刷入主库，在同目录生成 `fleet.sqlite.bak-v<旧 schema 版本>`，然后逐级迁移。当前版本使用 schema 15，早期无版本标记的数据库按 schema 0 处理。启动失败时可根据错误中的版本和备份路径定位，迁移事务失败会回滚。
 2. 回滚前停止 DSH。先将当前的 `fleet.sqlite` 和现存的 `fleet.sqlite-wal`、`fleet.sqlite-shm` 一并移到另一个目录留存；将与旧插件版本对应的升级前备份**复制**为原位置的 `fleet.sqlite`，再用旧插件启动。
 3. 检查工单和近期报告。恢复的数据库停在备份创建时点，备份后写入的数据仍在第二步留存的数据库文件中。详见[数据库迁移设计](docs/design.md#sqlite-schema-升级)。
 

@@ -158,7 +158,7 @@ export class Scheduler {
     let count = 0
     for (const ticket of this.store.listTickets({ state: 'running' })) {
       if (signal.aborted) break
-      if (this.frozen.has(ticket.id) || this.store.teamBinding(ticket.id) !== undefined) continue
+      if (this.frozen.has(ticket.id) || this.store.isTeamTicket(ticket.id)) continue
       try {
         if (!ticket.currentRunId) {
           if (this.store.recoverLegacyRun(ticket.id)) count++
@@ -177,7 +177,7 @@ export class Scheduler {
     }
     for (const ticket of blocked) {
       if (signal.aborted) break
-      if (this.frozen.has(ticket.id) || this.store.teamBinding(ticket.id) !== undefined) continue
+      if (this.frozen.has(ticket.id) || this.store.isTeamTicket(ticket.id)) continue
       try {
         const run = this.store.getRun(ticket.currentRunId!)
         if (run && await this.recheckBlocked(ticket, run, signal)) count++
@@ -209,7 +209,7 @@ export class Scheduler {
   async recheck(ticketId: string): Promise<RecheckResult> {
     const conflict = (error: string): RecheckResult => ({ status: 409, body: { error } })
     if (this.closed) return conflict('Scheduler is closed')
-    if (this.recovering || this.frozen.has(ticketId) || this.store.teamBinding(ticketId) !== undefined) return conflict('Team recovery requires host inspection')
+    if (this.recovering || this.frozen.has(ticketId) || this.store.isTeamTicket(ticketId)) return conflict('Team recovery requires host inspection')
     const ticket = this.store.getTicket(ticketId)
     if (!ticket) return { status: 404, body: { error: 'Ticket not found' } }
     if (ticket.state !== 'blocked' || this.store.pendingAttention(ticketId)) {
@@ -390,7 +390,7 @@ export class Scheduler {
     const marker = this.store.teamBinding(ticket.id)
     const rework = approved && ticket.generation >= 2 && ticket.generation <= 3 &&
       ticket.attempts === ticket.generation - 1 && !!this.store.teamBinding(ticket.id, ticket.generation)
-    if ((marker !== undefined) !== !!approved ||
+    if ((!approved && this.store.isTeamTicket(ticket.id)) || (approved && !marker) ||
         (approved && ((!rework && (ticket.generation || ticket.attempts || ticket.externalId)) || ticket.fallbackFrom || ticket.kind === 'agy'))) {
       return Promise.reject(new Error('Invalid static dispatch'))
     }
@@ -614,7 +614,7 @@ export class Scheduler {
       const entry = this.queue[index]
       const { job, resume } = entry
       const { repo, ticket: { kind } } = job
-      // A release can pump the next slot before the asynchronous ledger writer wakes.
+      // A release can pump the next slot before Foreman processes the preceding result.
       if (job.approved && !job.approved()) {
         this.queue.splice(index, 1)
         this.settle(job, failure('cancelled', 'Static dispatch stopped'))

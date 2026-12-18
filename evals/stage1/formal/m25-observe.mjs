@@ -231,7 +231,7 @@ export class Observer {
     const db = this.db
     const schema = db.prepare('PRAGMA user_version').get().user_version
     if (!schema) return // Fleet creates the file before committing its schema.
-    if (schema !== 14) throw new Error('Unexpected Fleet schema')
+    if (schema !== 14 && schema !== 15) throw new Error('Unexpected Fleet schema')
     db.exec('BEGIN')
     try {
       this.tickets = db.prepare(`SELECT id, state, generation, kind, cwd, base_commit AS baseCommit,

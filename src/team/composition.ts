@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -86,9 +86,22 @@ async function verifyBase(repo: string, root: string, entries: Entries, changes:
   if (!isDeepStrictEqual(actual.entries, expected)) throw new SnapshotError('base_mismatch')
 }
 
+// The database no longer creates filesystem parents for transient Git data.
+export async function scratchDirectory(stateDir: string, teamId: string) {
+  const root = join(stateDir, 'teams')
+  const dir = join(root, teamId)
+  for (const path of [root, dir]) {
+    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error
+    })
+    if (!(await lstat(path)).isDirectory()) throw new SnapshotError('unsafe_snapshot')
+  }
+  return dir
+}
+
 // Plumbing only. No user index, checkout, branch update, merge or hooks.
 async function writeBaseline(team: StaticTeam, root: string, changes: SnapshotFiles, stateDir: string, signal: AbortSignal) {
-  const temp = await mkdtemp(join(stateDir, 'teams', team.teamId, 'baseline-'))
+  const temp = await mkdtemp(join(await scratchDirectory(stateDir, team.teamId), 'baseline-'))
   const run = async (args: string[], input?: string | Buffer) =>
     (await gitBytes(team.repo, args, signal, input, join(temp, 'index'))).toString().trim()
   try {

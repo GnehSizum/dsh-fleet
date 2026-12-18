@@ -583,6 +583,7 @@ it('adds execution and permission metadata to a legacy database and preserves ex
   const legacy = new DatabaseSync(dbPath)
   try {
     legacy.exec(`PRAGMA user_version = 0; ALTER TABLE reports DROP COLUMN run_id; ALTER TABLE reports DROP COLUMN generation;
+      DROP TABLE team_attempts; DROP TABLE team_tasks; DROP TABLE teams;
       DROP INDEX tickets_current_run; DROP TABLE attention; DROP TABLE runs; ALTER TABLE settings DROP COLUMN revision`)
     for (const column of ['mode', 'fallback_from', 'write_scope', 'initiator_session', 'policy_revision', 'current_run_id', 'generation', 'last_read_report_id']) {
       legacy.exec(`ALTER TABLE tickets DROP COLUMN ${column}`)

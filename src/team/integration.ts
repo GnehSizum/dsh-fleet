@@ -8,7 +8,7 @@ import type { DeploymentConfig } from '../deployment.ts'
 import type { TicketStore } from '../store/db.ts'
 import type { WorktreeManager } from '../worktree/manager.ts'
 import { pathsConflict } from '../worktree/path-leases.ts'
-import { compose, compositionFields } from './composition.ts'
+import { compose, compositionFields, scratchDirectory } from './composition.ts'
 import { dependencyPaths, mountDependencies, type DependencyMount } from './dependencies.ts'
 import { id, text } from './plan.ts'
 import { materialize, SnapshotError } from './snapshot.ts'
@@ -72,6 +72,7 @@ export async function integrate(team: StaticTeam, store: TicketStore, manager: W
         }
       }
       signal.throwIfAborted()
+      await scratchDirectory(config.stateDir, team.teamId)
       await mkdir(dir, { mode: 0o700 })
       created = true
       await materialize(team.repo, base, changes, dir, signal)

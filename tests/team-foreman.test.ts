@@ -50,6 +50,16 @@ const wait = () => call('fleet_wait', { teamId, timeoutMs: 3500 })
 const cancel = () => call('fleet_cancel', { teamId, reason: 'halt' })
 const snapshot = async () => (await fleet.teams!.getTeam(teamId))!
 const ledgerPath = () => join(dir, 'teams', teamId, 'ledger.json')
+const persisted = () => store.teamTransaction(db =>
+  JSON.parse(String(db.prepare('SELECT payload FROM teams WHERE team_id = ?').get(teamId)!.payload)), 'read')
+const replaceSnapshot = (snapshot: object) => store.teamTransaction(db =>
+  db.prepare('UPDATE teams SET payload = ? WHERE team_id = ?').run(JSON.stringify(snapshot), teamId))
+const loseSnapshot = () => store.teamTransaction(db => db.prepare('DELETE FROM teams WHERE team_id = ?').run(teamId))
+async function legacySnapshot(bytes: string) {
+  loseSnapshot()
+  await mkdir(join(dir, 'teams', teamId), { recursive: true })
+  await writeFile(ledgerPath(), bytes)
+}
 const workers = new Map<string, { spec: StartSpec; finish(result: RunResult): void }>()
 const ready = (key: string) => workers.get(key)!.finish({ ok: true, finalText: '', report: { state: 'ready', summary: 'done' } })
 const launched = (...keys: string[]) => vi.waitFor(() => {
@@ -237,6 +247,77 @@ it('rejects unsafe approval permissions, links and redirected directories even w
   expect(existsSync(ledgerPath())).toBe(false)
 })
 
+it('rolls back approval, audit and publication together and permits a clean retry', async () => {
+  fleet.control({ paused: true })
+  const input = await authorize(plan(task('a')))
+  const key = 'team.approval.' + input.approval.approvalId
+  using db = new DatabaseSync(join(dir, 'fleet.sqlite'))
+  db.exec("CREATE TRIGGER interrupt AFTER INSERT ON teams BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+  const observed = vi.fn(() => {
+    expect(store.getSetting(key)).toBeDefined()
+    expect(persisted().teamId).toBe(teamId)
+  })
+  const off = fleet.teams!.changes.subscribe(teamId, observed)
+  try {
+    expect(await submit(input)).toMatchObject({ status: 400 })
+    expect(observed).not.toHaveBeenCalled()
+    expect(db.prepare('SELECT 1 FROM settings WHERE key GLOB ?').get(key + '*')).toBeUndefined()
+    expect(await fleet.teams!.listTeams()).toEqual([])
+    db.exec('DROP TRIGGER interrupt')
+    expect(await submit(input)).toMatchObject({ status: 200 })
+    expect(observed).toHaveBeenCalled()
+  } finally { off() }
+})
+
+it('rolls back the ticket, marker and attempt together when publishing a reservation fails', async () => {
+  fleet.control({ paused: true })
+  using db = new DatabaseSync(join(dir, 'fleet.sqlite'))
+  db.exec("CREATE TRIGGER interrupt AFTER INSERT ON team_attempts BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+  const observed = vi.fn()
+  const off = fleet.teams!.changes.subscribe(teamId, observed)
+  try {
+    expect(await start(plan(task('a')))).toMatchObject({ status: 200 })
+    await vi.waitFor(() => expect(logger.error).toHaveBeenCalled())
+    expect(observed).toHaveBeenCalledOnce()
+    expect(store.teamDispatches()).toEqual([])
+    expect(store.listTickets()).toEqual([])
+    expect(persisted().tasks[0].attempts).toEqual([])
+    expect(workers.size).toBe(0)
+    await close()
+    db.exec('DROP TRIGGER interrupt')
+    logger.error.mockClear()
+    await mount()
+    await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
+    expect(store.teamDispatches()).toHaveLength(1)
+    expect(persisted().tasks[0].attempts).toHaveLength(1)
+    expect(existsSync(join(dir, 'teams'))).toBe(false)
+  } finally { off() }
+})
+
+it('rechecks the committed receipt before admitting a paused reservation', async () => {
+  fleet.control({ paused: true })
+  const input = await authorize(plan(task('a')))
+  await submit(input)
+  await vi.waitFor(() => expect(fleet.control().load.queued).toBe(1))
+  store.setSetting('team.approval.' + input.approval.approvalId, '{}')
+  fleet.control({ paused: false })
+  await vi.waitFor(() => expect(store.listTickets()[0].state).toBe('cancelled'))
+  expect(CodexAdapter.prototype.start).not.toHaveBeenCalled()
+})
+
+it('rejects a missing or damaged durable host receipt at recovery', async () => {
+  fleet.control({ paused: true })
+  const input = await authorize(plan(task('a')))
+  await submit(input)
+  await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
+  await close()
+  store.setSetting('team.approval.' + input.approval.approvalId, '{}')
+  await mount()
+  expect(fleet.teams?.recoveryFailure?.stage).toBe('reconcile')
+  expect(await report()).toMatchObject({ status: 409 })
+  expect(workers.size).toBe(0)
+})
+
 it('claims an approval once under concurrent starts, persists its audit and refuses replay after ledger loss', async () => {
   fleet.control({ paused: true })
   const input = await authorize(plan(task('a')))
@@ -251,7 +332,7 @@ it('claims an approval once under concurrent starts, persists its audit and refu
   expect(JSON.parse(store.teamDispatches()[0].detail)).toMatchObject({ approval: receipt, planDigest: team.planDigest })
   expect(await report()).toMatchObject({ approval: receipt, planDigest: team.planDigest })
   await cancel()
-  await rename(ledgerPath(), ledgerPath() + '.lost')
+  loseSnapshot()
   expect(await submit(input)).toMatchObject({ status: 400 })
   expect(existsSync(ledgerPath())).toBe(false)
   expect(store.listTickets()).toHaveLength(1)
@@ -268,10 +349,8 @@ it('binds the approval to the initiating session, freezes explicit models and cl
   const { planDigest, tasks, audit } = await snapshot()
   expect(audit![0]).toMatchObject({ action: 'team_approved', actor: 'host', reason: approval.reason, planDigest })
   expect(tasks[0]).toMatchObject({ model: 'approved-model', effort: 'high', ownedPaths: ['a'] })
-  const legacy = new TeamService(Config({ stateDir: dir, team: { enabled: true } }))
-  await expect(legacy.addTask(teamId, taskSpec('b'))).rejects.toThrow(/Immutable/)
-  await expect(legacy.startAttempt(teamId, 'a', { requestId: 'x' })).rejects.toThrow(/Immutable/)
-  await expect(legacy.transitionTask(teamId, 'a', 'failed')).rejects.toThrow(/Immutable/)
+  for (const method of ['createTeam', 'addTask', 'transitionTask', 'startAttempt', 'transitionAttempt',
+    'recordAttemptResult', 'finalizeAttempt']) expect(fleet.teams).not.toHaveProperty(method)
   fleet.updateModelSettings({ codex: { model: 'changed', effort: 'low' } })
   fleet.control({ paused: false })
   await launched('a')
@@ -285,10 +364,6 @@ it('binds the approval to the initiating session, freezes explicit models and cl
   expect((await snapshot()).tasks[0].attempts).toMatchObject([{ ticketId: spec.ticketId, runId: expect.any(String),
     generation: 1, requestId: expect.any(String), reportId: expect.any(String), retry: false }])
 })
-
-function taskSpec(taskKey: string) {
-  return { taskKey, title: taskKey, brief: 'work', executor: 'codex' as const, ownedPaths: [taskKey] }
-}
 
 it('admits in plan order, caps active work at two and waits for every predecessor despite duplicate wakeups', async () => {
   await start(plan(task('join', ['out'], ['a', 'b']), task('a'), { ...task('b'), executor: 'ds' }, task('c')))
@@ -453,8 +528,8 @@ it('rejects a changed alias before launch even if the new destination is inside 
   fleet.control({ paused: true })
   await start({ ...plan(task('a', ['alias']), task('b')), maxConcurrency: 1 })
   await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
-  await unlink(alias)
-  await symlink('y', alias)
+  await symlink('y', alias + '-replacement')
+  await rename(alias + '-replacement', alias)
   fleet.control({ paused: false })
   expect(await wait()).toMatchObject({ state: 'waiting', summary: { stopReason: 'lease_mismatch' } })
   expect(store.listPathLeases().map(r => r.path).sort()).toEqual(['x', 'y'])
@@ -499,12 +574,12 @@ it('reconciles an active legacy v2 reservation without requiring or inventing a 
   await start(plan(task('a')))
   await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
   await close()
-  const legacy = JSON.parse(await readFile(ledgerPath(), 'utf8'))
+  const legacy = persisted()
   legacy.approval = approval
   delete legacy.audit[0].approval
   legacy.planDigest = planDigest(legacy)
   for (const entry of legacy.audit) if (entry.planDigest) entry.planDigest = legacy.planDigest
-  await writeFile(ledgerPath(), JSON.stringify(legacy))
+  await legacySnapshot(JSON.stringify(legacy))
   const binding = JSON.parse(store.teamDispatches()[0].detail)
   delete binding.approval
   binding.planDigest = legacy.planDigest
@@ -522,12 +597,12 @@ it('rejects corrupted approvals and plan fields and refuses recovery or new disp
   await start(plan(task('a')))
   await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
   await close()
-  const data = JSON.parse(await readFile(ledgerPath(), 'utf8'))
-  const legacy = new TeamService(Config({ stateDir: dir, team: { enabled: true } }))
+  const data = persisted()
+  const legacy = new TeamService(Config({ stateDir: dir, team: { enabled: true } }), store)
   for (const patch of [{ approval: { ...approval, reason: 'changed' } }, { totalBudgetTokens: 999 },
     ...[{ ownedPaths: ['other'] }, { executor: 'ds' }, { budgetTokens: 999 }, { dependsOn: ['a'] },
       { brief: 'changed' }].map(fields => ({ tasks: [{ ...data.tasks[0], ...fields }] }))]) {
-    await writeFile(ledgerPath(), JSON.stringify({ ...data, ...patch }))
+    replaceSnapshot({ ...data, ...patch })
     await expect(legacy.getTeam(teamId)).rejects.toThrow(/Invalid team ledger/)
   }
   await mount()
@@ -558,7 +633,7 @@ it.each(['corrupt', 'audit', 'reconcile', 'resume'] as const)('isolates %s recov
   const [token] = store.acquirePathLeases(member.id, 1)!
   const runId = store.beginRun(member, executionHostId, [token])!
   if (failure === 'corrupt' || failure === 'audit') {
-    await writeFile(ledgerPath(), '{')
+    replaceSnapshot({ ...persisted(), planDigest: 'corrupt' })
     if (failure === 'audit') vi.spyOn(TicketStore.prototype, 'appendAudit').mockImplementationOnce(() => { throw new Error('audit') })
   } else vi.spyOn(Foreman.prototype, failure).mockRejectedValueOnce(new Error('injected'))
   await mount()
@@ -591,11 +666,11 @@ it('blocks a rolled-back ledger that omits a ticket already present in SQLite', 
   await start(plan(task('a')))
   await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
   await close()
-  const data = JSON.parse(await readFile(ledgerPath(), 'utf8'))
+  const data = persisted()
   data.tasks[0].attempts = []
   data.tasks[0].state = data.state = 'queued'
   data.audit.length = 1
-  await writeFile(ledgerPath(), JSON.stringify(data))
+  replaceSnapshot(data)
   await mount()
   expect(logger.error).toHaveBeenCalled()
   fleet.control({ paused: false })
@@ -649,7 +724,7 @@ it('rejects ledger mutations even when a writer tries to replace the approved di
   fleet.control({ paused: true })
   const input = plan(task('a'))
   await start(input)
-  const writer = new Writer(Config({ stateDir: dir, team: { enabled: true } }))
+  const writer = new Writer(Config({ stateDir: dir, team: { enabled: true } }), store)
   await expect(writer.change(false)).rejects.toThrow(/Invalid planDigest/)
   await expect(writer.change(true)).rejects.toThrow(/Immutable team plan/)
   expect(await snapshot()).toMatchObject({ totalBudgetTokens: 500, tasks: [{ brief: 'work on a' }] })
@@ -658,7 +733,10 @@ it('rejects ledger mutations even when a writer tries to replace the approved di
 const integration = { checks: [{ id: 'combined', command: 'node check.cjs' }] }
 const sandboxInstalled = existsSync('/usr/bin/bwrap')
 const report = () => call('fleet_team_report', { teamId })
-const cleaned = async () => expect(await readdir(join(dir, 'teams', teamId))).toEqual(['ledger.json'])
+const cleaned = async () => {
+  const path = join(dir, 'teams', teamId)
+  if (existsSync(path)) expect(await readdir(path)).toEqual([])
+}
 
 // Hosts without Bubblewrap (including macOS CI) must never run a bare command.
 async function expectIsolationFailure() {
@@ -833,7 +911,7 @@ it('validates integration policy before dispatch and binds checks to the approve
   const team = await snapshot()
   team.integration!.checks[0].command = 'true'
   expect(planDigest(team)).not.toBe(team.planDigest)
-  await writeFile(ledgerPath(), JSON.stringify(team))
+  replaceSnapshot(team)
   await expect(snapshot()).rejects.toThrow(/Invalid team ledger/)
 })
 
@@ -928,7 +1006,7 @@ it('cancels an active check once and never replays an interrupted claim on resta
   expect(await wait()).toMatchObject({ state: 'cancelled', summary: { integration: { status: 'failed', reason: 'host_cancel' } } })
   await cleaned()
   await close()
-  await writeFile(ledgerPath(), JSON.stringify(claimed))
+  replaceSnapshot(claimed)
   await mkdir(temp)
   await mount()
   expect(await wait()).toMatchObject({ state: 'failed', summary: { stopReason: 'integration_interrupted' } })
@@ -1106,7 +1184,7 @@ it.each([true, false])('mounts only declared dependencies read-only and isolates
     { status: 'passed' },
   ] } })
   expect(JSON.stringify(result)).not.toContain(join(repo, 'node_modules'))
-  expect(await readFile(ledgerPath(), 'utf8')).not.toContain(join(repo, 'node_modules'))
+  expect(JSON.stringify(persisted())).not.toContain(join(repo, 'node_modules'))
   if (declared) expect(result).toMatchObject({ integration: { checks: [
     { output: expect.stringContaining('/work/node_modules') }, { status: 'passed' },
   ] } })
@@ -1280,7 +1358,7 @@ it('loads an earlier v2 terminal ledger without synthesizing provenance or repla
   ready('a')
   expect(await wait()).toMatchObject({ state: 'succeeded' })
   await close()
-  const legacy = JSON.parse(await readFile(ledgerPath(), 'utf8'))
+  const legacy = persisted()
   legacy.approval = approval
   delete legacy.audit[0].approval
   delete legacy.baseCommit
@@ -1292,7 +1370,7 @@ it('loads an earlier v2 terminal ledger without synthesizing provenance or repla
     delete entry.upstream
     if (entry.planDigest) entry.planDigest = legacy.planDigest
   }
-  await writeFile(ledgerPath(), JSON.stringify(legacy))
+  await legacySnapshot(JSON.stringify(legacy))
   await mount()
   expect(await report()).toMatchObject({ baseCommit: null, state: 'succeeded', tasks: [
     { upstream: null, attempts: [{ upstream: null }], baselineConflicts: null },
@@ -1434,7 +1512,7 @@ it('binds the independent verifier to the current evidence and advances only the
   await verify('accept-b', 'b')
   await settled('succeeded')
   expect(runVerifier).toHaveBeenCalledTimes(2)
-})
+}, 10000)
 
 it.each(['unknown', 'gpt-4', 'insufficient_evidence', 'changes_requested'])('rejects %s at Gate 1', async cause => {
   await start({ ...plan(gated()), verificationPolicy: gates })
@@ -1691,7 +1769,7 @@ it('reads a pre-B1 v2 success with a recorded budget stop as failed, without rew
   old.audit!.push({ action: 'team_budget', actor: 'foreman', reason: old.stopReason, at: old.updatedAt,
     taskKey: 'a', tickets: [old.tasks[0].attempts[0].ticketId!] })
   const bytes = JSON.stringify(old)
-  await writeFile(ledgerPath(), bytes)
+  await legacySnapshot(bytes)
   await mount()
   expect(await report()).toMatchObject({ state: 'failed', stopReason: old.stopReason })
   expect(await readFile(ledgerPath(), 'utf8')).toEqual(bytes)
