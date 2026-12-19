@@ -1,6 +1,6 @@
 # 当前路线
 
-截至 2026-12-19，插件精简完成 P0–P2 和 P3-A/P3-B，完成 M6-A、M6-B 离线准备、成本策略 P0/P1、阶段 0 与阶段 1 的角色闭环核心：多后端 Gate 1（默认 dsh，新增只读 Codex 与 Agy bwrap 空笼 Verifier、跨家族 auto 路由）、Agy bwrap 工作树写笼与静态团队双重显式授权、模型身份/隔离审计。DSH 根会话汇总增强、讨论室 Agy 适配器与宿主单独授权的真实成果 E2E 冒烟仍待后续；随后进入大型项目取证/时限/并发体验、再按真实需求推进 M7。旧 M6-Pilot 成本比试点降级封存；团队/Agy/fallback 仍默认关闭，M5/M6 历史冻结 hash 不变。各阶段提交与测试口径见[精简计划](SIMPLIFICATION-PLAN.md)与[路线](M5-M7-PLAN.md)。
+截至 2026-12-19，插件精简完成 P0–P2 和 P3-A/P3-B，完成 M6-A、M6-B 离线准备、成本策略 P0/P1、阶段 0 与阶段 1 的离线角色闭环：多后端 Gate 1（默认 dsh，新增只读 Codex 与 Agy bwrap 空笼 Verifier、跨家族 auto 路由）、Agy bwrap 工作树写笼与静态团队双重显式授权、模型身份/隔离审计、讨论室 Agy 空笼适配器与离线自检、DSH 协调提示词模板及[真实 E2E 冒烟清单](STAGE1-E2E-SMOKE.md)。真实 Agy ADC/认证/模型调用与宿主单独授权的成果导向 E2E 冒烟仍待后续；随后进入大型项目取证/时限/并发体验、再按真实需求推进 M7。旧 M6-Pilot 成本比试点降级封存；团队/Agy/fallback 仍默认关闭，M5/M6 历史冻结 hash 不变。各阶段提交与测试口径见[精简计划](SIMPLIFICATION-PLAN.md)与[路线](M5-M7-PLAN.md)。
 
 | 阶段 | 已交付 |
 | --- | --- |
@@ -14,11 +14,11 @@
 | 成本策略 P0 | 生产验收与计量完整性解耦，`metering` 改为独立观测；静态团队 `totalBudgetTokens`/`budgetTokens` 支持显式 `null` 表示不设 token 上限（正整数旧语义不变，缺失/0 仍拒绝）；订阅制默认成果优先，单票仍默认不限、低配额不暂停；M2.5/M5/M6 历史冻结资产与 hash 不变 |
 | 成本策略 P1 | 讨论室默认不限 token、缺测继续讨论并放宽时间/输出上限（仍保留轮次/字节/超时/墙钟安全上限与显式正预算模式）；订阅限流/额度错误改为清晰中文提示，HostQuota 默认仅警告不阻断，显式暂停与 10 分钟熔断/不自动切换保持 |
 | 阶段 0 | 截断/二进制证据审阅通过被拒绝（409 `evidence_truncated`，团队生产验收新增 `truncated_evidence` 原因）；讨论室适配器透传代理/locale、允许技术文本中的反引号/花括号、DS 登录凭据隔离与受审版本白名单；Agy bwrap 无模型最小路径探测通过（Agy 仍默认禁用） |
-| 阶段 1-A/B | Gate 1 多后端抽象与 `review.backend`（dsh 默认/Codex/Agy/auto）；Codex 只读 Verifier（空目录/只读/禁嵌套工具）；Agy bwrap 空笼只读 Verifier（零工具/权限全拒/专用 ADC fail-closed）；auto 按 builder 家族异构路由；Agy bwrap 工作树写笼与静态团队 Agy 双重显式授权（默认仍禁用）；模型身份与隔离审计；M5/M6 hash 不变 |
+| 阶段 1-A/B/C（离线完成） | Gate 1 多后端抽象与 `review.backend`（dsh 默认/Codex/Agy/auto）；Codex 只读 Verifier（空目录/只读/禁嵌套工具）；Agy bwrap 空笼只读 Verifier（零工具/权限全拒/专用 ADC fail-closed）；auto 按 builder 家族异构路由；Agy bwrap 工作树写笼与静态团队 Agy 双重显式授权（默认仍禁用）；模型身份与隔离审计；讨论室显式 Agy 空笼适配器、`check-agy-cage` 自检；根提示词模板与 E2E 清单；M5/M6 hash 不变 |
 
 ## 下一步
 
-- **阶段 1（角色闭环核心已完成，余项待续）**：已完成多后端 Gate 1（dsh 默认兼容；Codex 只读；Agy bwrap 空笼只读；auto 跨家族路由）、Agy bwrap 工作树写笼与静态团队 Agy 双重显式授权、模型身份/隔离审计；Agy 仍默认禁用，真实 ADC/认证/网络/模型未验证。余项：DSH 人话汇总/根提示词开箱示例、讨论室 Agy 空笼适配器、宿主单独批准的真实成果导向 E2E 冒烟。详见[M5–M7 计划](M5-M7-PLAN.md#下一阶段开发计划2026-12-19-三方复盘)与[Agy bwrap 探测](AGY-BWRAP-PROBE.md)。
+- **阶段 1（离线角色闭环已完成，真实端到端待宿主授权）**：已完成多后端 Gate 1（dsh 默认兼容；Codex 只读；Agy bwrap 空笼只读；auto 跨家族路由）、Agy bwrap 工作树写笼与静态团队 Agy 双重显式授权、模型身份/隔离审计、讨论室 Agy 空笼适配器与 `scripts/check-agy-cage.mjs` 离线自检、[PRESETS 根会话协调模板](PRESETS.md#根会话协调提示词模板可选)与[阶段 1 真实 E2E 冒烟清单](STAGE1-E2E-SMOKE.md)。Agy 仍默认禁用，专用 ADC `~/.config/dsh-fleet/agy-verifier-adc.json` 缺失时 fail-closed；真实认证/网络/模型调用与宿主批准的真实成果导向 E2E 冒烟为唯一余项。详见[M5–M7 计划](M5-M7-PLAN.md#下一阶段开发计划2026-12-19-三方复盘)与[Agy bwrap 探测](AGY-BWRAP-PROBE.md)。
 - **阶段 2（大型项目体验）**：`fleet_evidence_file` 分页取证、可配置取证/快照/时间上限与流式实现、node_modules 依赖校验/挂载优化、长命令空闲误杀缓解、团队并发 1–4 可配置（默认仍 2）、轻量多语言反作弊。
 - **阶段 3（按需 M7）**：先做持久化 Integration Worktree + 人工交付摘要（仅人工合并/推送）；LLM Success Auditor 仅在出现真实跨票语义漏检时启用。
 - **历史与冻结**：M2.5 No-Go/1.5×、M5 `48ebb050…`、M6-Pilot `28c7c66d…` 及历史结果封存不改；M6-Pilot 成本比试点降级为历史可选复现，不再作为默认准入门禁；新真实冒烟按成果/安全验收，usage 仅作观测。

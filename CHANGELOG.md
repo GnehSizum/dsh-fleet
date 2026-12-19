@@ -41,6 +41,7 @@
 
 ### Added
 
+- 阶段 1-C：讨论室新增显式 `--adapter agy` 的 bwrap 空笼只读适配器（ACP 模型确认/零工具/权限全拒、专用 ADC、未知/漂移模型 fail-closed、默认仍禁用/mock 默认）；新增 `scripts/check-agy-cage.mjs` 无模型自检、`docs/PRESETS.md` 根会话协调提示词模板与 `docs/STAGE1-E2E-SMOKE.md` 宿主授权 E2E 清单。
 - 阶段 1-A/B：`review.backend` 多后端 Gate 1（省略默认 DSH 兼容）；新增 Codex 只读 Verifier、Agy bwrap 空笼只读 Verifier、`auto` 跨家族路由（gpt→Agy，其他→Codex，目标缺失/身份未知 fail-closed）；模型身份与隔离审计；Agy 可选 `isolation: bwrap` 工作树写笼与静态团队双重显式授权（默认仍禁用，缺隔离审计团队报告 `agy_isolation_unproven`）；M5/M6 冻结 hash 与旧默认配置不变。
 
 ### Changed
