@@ -69,7 +69,8 @@ function fake(mode: string) {
     notify({ sessionUpdate: 'usage_update', used: 10, size: 100 })
     notify({ sessionUpdate: 'session_info_update', title: 'fixture',
       ...(mode === 'metadata-drift' ? { modelId: 'gemini-2' } : {}) }, mode === 'cross-session' ? 'foreign' : sessionId)
-    if (['tool_call', 'tool_call_update', 'agent_thought_chunk', 'other'].includes(mode)) {
+    notify({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'scratch' } })
+    if (['tool_call', 'tool_call_update', 'other'].includes(mode)) {
       notify({ sessionUpdate: mode, content: { type: 'text', text: 'ignored?' } })
     }
     if (mode === 'image') notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'image', text: '' } })
@@ -99,7 +100,7 @@ it('requires confirmation before sending evidence and preserves the observed ID'
 })
 
 it.each(['unknown-id', 'different', 'drift', 'permission', 'tool_call', 'tool_call_update', 'other', 'late',
-  'metadata-drift', 'cross-session', 'agent_thought_chunk', 'image',
+  'metadata-drift', 'cross-session', 'image',
   'invalid', 'exit', 'hang', 'cancel', 'missing'])('handles %s without trusting a partial result', async mode => {
   const transport = fake(mode === 'cancel' ? 'hang' : mode)
   const controller = new AbortController()

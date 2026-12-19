@@ -75,7 +75,7 @@ export async function runAgyVerifier(evidence: object, model: string, timeoutMs:
       if (phase !== 3 || frame.method !== 'session/update' || 'id' in frame || 'result' in frame ||
           frame.params?.sessionId !== sessionId || !update) return stop()
       checkReports(frame.params, update, update.content)
-      if (['available_commands_update', 'usage_update', 'session_info_update'].includes(update.sessionUpdate)) return
+      if (['available_commands_update', 'usage_update', 'session_info_update', 'agent_thought_chunk'].includes(update.sessionUpdate)) return
       if (update.sessionUpdate !== 'agent_message_chunk' ||
           update.content?.type !== 'text' || typeof update.content.text !== 'string') return stop()
       message += update.content.text
