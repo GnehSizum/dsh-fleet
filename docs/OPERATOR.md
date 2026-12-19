@@ -130,13 +130,20 @@ HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下�
 
 ### 讨论室脚本原型（M6-B，可选独立脚本）
 
-`scripts/discussion-room.mjs` 是默认关闭、离线 mock-only 的独立原型，不接入 `dsh-fleet` 核心、工具、调度、租约或审批：
+`scripts/discussion-room.mjs` 是默认关闭的独立原型，不接入 `dsh-fleet` 核心、工具、调度、租约或审批：
 
 ```sh
 node scripts/discussion-room.mjs --enable --state-dir /private/room-state --room demo --topic "议题"
+# 显式启用受控只读真实适配器（会调用外部 CLI/模型，需宿主确认）：
+node scripts/discussion-room.mjs --enable --adapter codex --state-dir /private/room-state --room demo --topic "议题"
+node scripts/discussion-room.mjs --enable --adapter ds --state-dir /private/room-state --room demo --topic "议题"
 ```
 
-支持确定性三轮主持（独立发言/交叉回应/收敛）、并行生成顺序写入、人工插话与终止、追加式脱敏 `messages.jsonl`、幂等重放和轮次/预算/墙钟上限。真实 DS/受控只读 Codex/Agy 适配器尚未接线，讨论结论仅作建议，不能用于审批、验收或派工。
+默认 `--adapter mock`（离线、不调用模型）。支持确定性三轮主持（独立发言/交叉回应/收敛）、并行生成顺序写入、人工插话与终止、追加式脱敏 `messages.jsonl`、幂等重放和轮次/预算/墙钟上限。`--adapter codex` 强制只读沙箱、禁用子代理及两代 multi-agent 等危险能力、使用私有房间目录；`--adapter ds` 仅接受本机已审阅 stock headless 预设摘要、隔离 DSH_HOME 且强制 read-only/never；`agy` 无受控只读接线继续禁用。真实认证/权限/端到端行为尚未验证；讨论结论仅作建议，不能用于审批、验收或派工。
+
+### M6-Pilot 离线预检（M6-B）
+
+M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`protocolHash=28c7c66d…`，`subject=bc1240ff…`，batchId `M6-pilot-v1`，整批 4,800,000 token / 3 小时。当前只做离线预检（`node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot.mjs --preflight`，`modelCalls: 0`、`hostApproval: pending`）；runner/host 明确拒绝真实入口，需宿主单独审核、签字并接入批次校验后才能执行真实小试点。旧 M5 的 `48ebb050…`、1.5×/No-Go 与历史结果保持不变。
 
 ### 升级到 P2-B
 

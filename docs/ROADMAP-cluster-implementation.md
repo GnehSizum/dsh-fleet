@@ -1,6 +1,6 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-17 三方架构复盘更新 M5–M7 计划），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。M5-C2-v5 已执行，质量与并发通过，团队成本计量仍不完整。M6-A 已完成（2026-12-19）；M6-B 已落地团队轻量审批、只读团队 API/视图与离线讨论室脚本原型，真实试点和真实讨论室适配器待宿主授权。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-17 三方架构复盘更新 M5–M7 计划），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。M5-C2-v5 已执行，质量与并发通过，团队成本计量仍不完整。M6-A 已完成（2026-12-19）；M6-B 已完成团队轻量审批、只读团队 API/视图、独立讨论室脚本与受控只读 Codex/DS 适配器（离线测试）以及 M6-Pilot 新协议/离线预检/运行器骨架，真实试点与真实模型端到端待宿主授权。
 > 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
 > 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](archive/PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](archive/EVAL-stage1.md)。
@@ -117,7 +117,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 ### M6｜安全对齐、运维闭环与最小可观测性
 
 - **M6-A（已完成 2026-12-19，提交 `414fddf`、`c8eb546`、`d440879`）**：单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 显式 opt-in；DS/PTC 嵌套编排 L0 强阻断；DS/通知/Verifier 缓存 token 与缺测、Judge 用量归属修复；新增 `fleet-ops` 只读诊断、受审计解冻与安全 worktree GC；`fleet_team_report` 增加生产验收三态矩阵；清理失效依赖与文档漂移；`cluster` 兼容参数标记弃用。
-- **M6-B（进行中）**：已完成 `fleet_team_start` 轻量审批（`5f20824`）、只读 `/fleet/api/teams*`、设置页团队视图与单票 `teamId`；已完成独立离线 mock `scripts/discussion-room.mjs` 原型（`7e55834`）。剩余：冻结并实现 M6-Pilot 新协议/离线预检与运行器，宿主授权后做低预算小规模真实试点；讨论室真实 DS/受控 Codex/Agy 适配器未接线。
+- **M6-B（离线准备完成）**：已完成 `fleet_team_start` 轻量审批（`5f20824`）、只读 `/fleet/api/teams*`、设置页团队视图与单票 `teamId`；独立 `scripts/discussion-room.mjs`（`7e55834`）及受控只读 Codex/DS 适配器（`25e8ae8`，Agy 禁用）；`evals/m6` 冻结 M6-Pilot 协议/离线预检/运行器（`d6cc135`，hash `28c7c66d…`）。真实试点入口仍拒绝，需宿主单独授权；真实讨论室适配器认证/权限端到端待验证。
 - 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
 ### 插件精简 P3-A / P3-B（已完成 2026-12-18）

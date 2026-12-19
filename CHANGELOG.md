@@ -6,6 +6,8 @@
 
 ### Added
 
+- M6-B 新增独立 `evals/m6/` **M6-Pilot** 冻结协议（subject `bc1240ff…`、batchId `M6-pilot-v1`、protocolHash `28c7c66d…`、整批 4,800,000 token / 3 小时）、离线预检（`modelCalls: 0`、`hostApproval: pending`）与运行器骨架；轻量审批首步、只读 `node_modules` 依赖层、三组流程/预算/缺测/审计均有离线覆盖；真实入口仍拒绝，待宿主单独授权。
+- M6-B 讨论室新增受控只读 Codex/DS 适配器：显式 `--enable --adapter codex|ds` 才启用，Codex 强制只读并禁用子代理与两代 multi-agent；DS 仅接受已审阅 stock headless 预设摘要、隔离 DSH_HOME 并强制 read-only/never；Agy 保持禁用；离线假进程测试通过，未调用真实模型。
 - M6-B `fleet_team_start` 支持轻量 `{approvalId, expectedPlanDigest}` 审批引用，`scripts/approve-team.ts` 输出 `lightweight`；旧完整计划入参保持兼容。
 - M6-B 新增受保护的只读团队 HTTP API（`GET /fleet/api/teams`、`GET /fleet/api/teams/:id`、`POST /fleet/api/teams/:id/cancel`，仅团队启用时）、设置页极简只读团队视图与单票只读 `teamId`。
 - M6-B 新增独立离线 mock 讨论室原型 `scripts/discussion-room.mjs`（默认关闭，不接入核心工具/调度/审批；真实适配器未接线）。
@@ -33,6 +35,7 @@
 
 ### Changed
 
+- M6-B 讨论室默认仍关闭且默认 mock；真实 Codex/DS 适配器认证、运行时权限与端到端行为待宿主验证。M6-Pilot runner/host 真实入口暂锁；M5 协议 hash `48ebb050…`、旧 1.5×/No-Go 和历史结果不变。
 - M6-B 轻量审批路径复用审批文件白名单/权限/有效期/会话/基线/模板/摘要校验；团队设置页视图仅在启用时请求接口；独立讨论室原型默认 mock-only 且结论仅供建议。
 - M6-A 修复 DS/PTC 嵌套编排 L0 绕过并中断违规轮次；DS worker/通知/Verifier 统一计入缓存 token，无 usage 尝试显式标记缺测；Judge L2/L3 用量可归属时入账，否则写排除审计；移除两项失效 UI 依赖，修正配置/验收/路线/预设/评测文档漂移；`cluster` 参数因兼容测试保留并标记弃用。
 - P2-B 下线 `/fleet/api/` 下的 `quota`、`models`、`session/models`、`prompt`、`judge` 及重置接口。移除额度凭据访问、网络探测和 CLI 目录探测。DSH 0.3.0-rc.3 有 provider 目录和 DeepSeek 账户余额查询，未发现统一的执行器额度服务。无额度适配器时继续派工，启用暂停或调整阈值会告警。

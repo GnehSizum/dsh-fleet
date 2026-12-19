@@ -41,10 +41,12 @@
 - 生产验收：`fleet_team_report` 新增只读 `production` 三阶段判定（accepted/rejected/unproven）与原因，逐票原因见 `productionReasons`；旧计划不补推证明，详见[判定矩阵](VERIFIER.md#团队生产验收矩阵)。
 - 清理已删除 UI 的死依赖、补全 `agy.enabled:false` 示例并同步路由/验收/预设/评测文档；`cluster` 参数因兼容测试保留并标记弃用。
 
-**M6-B（进行中，2026-12-19）**：
+**M6-B（离线准备完成，2026-12-19；真实试点/端到端待宿主授权）**：
 - **已完成（提交 `5f20824`）**：`fleet_team_start` 支持轻量 `{approvalId, expectedPlanDigest}` 并保留旧完整计划入参；`approve-team.ts` 输出 `lightweight`；新增受 loopback/同源请求保护的 `GET /fleet/api/teams`、`GET /fleet/api/teams/:id`、`POST /fleet/api/teams/:id/cancel`（仅团队启用时）；设置页提供极简只读团队列表/详情/取消视图，单票详情显示只读 `teamId`，禁用时无入口/请求。
 - **已完成（提交 `7e55834`）**：独立 `scripts/discussion-room.mjs` 原型，默认关闭、离线 mock adapter，仅覆盖确定性三轮主持、追加式脱敏记录、幂等重放、人工插话/终止与轮次/预算/墙钟限制；不接入 Fleet 核心或执行工具，结论仅供建议。
-- **剩余（需宿主授权）**：冻结并实现 M6-Pilot 新协议/离线预检与运行器，在明确授权和预算冻结后做低预算小规模真实试点（不重跑旧 96 题、不改 M5 hash/结论）；讨论室真实 DS/受控只读 Codex/Agy 适配器尚未接线，Agy 继续默认禁用；团队/Agy/fallback 默认关闭仍保持。
+- **已完成（提交 `d6cc135`）**：独立 `evals/m6/` 冻结 **M6-Pilot** 协议：subject `bc1240ff…`、batchId `M6-pilot-v1`、protocolHash `28c7c66d74d26ad497ff0365b4f8ca31446b98a83ff34575b2bc07b732e69d9e`、夹具基准 `92878d41…`、整批 4,800,000 token / 3 小时、每组 1,200,000 / 45 分钟；覆盖轻量审批首步、只读 `node_modules` 依赖层、三组 single/serial/dual、缺测/预算/重放审计和离线预检（`modelCalls: 0`、`hostApproval: pending`）；runner/host 当前拒绝真实入口，须宿主单独授权并接入批次签字。
+- **已完成（提交 `25e8ae8`）**：讨论室适配器可注入并支持显式 `--adapter codex|ds`（仍默认关闭、mock 默认）：Codex 强制 `-s read-only`、禁用子代理与两代 multi_agent/额外危险能力；DS 仅接受本机已审阅 stock headless 预设摘要、隔离 DSH_HOME 并强制 read-only/never；Agy 无受控只读接线继续禁用；离线假进程测试覆盖参数/环境/解析/取消/进程组清理，不调用真实模型。
+- **剩余（需宿主授权/验证）**：宿主审核并单独签字后为 M6-Pilot 接入批次入口并执行低预算小规模真实试点（不重跑旧 96 题、不改 M5 hash/结论）；真实 Codex/DS 讨论室认证、权限预设和端到端行为待宿主验证；上游 DSH 失败 `assistant/attempt` 遥测仍待跟踪；团队/Agy/fallback 默认关闭仍保持。
 
 ### M7｜Gate 3、治理与维护债（M5/M6 指标达标后按需启动）
 
