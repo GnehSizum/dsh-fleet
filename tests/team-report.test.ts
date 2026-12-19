@@ -12,9 +12,9 @@ it.each(['succeeded', 'failed', 'waiting'] as const)('keeps legacy %s distinct f
       status: 200, state, verificationPolicy: null, knownTokens: null, lateUsage: 0,
       integration: { status: 'skipped', reason: 'not_configured' },
       tasks: [{ productionAccepted: null, review: null, attempts: [] }],
-      metering: { status: 'unknown' },
+      metering: { status: 'unknown', reasons: ['missing_usage'] },
       production: { status: state === 'failed' ? 'rejected' : 'unproven', reasons: expect.arrayContaining([
-        'missing_approval', 'missing_verification_policy', 'verifier_not_required', 'integration_not_configured', 'missing_usage',
+        'missing_approval', 'missing_verification_policy', 'verifier_not_required', 'integration_not_configured',
       ]) },
     })
   } finally { store.close() }

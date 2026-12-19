@@ -401,15 +401,15 @@ export class Foreman extends TeamCoordinator {
         const tokens = (runId ? knownUsage(this.store, id, runId) : null) ?? attempt.tokens
         if (write) attempt.tokens = tokens
         // Late usage may exhaust the prior reservation while its successor is queued.
-        if (used >= task.budgetTokens && !isTerminal(attempt.state) &&
+        if (task.budgetTokens !== null && used >= task.budgetTokens && !isTerminal(attempt.state) &&
             (!runId || !this.store.getRun(runId)?.modelSource)) fault = { taskKey: task.taskKey, reason: 'task_budget_exhausted' }
         used += tokens ?? 0
       }
       spending.set(task.taskKey, used)
       total += used
-      if (used > task.budgetTokens) fault = { taskKey: task.taskKey, reason: 'task_budget_exceeded' }
+      if (task.budgetTokens !== null && used > task.budgetTokens) fault = { taskKey: task.taskKey, reason: 'task_budget_exceeded' }
     }
-    if (total >= team.totalBudgetTokens) fault = { reason: 'team_budget_exhausted' }
+    if (team.totalBudgetTokens !== null && total >= team.totalBudgetTokens) fault = { reason: 'team_budget_exhausted' }
     return { spending, fault }
   }
 
@@ -460,7 +460,7 @@ export class Foreman extends TeamCoordinator {
       const { ticket, run } = binding
       const state = ticketState(ticket, run)
       const stopping = this.scheduler.teamStopReason(id)
-      const exhausted = spending.get(taskKey)! >= task.budgetTokens
+      const exhausted = task.budgetTokens !== null && spending.get(taskKey)! >= task.budgetTokens
       if (attempt.retry) {
         if (exhausted) fault ??= { taskKey, reason: 'task_budget_exhausted' }
         continue

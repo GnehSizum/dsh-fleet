@@ -1,3 +1,5 @@
+import { approvalFile, fileHash } from '../src/team/approval.ts'
+import { planDigest, templateSchema } from '../src/team/plan.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { readdir, rm } from 'node:fs/promises'
@@ -11,6 +13,7 @@ import { tempDir } from './support.ts'
 it('parses legacy profiles and limits team concurrency independently of the ticket scheduler', () => {
   const stateDir = '/unused'
   const legacy = Config({ stateDir, maxConcurrent: 6, schedule: { repoConcurrency: 3 } })
+  expect(legacy.budget).toMatchObject({ maxTicketTokens: 0, pauseOnLowQuota: false })
   expect(legacy.team).toEqual({ enabled: false, maxConcurrency: 2 })
   expect(legacy).toMatchObject({ maxConcurrent: 6, schedule: { repoConcurrency: 3 } })
   const store = new TicketStore(':memory:')
@@ -60,5 +63,26 @@ it.each([undefined, false, true])('keeps the original tools and isolated single 
   } finally {
     await close?.()
     await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+it('preserves canonical v2 approval bytes and frozen plan digest', () => {
+  const template = { teamId: 'old', repo: '/repo', maxConcurrency: 1, totalBudgetTokens: 100,
+    tasks: [{ taskKey: 'a', title: 'A', brief: 'work', ownedPaths: ['a'], executor: 'codex',
+      dependsOn: [], budgetTokens: 50, effort: 'medium', model: 'gpt-5' }] }
+  const paths = [{ leasePaths: ['a'], resolvedPaths: ['a'] }]
+  const record = approvalFile.parse({ template, paths, initiatorSession: 'root', baseCommit: 'a'.repeat(40),
+    approvalId: '11111111-1111-4111-8111-111111111111', approvedBy: 'host', reason: 'trial', approvedAt: 1, expiresAt: 2 })
+  const hash = fileHash(Buffer.from(JSON.stringify(record) + '\n'))
+  const { initiatorSession, baseCommit, template: parsed, paths: frozen, ...metadata } = record
+  const plan = { ...parsed, initiatorSession, baseCommit, approval: { ...metadata, fileHash: hash },
+    tasks: [{ ...parsed.tasks[0], ...frozen[0], context: { ownedPaths: ['a'] } }] }
+  expect(hash).toBe('e6ddc7d9d671232ea8ae534a1b3dbedb7bf06125f96040ef65be8aefb84877aa')
+  expect(planDigest(plan)).toBe('63a37e3cb8f7396c7183efcc01caae71d8f99213de4ee1424983a0edaf50dd2e')
+  expect(planDigest({ ...plan, totalBudgetTokens: null })).not.toBe(planDigest(plan))
+  expect(planDigest({ ...plan, tasks: [{ ...plan.tasks[0], budgetTokens: null }] })).not.toBe(planDigest(plan))
+  for (const value of [undefined, 0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(templateSchema.safeParse({ ...template, totalBudgetTokens: value }).success).toBe(false)
+    expect(templateSchema.safeParse({ ...template, tasks: [{ ...template.tasks[0], budgetTokens: value }] }).success).toBe(false)
   }
 })

@@ -36,6 +36,7 @@ const healthApi = '/fleet/api/health'
 const zh = {
   ...statusZh,
   teams: '团队', teamId: '团队 ID', noTeams: '暂无团队', teamError: '团队信息暂不可用', teamBudget: '已知用量 / 预算上限',
+  teamUnlimited: '未设 token 上限', teamMetering: '计量观测（不影响验收）',
   teamFrozen: '冻结', teamIntegration: '集成', teamProduction: '生产验收', teamCancel: '取消团队', teamConfirm: '确认取消团队',
   teamKeep: '返回', teamCancelError: '取消未完成，请刷新查看团队状态。',
   ...ticketReportZh,
@@ -140,6 +141,7 @@ const zh = {
 const en: Record<keyof typeof zh, string> = {
   ...statusEn,
   teams: 'Teams', teamId: 'Team ID', noTeams: 'No teams', teamError: 'Team information unavailable', teamBudget: 'Known usage / budget',
+  teamUnlimited: 'No token limit', teamMetering: 'Metering (informational only)',
   teamFrozen: 'Frozen', teamIntegration: 'Integration', teamProduction: 'Production acceptance', teamCancel: 'Cancel team',
   teamConfirm: 'Confirm cancellation', teamKeep: 'Back', teamCancelError: 'Cancellation incomplete. Refresh to check team status.',
   ...ticketReportEn,
@@ -572,15 +574,18 @@ function TeamDetail({ path, revision, t, onChange }: { path: string; revision: n
   if (error || !data) return <p>{t(error ? 'teamError' : 'loading')}</p>
   return <div className="fleet-team-detail">
     <p>{data.repo} · {data.state}</p>
-    <p>{t('teamBudget')} · {data.knownTokens} / {data.totalBudgetTokens ?? '—'} tokens</p>
+    <p>{t('teamBudget')} · {data.knownTokens ?? '—'} tokens / {data.totalBudgetTokens ?? t('teamUnlimited')}</p>
     {data.tasks.map(task => <div key={task.taskKey}>
       <strong>{task.taskKey}</strong> · {task.title} · {task.state}
+      {task.budgetTokens !== undefined && <> · {task.budgetTokens === null ? t('teamUnlimited') : `${task.budgetTokens} tokens`}</>}
       {!!task.dependsOn?.length && <> ← {task.dependsOn.join(', ')}</>}
       {task.frozenReason && <span className="fleet-error"> · {t('teamFrozen')} · {task.frozenReason}</span>}
     </div>)}
     <p>{t('teamIntegration')} · {data.integration.status} {data.integration.reason}</p>
     <p>{t('teamProduction')} · {data.production.status}</p>
     <p className="fleet-muted">{data.production.reasons.join(', ')}</p>
+    <p>{t('teamMetering')} · {data.metering.status}</p>
+    <p className="fleet-muted">{data.metering.reasons.join(', ')}</p>
     {action === 'failed' && <p role="alert" className="fleet-error">{t('teamCancelError')}</p>}
     {data.endedAt === null && <div className="fleet-form-actions">
       {action === 'confirm' && <button type="button" onClick={() => setAction(undefined)}>{t('teamKeep')}</button>}

@@ -1433,9 +1433,9 @@ it('does not launch against checkout transformations that change the proven upst
 })
 
 it.each([
-  [100, 500, undefined], [101, 500, 'task_budget_exceeded'],
+  [101, null, 'task_budget_exceeded'], [100, 500, undefined], [101, 500, 'task_budget_exceeded'],
   [99, 100, undefined], [100, 100, 'team_budget_exhausted'], [101, 100, 'team_budget_exhausted'],
-] as const)('checks the last ready report (%i tokens, team limit %i) before success', async (totalTokens, totalBudgetTokens, reason) => {
+] as const)('checks the last ready report (%i tokens, team limit %s) before success', async (totalTokens, totalBudgetTokens, reason) => {
   await start({ ...plan(task('a')), totalBudgetTokens })
   await launched('a')
   workers.get('a')!.finish({ ok: true, finalText: '', report: { state: 'ready', summary: 'ok', usage: { totalTokens } } })
@@ -1600,14 +1600,15 @@ it.each(['unknown', 'gpt-4', 'insufficient_evidence', 'changes_requested'])('rej
   expect(store.listTickets()).toHaveLength(1)
 })
 
-it('reworks on the same ticket and integrates only the verified second generation', async () => {
-  await start({ ...plan(gated()), verificationPolicy: { ...gates, maxReworks: 1 },
+it.each([[3, 100, 500], [1_000_000, null, null]] as const)('reworks and integrates the verified second generation after %i tokens', async (tokens, budgetTokens, totalBudgetTokens) => {
+  await start({ ...plan({ ...gated(), budgetTokens }), totalBudgetTokens,
+    verificationPolicy: { ...gates, maxReworks: 1 },
     integration: { checks: [{ id: 'final', command: 'true' }] } })
   await launched('a')
   const first = current()
   workers.get('a')!.spec.onEvent({ type: 'started', externalId: 'mock-session' })
   await writeFile(join(first.cwd, 'a'), 'bad')
-  await checked()
+  await checked('a', tokens)
   verdict = 'changes_requested'
   const checks = [{ id: 'extra', command: 'node --version' }]
   expect(await verify('revise', 'a', { checks })).toMatchObject({ status: 200, review: { verdict } })
@@ -1629,19 +1630,20 @@ it('reworks on the same ticket and integrates only the verified second generatio
   if (sandboxInstalled) expect(data.integrationResult?.status).toBe('passed')
   else await expectIsolationFailure()
   expect(data.tasks[0].attempts).toMatchObject([
-    { runId: first.currentRunId, generation: 1, reportId: expect.any(String), tokens: 3, retryKind: 'rework',
+    { runId: first.currentRunId, generation: 1, reportId: expect.any(String), tokens, retryKind: 'rework',
       reviewVerdict: 'changes_requested', evidenceDigest: expect.any(String) },
     { runId: current().currentRunId, generation: 2, tokens: 5, reviewVerdict: 'passed', productionAccepted: true },
   ])
-  expect(await report()).toMatchObject({ knownTokens: 8, cost: { total: { totalTokens: 8 } } })
+  expect(await report()).toMatchObject({ knownTokens: tokens + 5, cost: { total: { totalTokens: tokens + 5 } } })
   expect(store.listPathLeases()).toEqual([])
 })
 
-it('retries only an attested transient failure on a fresh ticket and charges both runs', async () => {
-  await start({ ...plan(task('a'), task('b', ['out'], ['a'])), verificationPolicy: { maxRetries: 1 } })
+it.each([[4, 100, 500], [1_000_000, null, null]] as const)('retries a transient failure on a fresh ticket after %i tokens', async (tokens, budgetTokens, totalBudgetTokens) => {
+  await start({ ...plan({ ...task('a'), budgetTokens }, { ...task('b', ['out'], ['a']), budgetTokens }),
+    totalBudgetTokens, verificationPolicy: { maxRetries: 1 } })
   await launched('a')
   const first = current()
-  workers.get('a')!.finish({ ...failure('network', 'reset', 'transient'), usage: { totalTokens: 4 } })
+  workers.get('a')!.finish({ ...failure('network', 'reset', 'transient'), usage: { totalTokens: tokens } })
   await vi.waitFor(() => expect(CodexAdapter.prototype.start).toHaveBeenCalledTimes(2), { timeout: 3000 })
   expect(current().id).not.toBe(first.id)
   await checked('a', 7)
@@ -1649,11 +1651,11 @@ it('retries only an attested transient failure on a fresh ticket and charges bot
   ready('b')
   const data = await settled('succeeded')
   expect(data.tasks[0].attempts).toMatchObject([
-    { state: 'failed', retryKind: 'transient', tokens: 4 }, { state: 'succeeded', tokens: 7 },
+    { state: 'failed', retryKind: 'transient', tokens }, { state: 'succeeded', tokens: 7 },
   ])
   expect(new Set(data.tasks[0].attempts.map(a => a.requestId)).size).toBe(2)
   expect(data.tasks[1].attempts[0].upstream?.[0].ticketId).toBe(current().id)
-  expect(await report()).toMatchObject({ knownTokens: 11, cost: { total: { totalTokens: 11 } } })
+  expect(await report()).toMatchObject({ knownTokens: tokens + 7, cost: { total: { totalTokens: tokens + 7 } } })
   expect(store.listPathLeases()).toEqual([])
 })
 
@@ -1868,4 +1870,15 @@ it('allows verifier-only plans without public commands, but never skips provided
   await verify('only', 'a', { checks: [{ id: 'host', command: 'true' }] })
   const team = await settled('succeeded')
   expect(team.tasks[0].attempts[0]).toMatchObject({ gate0Passed: false, productionAccepted: true })
+})
+
+it.each([null, 500])('starts a pinned uncapped task with team limit %s', async totalBudgetTokens => {
+  const record = await issue({ ...plan({ ...task('a'), budgetTokens: null }), totalBudgetTokens })
+  hashes.push(record.fileHash)
+  expect(await submit(record.lightweight)).toEqual({ status: 200, teamId, planDigest: record.lightweight.expectedPlanDigest })
+  await launched('a')
+  workers.get('a')!.finish({ ok: true, finalText: '', report: { state: 'ready', summary: 'ok', usage: { totalTokens: 500 } } })
+  await settled(totalBudgetTokens === null ? 'succeeded' : 'failed')
+  expect(await report()).toMatchObject({ totalBudgetTokens, knownTokens: 500, tasks: [{ budgetTokens: null }],
+    stopReason: totalBudgetTokens === null ? null : 'team_budget_exhausted' })
 })

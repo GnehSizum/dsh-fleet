@@ -83,14 +83,31 @@ it.each([
   ['isolation_unproven', ({ store }) => store.verificationInfo = () => ({ isolation: 'host', verificationLevel: 'unisolated' })],
   ['integration_tree_mismatch', ({ team }) => team.integrationResult!.tasks[0].head = 'e'.repeat(40)],
   ['integration_not_configured', ({ team }) => { delete team.integration; delete team.integrationResult }],
-  ['missing_usage', ({ last }) => last.tokens = null],
-  ['unknown_usage', ({ events }) => events[1].totalTokens = null],
-  ['late_usage', ({ last }) => last.tokens = 9],
+  ['gate0_unproven', ({ last }) => last.gate0Passed = false],
 ] satisfies [string, (data: ReturnType<typeof fixture>) => void][])('withholds acceptance for %s', (reason, change) => {
   const data = fixture()
   change(data)
   const report = data.report()
   expect(report).toMatchObject({ state: 'succeeded', tasks: [{ productionAccepted: true }],
     production: { status: 'unproven', reasons: expect.arrayContaining([reason]) } })
-  if (reason.endsWith('_usage')) expect(report.metering.status).toBe('unknown')
+  expect(report.metering.status).toBe('complete')
+})
+
+it.each([
+  ['missing_usage', ({ last }) => last.tokens = null],
+  ['unknown_usage', ({ events }) => events[1].totalTokens = null],
+  ['late_usage', ({ last }) => last.tokens = 9],
+  ['usage_mismatch', ({ last }) => last.tokens = 11],
+] satisfies [string, (data: ReturnType<typeof fixture>) => void][])('keeps acceptance independent of %s', (reason, change) => {
+  const data = fixture()
+  change(data)
+  expect(data.report()).toMatchObject({ production: { status: 'accepted', reasons: [] },
+    metering: { status: 'unknown', reasons: expect.arrayContaining([reason]) } })
+})
+
+it('rejects failed integration with complete metering', () => {
+  const data = fixture()
+  data.team.integrationResult!.status = 'failed'
+  expect(data.report()).toMatchObject({ production: { status: 'rejected', reasons: ['integration_failed'] },
+    metering: { status: 'complete' } })
 })

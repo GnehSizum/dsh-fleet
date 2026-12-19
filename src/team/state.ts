@@ -132,7 +132,7 @@ export const teamSchema = createTeamSchema.extend({
   }
   if (active > (team.maxConcurrency ?? 2)) invalid('Too many active attempts')
   if (team.schemaVersion === 1) {
-    if (team.verificationPolicy || team.baseCommit || team.planDigest || team.stopReason || team.approval || team.maxConcurrency || team.totalBudgetTokens ||
+    if (team.verificationPolicy || team.baseCommit || team.planDigest || team.stopReason || team.approval || team.maxConcurrency || 'totalBudgetTokens' in team ||
         team.integration || team.integrationResult || team.tasks.some(t => t.waitReason || t.baselineConflicts ||
           t.attempts.some(a => a.baseCommit || a.upstream || a.retryKind || a.reviewRequestId || a.gate0Passed !== undefined) || Object.keys(frozenFields.shape).some(key => key in t))) {
       invalid('Unexpected plan fields')

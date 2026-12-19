@@ -57,3 +57,8 @@ it('reports partial failure at task level and keeps serial work live until all t
   expect(deriveTeamState([{ state: 'timed_out' }, { state: 'cancelled' }])).toBe('timed_out')
   expect(deriveTeamState([{ state: 'cancelled' }])).toBe('cancelled')
 })
+
+it('rejects explicit null plan fields on v1 ledgers', () => {
+  expect(() => teamSchema.parse({ ...legacy, totalBudgetTokens: null })).toThrow(/Unexpected plan fields/)
+  expect(() => teamSchema.parse({ ...legacy, tasks: [{ ...task, budgetTokens: null }] })).toThrow(/Unexpected plan fields/)
+})

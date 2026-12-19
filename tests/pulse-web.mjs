@@ -132,8 +132,9 @@ try {
       const row = { teamId: 'alpha', state: teamCancelled ? 'cancelled' : 'running', succeeded: 1, total: 2 }
       if (pathname === '/fleet/api/teams') return route.fulfill({ json: { teams: [row] } })
       if (pathname === '/fleet/api/teams/alpha') return route.fulfill({ json: {
-        ...row, knownTokens: 15, totalBudgetTokens: 100, endedAt: teamCancelled ? 1 : null,
-        tasks: [{ taskKey: 'a', state: 'succeeded' }, { taskKey: 'b', dependsOn: ['a'], frozenReason: 'lease' }],
+        ...row, knownTokens: 15, totalBudgetTokens: null, endedAt: teamCancelled ? 1 : null,
+        metering: { status: 'unknown', reasons: ['missing_usage'] },
+        tasks: [{ taskKey: 'a', budgetTokens: null, state: 'succeeded' }, { taskKey: 'b', budgetTokens: 50, dependsOn: ['a'], frozenReason: 'lease' }],
         integration: { status: 'pending' }, production: { status: 'unproven', reasons: ['team_pending'] },
       } })
       assert.equal(pathname, '/fleet/api/teams/alpha/cancel')
@@ -255,9 +256,12 @@ try {
   assert.deepEqual(teamRequests, [])
   teamEnabled = true
   await settings.getByRole('button', { name: /alpha · running/ }).click()
-  await settings.getByText(/15 \/ 100 tokens/).waitFor()
+  await settings.getByText('已知用量 / 预算上限 · 15 tokens / 未设 token 上限').waitFor()
   await settings.getByText(/← a/).waitFor()
   await settings.getByText('team_pending').waitFor()
+  await settings.getByText('missing_usage').waitFor()
+  assert.equal(await settings.getByText(/未设 token 上限|No token limit/).count(), 2)
+  await settings.getByText(/50 tokens/).waitFor()
   await settings.getByRole('button', { name: '取消团队' }).click()
   assert.equal(teamCancelled, false)
   await settings.getByRole('button', { name: '确认取消团队' }).click()

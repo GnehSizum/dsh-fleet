@@ -34,7 +34,7 @@ export const planFields = z.strictObject({
   // Keep the legacy projection (including key order) for existing v2 digests.
   approval: z.union([receiptSchema, legacyApproval]),
   maxConcurrency: z.int().min(1).max(2),
-  totalBudgetTokens: z.int().positive(),
+  totalBudgetTokens: z.int().positive().nullable(),
   verificationPolicy: z.strictObject({
     requireGate0: z.boolean().default(false),
     requireVerifier: z.boolean().default(false),
@@ -48,7 +48,7 @@ export const planFields = z.strictObject({
   }).optional(),
 })
 const taskFields = z.strictObject({
-  dependsOn: z.array(id), budgetTokens: z.int().positive(), context: contextSchema,
+  dependsOn: z.array(id), budgetTokens: z.int().positive().nullable(), context: contextSchema,
   mode: z.enum(['plan', 'implement']), model: model.nullable(), effort: effortSchema,
 })
 export const frozenFields = taskFields.extend({

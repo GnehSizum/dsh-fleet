@@ -243,10 +243,10 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
   "approvedBy": "operator", "reason": "已核对文档改动范围和用量",
   "initiatorSession": "root-session-id", "expiresAt": 1800000000000,
   "template": {
-    "teamId": "docs-01", "repo": "/srv/project", "maxConcurrency": 1, "totalBudgetTokens": 60000,
+    "teamId": "docs-01", "repo": "/srv/project", "maxConcurrency": 1, "totalBudgetTokens": null,
     "tasks": [{
       "taskKey": "doc", "title": "文档", "brief": "校对安装说明", "ownedPaths": ["README.md"],
-      "executor": "codex", "model": "gpt-5", "effort": "medium", "dependsOn": [], "budgetTokens": 50000
+      "executor": "codex", "model": "gpt-5", "effort": "medium", "dependsOn": [], "budgetTokens": null
     }]
   }
 }
@@ -260,8 +260,9 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 - Foreman 不调用模型做决策。它按清单顺序派发所有前置任务均成功的任务。并发上限为 1 或 2，且不得超过 `team.maxConcurrency`。只有双方显式声明非空、互不重叠的独立路径，且均无需整仓租约时才可双并发。冲突时串行，原因记入 `team_serial`，次数见 `summary.serialFallbacks`。全局、仓库、执行器池上限及 M2 租约继续生效。
 - 创建时将 `baseRef` 解析为团队 `baseCommit` 并纳入计划摘要。无依赖任务从该提交切出，用户工作区的暂存、未暂存和未跟踪文件不会带入。需要传递代码时显式填写 `dependsOn`，串行执行本身不会传递改动。
 - 派发有依赖的任务前，Foreman 收集所有直接和间接上游，按依赖优先、同层按计划顺序组合变更。它使用临时 Git 索引和 `commit-tree` 生成以团队基准为唯一父提交的受控基线，只从该基线创建新的任务分支。执行器启动前再次检查上游指纹及实际检出内容。若换行符转换等导致检出字节与取证结果不同，则停止执行。任务的差异和证据只覆盖相对自身基线的变更。用户分支、主工作树及索引保持原样，不自动合并、向用户分支提交或推送。
-- 两级预算均为正整数。任务成功、再次派发和集成判定前，宿主按运行累计所有尝试的已知用量，包括失败、返工、Verifier、通知和部分计数的已知下限。单任务超过预算或团队达到总预算时停止派发并取消未完成任务。任务恰好用满可完成，不能再重试或返工。末票触线也会止损。
-- 团队终态以决策时已入库的用量为准。此后账本和 `fleet_wait` 的结算快照不变，`fleet_team_report` 的 `knownTokens` 反映查询时的已知下限，`lateUsage` 为终态后各尝试新增的已知量，已含在 `knownTokens` 中。缺测保留为 `null`。
+- 订阅制建议成果优先。保留默认的 `budget.maxTicketTokens: 0`（单票不限）和 `budget.pauseOnLowQuota: false`（低配额不自动暂停），按上例将团队 `totalBudgetTokens` 和每个任务的 `budgetTokens` 设为 `null`。两级键均必填，各自独立选择显式 `null`（该层不限）或正安全整数，不能省略或填 0。无上限时仍记录用量，审批、隔离、并发、超时和重试次数限制照常生效。
+- 按量 API 可按需设置正整数上限。任务成功、再次派发和集成判定前，宿主按运行累计所有尝试的已知用量，包括失败、返工、Verifier、通知和部分计数的已知下限。单任务超过预算或团队达到总预算时停止派发并取消未完成任务。任务恰好用满可完成，不能再重试或返工。末票触线也会止损。
+- 计量完整性见 `metering`，独立于 `production` 验收。团队终态以决策时已入库的用量为准。此后账本和 `fleet_wait` 的结算快照不变，`fleet_team_report` 的 `knownTokens` 反映查询时的已知下限，`lateUsage` 为终态后各尝试新增的已知量，已含在 `knownTokens` 中。缺测保留为 `null`。
 - 计划、审批、依赖、路径、预算和可选的 `verificationPolicy` 由 `planDigest` 绑定。禁止追加任务、手动续跑或切换执行器。除策略明确允许的情形外，失败、阻塞、需人工、超时、取消、越界或身份异常均停止后续派发。检查 `summary.stopReason` 和 `summary.frozen`。重启不重派已预留的尝试。
 
 **逐票验证和有限恢复** 适用于计划中的每项任务。省略策略时沿用旧静态计划的 `ready` 完成规则。以下示例要求两道门禁，最多返工两次、瞬态重试一次。

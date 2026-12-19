@@ -2,6 +2,11 @@
 - id: dsh-fleet
   config:
     stateDir: /absolute/path/to/fleet-state
+    # 订阅制建议成果优先，以下为默认值。按量 API 可按需设置正整数单票上限。
+    # budget:
+    #   maxTicketTokens: 0
+    #   pauseOnLowQuota: false
+    # 静态团队在审批模板中保留 totalBudgetTokens: null 和各任务的 budgetTokens: null 即可不限。
     maxConcurrent: 4
     pools:
       codex: 2

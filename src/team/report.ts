@@ -63,7 +63,7 @@ function ticketReasons(team: Team, task: Task, store: TicketStore, tree: ReturnT
   return reasons
 }
 
-function productionDecision(team: Team, store: TicketStore, tasks: { productionReasons: string[] }[], metering: string[]) {
+function productionDecision(team: Team, store: TicketStore, tasks: { productionReasons: string[] }[]) {
   const { approval, planDigest, teamId, verificationPolicy: policy, integrationResult: result } = team
   const reasons = new Set<string>()
   const failed = isTerminal(team.state) && team.state !== 'succeeded'
@@ -80,7 +80,6 @@ function productionDecision(team: Team, store: TicketStore, tasks: { productionR
   if (!team.integration?.checks.length) reasons.add('integration_not_configured')
   else if (result?.status !== 'passed') reasons.add(result?.status === 'failed' ? 'integration_failed' : 'integration_unproven')
   for (const task of tasks) for (const reason of task.productionReasons) reasons.add(reason)
-  for (const reason of metering) reasons.add(reason)
   const status = failed || result?.status === 'failed' || reasons.has('task_failed') ? 'rejected' as const
     : reasons.size ? 'unproven' as const : 'accepted' as const
   return { status, reasons: [...reasons] }
@@ -172,7 +171,7 @@ export function teamReport(team: Team, store: TicketStore) {
   if (lateUsage) reasons.push('late_usage')
   if (attempts.some(a => a.knownTokens !== null && a.knownTokens < (a.tokens ?? 0))) reasons.push('usage_mismatch')
   const report = {
-    production: productionDecision(team, store, tasks, reasons),
+    production: productionDecision(team, store, tasks),
     metering: { status: reasons.length ? 'unknown' as const : 'complete' as const, reasons },
     status: 200, teamId: team.teamId, schemaVersion: team.schemaVersion, state: team.state, repo: team.repo,
     baseCommit: team.baseCommit ?? null, approval: team.approval ?? null, planDigest: team.planDigest ?? null,

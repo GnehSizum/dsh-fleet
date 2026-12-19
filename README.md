@@ -51,6 +51,8 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 团队默认关闭。启用后新建团队需要宿主预批准的静态计划，见[审批与恢复](docs/OPERATOR.md#团队账本与静态派发)。静态计划仅允许 Codex 和 DeepSeek，即使单票启用了 Agy。
 
+订阅制建议成果优先。单票默认不限 token，低配额默认不自动暂停。静态计划保留 `"totalBudgetTokens": null` 和每个任务的 `"budgetTokens": null` 即可不设上限，按量 API 可分层设置正整数上限。计量缺口单独展示，不阻断生产验收。
+
 DSH 0.3.0-rc.3 的 `dsh-agent-team` 为共享检出目录的子代理提供任务板和任务归属更新。Fleet 静态团队还要协调独立工作树、路径租约、审批、恢复和验收。审批回执、建队与工单尝试绑定依赖同一 SQLite v15 事务，变更通知在提交后发布，旧 v1/v2 账本只读导入。
 
 暂不拆出 `dsh-fleet-team`。后续可把 Foreman 的启动、等待、报告和取消作为可选接口，核心保留事务、调度与证据校验，默认仍注册十个工具。M6 讨论室后续按独立插件或脚本推进，本阶段不创建 `dsh-discussion-room`，也不接入核心审批和租约。

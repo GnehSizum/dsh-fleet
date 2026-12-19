@@ -243,8 +243,11 @@ verification:
 | 逐票证据 | 最后一次尝试通过 Gate 0，bwrap 隔离记录、当前代次、运行、报告、证据摘要和验收回执一致 | `gate0_unproven`、`isolation_unproven`、`stale_evidence` |
 | Gate 1 | 逐票 `productionAccepted=true`，独立 Verifier 实际执行、跨已知家族、未降级，审查与补丁匹配 | `missing_verifier`、`review_mismatch`、`cross_family_unproven`、`review_not_accepted` |
 | 集成 | 冻结了非空检查，`integration.status=passed` 且各票快照匹配 | 未配置仍显示 `skipped`，原因 `integration_not_configured`。另有 `integration_unproven`、`integration_tree_mismatch`、`integration_failed` |
-| 计量 | `metering.status=complete`，含重试、返工的所有尝试都有完整用量且与结算一致 | `unknown` 时见 `metering.reasons[]` 中的 `missing_usage`、`unknown_usage`、`late_usage`、`usage_mismatch` |
 
 团队或任务终态不成功、集成失败时为 `rejected`。其余有缺项、证据冲突或尚未完成时为 `unproven`。全部满足才为 `accepted`，原因数组为空。旧计划沿用原状态和逐票字段，不补推证明。审批重放或账本损坏仍可在读取阶段被拒绝。
 
-判定仅覆盖已记录的快照与 Fleet 可见的运行用量，不重读实时工作树，也不覆盖宿主未上报的根会话消耗。`knownTokens` 和 `lateUsage` 仍按原口径展示，迟到用量不会改写调度终态或历史评测。
+### 独立计量观测
+
+`metering.status` 为 `complete` 或 `unknown`。缺测、未知、迟报和结算不一致分别记录在 `metering.reasons[]` 的 `missing_usage`、`unknown_usage`、`late_usage`、`usage_mismatch` 中，均不阻断生产验收。质量通过也不能证明成本完整。静态计划的 `totalBudgetTokens` 与各任务的 `budgetTokens` 必须保留，显式 `null` 表示该层无上限。正整数上限仍可触发调度停止，未成功的团队无法通过验收。
+
+计量仅覆盖已记录的快照与 Fleet 可见的运行用量，不重读实时工作树，也不覆盖宿主未上报的根会话消耗。`knownTokens` 和 `lateUsage` 仍按原口径展示，迟到用量不会改写调度终态或历史评测。
