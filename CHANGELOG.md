@@ -36,6 +36,7 @@
 
 ### Changed
 
+- 成本策略 P1：讨论室默认不限 token（`--tokens 0`），缺测 usage 记为 null 并继续，显式正上限仍可预算止损；轮次/输出/时间默认值与上限分离（轮次 1–6、输出上限 65536 字节、单次 timeout 上限 10 分钟、墙钟上限 30 分钟）；新增约 6 轮中总结最后一轮。订阅限流/额度/余额不足错误改为中文人话提示，保留工作树与会话、不自动切换、不绕过额度；HostQuota 默认仅 warning 不阻断，显式暂停仍生效，熔断 10 分钟与重试/fallback 语义不变。
 - 成本策略 P0：`fleet_team_report.production` 与计量完整性解耦，`metering` 仅作独立观测；静态团队 `totalBudgetTokens` / `tasks[].budgetTokens` 支持显式 `null` 表示不设 token 上限，正整数上限旧语义不变，缺失/0 仍拒绝；Foreman 只在非 null 时执行预算止损，无上限团队仍记录用量并可正常返工/重试/集成。报告与设置页团队视图明确显示「未设 token 上限」及独立计量观测；旧 v2 planDigest/fileHash、旧账本 v1/v2、M5 `48ebb050…` 与 M6 `28c7c66d…` 均保持不变，单票 `maxTicketTokens: 0` 与 `pauseOnLowQuota: false` 默认不变。
 - M6-B 讨论室默认仍关闭且默认 mock；真实 Codex/DS 适配器认证、运行时权限与端到端行为待宿主验证。M6-Pilot runner/host 真实入口暂锁；M5 协议 hash `48ebb050…`、旧 1.5×/No-Go 和历史结果不变。
 - M6-B 轻量审批路径复用审批文件白名单/权限/有效期/会话/基线/模板/摘要校验；团队设置页视图仅在启用时请求接口；独立讨论室原型默认 mock-only 且结论仅供建议。

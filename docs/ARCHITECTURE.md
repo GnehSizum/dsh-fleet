@@ -21,7 +21,7 @@
 - [ADR 索引](adr/README.md)记录 DEP 命名、单一执行主权、单一拆分责任方及默认关闭厂商编排的约束。
 - [集群架构](CLUSTER-ARCHITECTURE.md)描述协作设计。当前静态团队由宿主审批，默认关闭，旧 v1/v2 JSON 只读导入 SQLite v15。当前注册条件见[预设](PRESETS.md)。
 - [路线](ROADMAP.md)区分已交付能力与后续模块。早期[设计记录](archive/design.md)仅供追溯。
-- 团队只读观测通过 `GET /fleet/api/teams*` 与设置页团队视图提供，团队取消走受信宿主入口；独立 `scripts/discussion-room.mjs` 默认关闭、mock 默认，可显式启用受控只读 Codex/DS 适配器（Agy 禁用），仍不进入核心工具、调度或审批链。M6-Pilot 新协议仅离线预检，真实 runner 入口待宿主单独授权；旧 M5 冻结协议与历史结论保留。
+- 团队只读观测通过 `GET /fleet/api/teams*` 与设置页团队视图提供，团队取消走受信宿主入口；独立 `scripts/discussion-room.mjs` 默认关闭、mock 默认、默认不限 token（显式正预算仍可停损），可显式启用受控只读 Codex/DS 适配器（Agy 禁用），仍不进入核心工具、调度或审批链。订阅限流/额度失败的提示保留工作树与会话、不自动切换；HostQuota 默认仅观测警告。M6-Pilot 新协议仅离线预检，真实 runner 入口待宿主单独授权；旧 M5 冻结协议与历史结论保留。
 
 ## 开发验证
 

@@ -139,7 +139,9 @@ node scripts/discussion-room.mjs --enable --adapter codex --state-dir /private/r
 node scripts/discussion-room.mjs --enable --adapter ds --state-dir /private/room-state --room demo --topic "议题"
 ```
 
-默认 `--adapter mock`（离线、不调用模型）。支持确定性三轮主持（独立发言/交叉回应/收敛）、并行生成顺序写入、人工插话与终止、追加式脱敏 `messages.jsonl`、幂等重放和轮次/预算/墙钟上限。`--adapter codex` 强制只读沙箱、禁用子代理及两代 multi-agent 等危险能力、使用私有房间目录；`--adapter ds` 仅接受本机已审阅 stock headless 预设摘要、隔离 DSH_HOME 且强制 read-only/never；`agy` 无受控只读接线继续禁用。真实认证/权限/端到端行为尚未验证；讨论结论仅作建议，不能用于审批、验收或派工。
+默认 `--adapter mock`（离线、不调用模型）。默认不限 token（`--tokens 0`），缺测 usage 记为 `null` 并继续；显式正安全整数才启用全房间上限并在缺测时保守停止 `unknown_usage`。默认 3 轮（1–6），单轮输出默认 16384 字节（最大 65536），单次 timeout 默认 120000 ms（最大 600000），总墙钟默认 600000 ms（最大 1800000）。支持确定性多轮主持、并行生成顺序写入、人工插话与终止、追加式脱敏 `messages.jsonl`、幂等重放；保留只读隔离、脱敏和越权输出拒绝。`--adapter codex` 强制只读沙箱、禁用子代理及两代 multi-agent 等危险能力、使用私有房间目录；`--adapter ds` 仅接受本机已审阅 stock headless 预设摘要、隔离 DSH_HOME 且强制 read-only/never；`agy` 无受控只读接线继续禁用。真实认证/权限/端到端行为尚未验证；讨论结论仅作建议，不能用于审批、验收或派工。
+
+订阅限流与额度：真实执行返回 429/限流/额度/余额不足时，Fleet 给出中文提示并保留工作树、会话与已有改动，提示稍后重试或自行选择其他已授权执行器；默认不自动切换、不绕过额度。单执行器熔断约 10 分钟后恢复。可选 HostQuota 快照默认仅记录 warning，不阻断派工；仅显式 `pauseOnLowQuota: true` 才以 `low_quota` 拒绝启动。
 
 ### M6-Pilot 离线预检（M6-B）
 

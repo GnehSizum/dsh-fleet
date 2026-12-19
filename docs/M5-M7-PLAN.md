@@ -41,6 +41,11 @@
 - 生产验收：`fleet_team_report` 新增只读 `production` 三阶段判定（accepted/rejected/unproven）与原因，逐票原因见 `productionReasons`；旧计划不补推证明，详见[判定矩阵](VERIFIER.md#团队生产验收矩阵)。
 - 清理已删除 UI 的死依赖、补全 `agy.enabled:false` 示例并同步路由/验收/预设/评测文档；`cluster` 参数因兼容测试保留并标记弃用。
 
+### 成本限制重设计 P1（已完成 2026-12-19，提交 `7aadc03`、`6ecb7a9`）
+
+- **讨论室 P1**：默认 `--tokens 0`（不限），缺测 usage 记为 `null` 并继续；仅显式正安全整数启用全房间 token 硬上限，并在缺测时保守停止 `unknown_usage`。默认参数与安全上限分离：`rounds` 默认 3 / 允许 1–6，`roundBytes` 默认 16384 / 最大 65536，单次 `timeoutMs` 默认 120000 / 最大 600000，`wallMs` 默认 600000 / 最大 1800000；保留默认关闭、mock 默认、受控只读 Codex/DS 适配器与 Agy 禁用，真实模型仍需宿主验证。
+- **订阅限流/额度 P1**：识别 429/rate-limit/配额/余额不足等证据并输出清晰中文提示（保留工作树、会话与改动，提示可等待恢复或自行选择其他已授权执行器，不自动切换/不绕过额度），认证/地区/模型不可用仍按原分类；`circuitFailure` 不再误称全是地区/认证错误；HostQuota 默认仅 warning 不阻断启动，显式 `pauseOnLowQuota: true` 才拒绝，异常快照不阻断；不改变重试、熔断时长、fallback 默认关闭或数据库。
+
 ### 成本限制重设计 P0（已完成 2026-12-19，提交 `326aa91`）
 
 - 日常定位改为**成果优先、订阅制默认不设 token 上限**：单票 `budget.maxTicketTokens` 默认仍为 0（不限），`pauseOnLowQuota` 默认 false（不自动暂停）；HostQuota 缺失不影响派工。
