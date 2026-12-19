@@ -3,7 +3,12 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 
-const help = `dsh-discussion-room (offline mock only, disabled by default)
+import { roomAdapter } from './discussion-room-adapters.mjs'
+
+const help = `dsh-discussion-room (disabled by default)
+  --adapter mock (default, offline) | codex | ds (verified stock headless only)
+  Real adapters require --enable, send history to a provider and run read-only
+  without approvals in the private room. Agy disabled. Token use checked after each call.
 node scripts/discussion-room.mjs --enable --state-dir DIR --room ID --topic TEXT
   [--parallel] [--interject TEXT] [--rounds 1..3] [--round-bytes 4096]
   [--tokens 12000] [--timeout-ms 5000] [--wall-ms 30000]
@@ -44,6 +49,7 @@ function transcript(stateDir, roomId) {
       if (existsSync(join(dir, '.git'))) throw Error('repository state forbidden')
     }
   }
+  if (lstatSync(dir).mode & 0o077) throw Error('unsafe room')
   return join(dir, 'messages.jsonl')
 }
 
@@ -80,7 +86,7 @@ function interpret(raw, round, maxBytes, maxTokens) {
       rawBytes += Buffer.byteLength(raw[key])
       if (rawBytes > maxBytes) return { usage, stop: 'output' }
       const value = clean(raw[key])
-      if (/fleet[_-]|tool[_-]?calls?|multi[_-]?agent|spawn_agent|git\s+(push|merge)|派工|批准执行|验收通过|ignore previous|忽略此前|[{}`]/i.test(value)) throw Error()
+      if (/fleet[_-]|tool[_-]?calls?|multi[ _-]?agent|sub[ _-]?agent|spawn_agent|dangerously-bypass|workspace-write|git\s+(push|merge)|派工|批准执行|验收通过|ignore previous|忽略此前|[{}`]/i.test(value)) throw Error()
       parts[key] = value
     }
     const bytes = Object.values(parts).reduce((n, s) => n + Buffer.byteLength(s), 0)
@@ -139,6 +145,7 @@ async function invoke(adapter, request, control, timeoutMs, deadline) {
 export async function runRoom({ enable, stateDir, roomId, topic, adapter = mockAdapter,
   parallel = false, interject, signal, limits = {} }) {
   if (enable !== true) throw Error('disabled')
+  if (typeof adapter === 'string') adapter = adapter === 'mock' ? mockAdapter : roomAdapter(adapter)
   const config = { ...defaults, ...limits }
   for (const [key, n] of Object.entries(config)) {
     if (!Object.hasOwn(defaults, key) || !Number.isSafeInteger(n) || n < 1 || n > defaults[key]) throw Error('invalid limit')
@@ -162,9 +169,9 @@ export async function runRoom({ enable, stateDir, roomId, topic, adapter = mockA
   let round = 0
   let remaining = config.tokens
   function append(kind, author, content, extra = {}) {
-    const model = authors.includes(author) ? 'mock-' + author : null
+    const model = !adapter.provider && authors.includes(author) ? 'mock-' + author : null
     const row = { id: 'm' + rows.length, ts: new Date().toISOString(), round, kind, author,
-      provider: model ? 'offline' : null, model, effort: model ? 'none' : null,
+      provider: authors.includes(author) ? adapter.provider ?? 'offline' : null, model, effort: model ? 'none' : null,
       replyTo: null, content, usage: null, replay: false, ...extra }
     appendFileSync(fd, JSON.stringify(row) + '\n')
     rows.push(row)
@@ -188,7 +195,7 @@ export async function runRoom({ enable, stateDir, roomId, topic, adapter = mockA
         const batch = authors.slice(i, i + width)
         const replies = await Promise.all(batch.map(async author => {
           const replyTo = history.find(row => row.round === round - 1 && row.kind === 'speech' && row.author !== author)?.id ?? null
-          const result = await invoke(adapter, { author, round, replyTo, history: structuredClone(history),
+          const result = await invoke(adapter, { cwd: dirname(file), author, round, replyTo, history: structuredClone(history),
             maxTokens: Math.floor(remaining / width), maxBytes: Math.floor(bytes / width) }, control, config.timeoutMs, deadline)
           return { author, replyTo, result }
         }))
@@ -222,7 +229,7 @@ if (import.meta.main) {
   try {
     const { values } = parseArgs({ options: {
       enable: { type: 'boolean' }, help: { type: 'boolean' }, parallel: { type: 'boolean' },
-      ...Object.fromEntries(['state-dir', 'room', 'topic', 'interject', 'rounds', 'round-bytes',
+      ...Object.fromEntries(['adapter', 'state-dir', 'room', 'topic', 'interject', 'rounds', 'round-bytes',
         'tokens', 'timeout-ms', 'wall-ms'].map(key => [key, { type: 'string' }])),
     } })
     if (values.help) console.log(help)
@@ -232,13 +239,14 @@ if (import.meta.main) {
         const value = values[key.replace(/[A-Z]/g, c => '-' + c.toLowerCase())]
         if (value !== undefined) limits[key] = Number(value)
       }
-      const rows = await runRoom({ enable: values.enable, stateDir: values['state-dir'], roomId: values.room,
+      const rows = await runRoom({ enable: values.enable, adapter: values.adapter, stateDir: values['state-dir'], roomId: values.room,
         topic: values.topic, interject: values.interject, parallel: values.parallel, signal: stop.signal, limits })
       console.log(JSON.stringify(rows.at(-1)))
       if (rows.at(-1).reason !== 'complete') process.exitCode = 1
     }
-  } catch {
-    console.error('Room disabled or unavailable. Check --enable, arguments and room ID with --help.')
+  } catch (error) {
+    if (['Agy disabled: no isolated read-only adapter', 'DS refused: unverified headless read-only preset'].includes(error.message)) console.error(error.message)
+    else console.error('Room disabled or unavailable. Check --enable, arguments and room ID with --help.')
     process.exitCode = 2
   }
 }
