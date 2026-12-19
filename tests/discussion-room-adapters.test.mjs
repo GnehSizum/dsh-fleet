@@ -59,6 +59,7 @@ it('gates the CLI, refuses Agy and unverified DS, and invokes only the selected 
   const seen = JSON.parse(read('seen'))
   expect(seen.cwd).toBe(cwd)
   expect(seen.prompt).toContain('讨论')
+  expect(JSON.parse(seen.prompt.split('\n').at(-1)).maxTokens).toBe(8)
   expect(seen.args).toEqual(['-a', 'never', 'exec', '-s', 'read-only', '--no-subagents',
     '--disable', 'multi_agent', '--disable', 'multi_agent_v2', '--disable', 'shell_tool',
     '--disable', 'apps', '--disable', 'hooks', '--ignore-user-config', '--ignore-rules',
@@ -83,9 +84,15 @@ it('isolates the headless profile, overrides inherited permissions and sums step
 it.each([
   ['codex', [message('结论'), { type: 'turn.completed' }]],
   ['ds', [step, { type: 'status', phase: 'step_end' }, final]],
-])('stops on missing %s usage', async (name, events) => {
+])('only stops on missing %s usage with a cap', async (name, events) => {
   fake(events)
-  const rows = await run(name)
+  const uncapped = await run(name, { limits: { rounds: 4 } })
+  expect(uncapped.at(-1).reason).toBe('complete')
+  expect(uncapped[1]).toMatchObject({ usage: null, content: '结论' })
+  const { prompt } = JSON.parse(read('seen'))
+  expect(prompt).toContain('总结共识')
+  expect(prompt).not.toContain('maxTokens')
+  const rows = await run(name, { roomId: 'capped', limits: { tokens: 8 } })
   expect(rows[1]).toMatchObject({ usage: null, content: '结论' })
   expect(rows.at(-1).reason).toBe('unknown_usage')
 })

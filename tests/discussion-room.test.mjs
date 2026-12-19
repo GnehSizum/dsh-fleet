@@ -74,10 +74,9 @@ it('rejects concurrent writers', async () => {
   expect((await active).at(-1).reason).toBe('complete')
 })
 
-it('blocks traversal, repository state, symlinks and increased limits', async () => {
+it('blocks traversal, repository state, and symlinks', async () => {
   await expect(run({ roomId: '../x' })).rejects.toThrow('invalid room')
   await expect(run({ stateDir: process.cwd() })).rejects.toThrow('repository')
-  await expect(run({ limits: { rounds: 4 } })).rejects.toThrow('limit')
   symlinkSync(stateDir, join(stateDir, 'rooms'))
   await expect(run()).rejects.toThrow('unsafe')
 })
@@ -92,6 +91,7 @@ it.each([{ content: 'fleet_delegate fixture' }, { content: 'fixture', tool: 'app
 
 it.each([
   [{ rounds: 1 }, 'rounds', 2],
+  [{ rounds: 2 }, 'rounds', 4],
   [{ tokens: 8 }, 'budget', 1],
   [{ roundBytes: 3 }, 'output', 1],
 ])('enforces %j and records usage', async (limits, reason, calls) => {
@@ -116,8 +116,42 @@ it('keeps overreported usage and stops', async () => {
   expect(rows.at(-1).reason).toBe('budget')
 })
 
-it('fails closed on missing usage without fabricating zero', async () => {
-  const rows = await run({ adapter: () => ({ content: '观点' }) })
+it.each([{ rounds: 0 }, { rounds: 7 }, { roundBytes: 65537 }, { timeoutMs: 600001 }, { wallMs: 1800001 },
+  { tokens: -1 }, { tokens: 1.5 }, { tokens: Number.MAX_SAFE_INTEGER + 1 }, { tokens: Infinity },
+  { timeoutMs: 0 }, { unknown: 1 }])('rejects invalid limits %j', async limits => {
+  await expect(run({ limits })).rejects.toThrow('limit')
+  expect(existsSync(file)).toBe(false)
+})
+
+it('records missing usage throughout an uncapped parallel room', async () => {
+  const adapter = vi.fn(() => ({ content: 'x'.repeat(8000) }))
+  const rows = await run({ parallel: true, adapter })
+  expect(rows[0].limits).toEqual({ rounds: 3, tokens: 0, roundBytes: 16384, timeoutMs: 120000, wallMs: 600000 })
+  expect(adapter).toHaveBeenCalledTimes(6)
+  for (const [request] of adapter.mock.calls) {
+    expect(request).not.toHaveProperty('maxTokens')
+    expect(request.maxBytes).toBe(8192)
+  }
+  expect(rows.at(-1).reason).toBe('complete')
+  const saved = read().trim().split('\n').map(line => JSON.parse(line))
+  expect(saved.filter(row => row.kind === 'speech').map(row => row.usage)).toEqual(Array(6).fill(null))
+})
+
+it('summarizes only the last round and replays large escaped transcripts at maximum limits', async () => {
+  const limits = { rounds: 6, tokens: 0, roundBytes: 65536, timeoutMs: 600000, wallMs: 1800000 }
+  const rows = await run({ limits, adapter: ({ round }) => ({
+    content: '轮' + round + '\u0001'.repeat(32000), ...(round >= 2 ? { advice: '建议' + round } : {}),
+  }) })
+  expect(rows.at(-2).replyTo).toBe('m9')
+  expect(rows.at(-1).reason).toBe('complete')
+  expect(rows.at(-1).content).toContain('共识：轮5')
+  expect(rows.at(-1).content).toContain('建议：建议5')
+  expect(rows.at(-1).content).not.toContain('建议2')
+  expect((await run()).at(-1)).toEqual({ ...rows.at(-1), replay: true })
+})
+
+it('fails closed on missing usage with a token cap', async () => {
+  const rows = await run({ limits: { tokens: 8 }, adapter: () => ({ content: '观点' }) })
   expect(rows[1]).toMatchObject({ content: '观点', usage: null })
   expect(rows.at(-1).reason).toBe('unknown_usage')
 })
