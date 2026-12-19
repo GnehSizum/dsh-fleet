@@ -11,7 +11,7 @@ import { AgyAdapter } from '../executors/agy.ts'
 import { CodexAdapter } from '../executors/codex.ts'
 import { DsAdapter, DsBindingError } from '../executors/ds.ts'
 import { AgyCapabilityGuard } from '../executors/guard.ts'
-import { tokens } from '../store/cost.ts'
+import { dshUsage, tokens } from '../store/cost.ts'
 import { TicketStore, type ContinuationResult, type TeamBinding, type Ticket, type TicketQuery } from '../store/db.ts'
 import { Foreman } from '../team/foreman.ts'
 import { recordedTree } from '../team/snapshot.ts'
@@ -90,7 +90,7 @@ export class FleetRuntime {
       ctx.logger.warn('Host quota unavailable. Fleet budget.lowQuotaPercent and pauseOnLowQuota are inactive.')
     }
     this.policyRevision = judgeRevision(config.judge)
-    const reviewer = new Judge(ctx, config.judge, audit, this.policyRevision)
+    const reviewer = new Judge(ctx, config.judge, audit, this.policyRevision, this.store)
     const judge: ToolJudge = {
       review: reviewer.review.bind(reviewer),
       currentRevision: () => {
@@ -270,12 +270,19 @@ export class FleetRuntime {
         const chunk = event.data.stream?.findLast(item => item.type === 'chunk' && item.chunk.type === 'usage')
         const usage = (event.type === 'assistant/message' && event.data.usage) ||
           (chunk?.type === 'chunk' && chunk.chunk.type === 'usage' && chunk.chunk.usage)
-        if (!usage) return
+        // The message and its last stream snapshot describe the same step.
+        if (!usage && event.type !== 'assistant/attempt') return
+        const step = usage ? dshUsage(usage) : {}
         if (verifier) {
-          // DSH reports disjoint cached and uncached prompt counts. A message and its stream describe one step.
-          const inputTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
-          verifier.steps.set(event.seq, tokens({ ...usage, inputTokens }))
-        } else if (turn) this.store.recordUsage(turn.runId, usage, turn.source, event.seq)
+          if (!usage && verifier.steps.has(event.seq)) return
+          verifier.steps.set(event.seq, tokens(step))
+          if (!usage) {
+            const run = this.store.getRun(verifier.runId)
+            if (run) this.store.appendAudit(run.ticketId, 'verifier', 'usage_missing', JSON.stringify({
+              runId: verifier.runId, eventId: session.id, seq: event.seq,
+            }))
+          }
+        } else if (turn) this.store.recordUsage(turn.runId, step, turn.source, event.seq)
       })
     } catch (error) {
       this.ctx.logger.warn('Fleet agent hooks unavailable; trying existing agents: %s', redact(String(error)))

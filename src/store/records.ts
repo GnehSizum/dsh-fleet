@@ -480,7 +480,8 @@ export abstract class TicketRecords {
 
   recordUsage(runId: string, usage: Usage, source: 'executor' | 'notification' = 'executor', seq = -1) {
     const { inputTokens: input, outputTokens: output, totalTokens: total } = tokens(usage)
-    if (input === null && output === null && total === null) return
+    // A sequenced DSH attempt with no counters is an observed gap, recoverable by a late snapshot.
+    if (seq === -1 && input === null && output === null && total === null) return
     // CLI events and final results repeat the same snapshot. DSH steps have distinct sequence numbers.
     this.db.prepare(`INSERT INTO run_usage VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id, source, seq) DO UPDATE SET

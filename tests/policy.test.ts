@@ -153,3 +153,8 @@ it.each(['swarm', 'teamwork', 'run_workflow', 'spawn_subagent', 'collab_tool_cal
     decision: 'deny', rule: 'nested_orchestration', reason: expect.stringContaining(name),
   })
 })
+
+it.each(['subagent_codex', 'spawn_agent', 'agent_team', 'mcp.workflow.read'])('hard denies DSH %s before command review', name => {
+  expect(classifyDshTool({ name, args: { command: 'sudo true' } }, { cwd: '/work' }))
+    .toMatchObject({ decision: 'deny', rule: 'nested_orchestration' })
+})

@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { DeploymentConfig } from '../deployment.ts'
 import { redRuleSummary, temporaryRoots } from '../permissions/policy.ts'
+import { dshUsage, tokens, type TokenSummary } from '../store/cost.ts'
 import type { TicketStore } from '../store/db.ts'
 import { service } from './service.ts'
 
@@ -101,6 +102,7 @@ const verdictSchema = z.strictObject({
   reason: z.string().trim().min(1).max(200),
 })
 type Verdict = z.infer<typeof verdictSchema>
+type ModelCall = { startedAt: number; usage?: TokenSummary }
 type ModelVerdict = Verdict & { error?: 'timeout' | 'invalid_response' | 'unavailable' }
 
 const l2System = [
@@ -140,6 +142,8 @@ export function judgeRevision(config: DeploymentConfig['judge']): number {
 }
 
 export class Judge {
+  // The same request crosses L2 and L3. Never rebind an escalation to a newer generation.
+  private readonly bindings = new WeakMap<JudgeRequest, string | undefined>()
   private readonly cache = new Map<string, { verdict: Verdict; expires: number }>()
 
   constructor(
@@ -147,13 +151,20 @@ export class Judge {
     private readonly config: DeploymentConfig['judge'],
     private readonly audit?: TicketStore['appendAudit'],
     readonly revision = 0,
+    private readonly store?: Pick<TicketStore, 'getTicket' | 'isRunCurrent' | 'recordCost'>,
   ) {}
 
   async review(request: JudgeRequest, worktree = request.cwd, action = 'tool_call', tier: Tier = 'L2'): Promise<JudgeVerdict> {
     const started = performance.now()
     const { ticketId, tool, command, path, cwd, signal } = request
+    if (this.store && (tier === 'L2' || !this.bindings.has(request))) {
+      const id = this.store.getTicket(ticketId)?.currentRunId
+      this.bindings.set(request, id && this.store.isRunCurrent(id) ? id : undefined)
+    }
+    const runId = this.bindings.get(request)
     const rule = rules[tier]
     const enabled = this.config.enabled && (tier === 'L2' || this.config.l3.enabled)
+    const meter: { call?: ModelCall } = {}
     let reviewed: ModelVerdict
     let cached = false
     if (signal?.aborted) {
@@ -162,7 +173,7 @@ export class Judge {
       reviewed = { decision: 'deny', reason: tier === 'L2' ? 'Model judge disabled' : 'L3 reviewer disabled' }
     } else if (tier === 'L3') {
       // Even a cached L2 escalation requires a fresh, independent final decision.
-      reviewed = await this.requestVerdict(request, worktree, tier)
+      reviewed = await this.requestVerdict(request, worktree, tier, meter)
     } else {
       const key = JSON.stringify([this.revision, ticketId, tool, normalizeCommand(command), path, cwd, worktree])
       const hit = this.cache.get(key)
@@ -172,24 +183,41 @@ export class Judge {
         reviewed = hit.verdict
         cached = true
       } else {
-        reviewed = await this.requestVerdict(request, worktree, tier, key)
+        reviewed = await this.requestVerdict(request, worktree, tier, meter, key)
       }
     }
     const { decision, reason, error } = reviewed
+    const latencyMs = Math.round(performance.now() - started)
+    let excluded
+    if (meter.call) {
+      const { usage, startedAt } = meter.call
+      let recorded = false
+      try {
+        if (runId && this.store) recorded = this.store.recordCost({
+          runId, stage: 'judge', target: tier, eventId: randomUUID(), startedAt,
+          durationMs: Math.max(0, Date.now() - startedAt), failed: !!error || !!signal?.aborted, usage,
+        })
+      } catch {
+        this.ctx.logger?.warn('Could not record judge cost for ticket %s', ticketId)
+      }
+      if (!recorded) excluded = { tier, runId, usage: usage ?? null, reason: runId ? 'cost_unavailable' : 'no_bound_run' }
+    }
     try {
       this.audit?.(ticketId, rule, action, JSON.stringify({
         rule, tier, revision: this.revision, decision, tool, reason, ...(tier === 'L2' && { cached }),
         reasonCode: error ?? (signal?.aborted ? 'cancelled' : !enabled ? 'disabled' : decision),
         ...(error && { error }),
-        latencyMs: Math.round(performance.now() - started),
+        latencyMs,
       }))
+      if (excluded) this.audit?.(ticketId, 'telemetry', 'judge_usage_excluded', JSON.stringify(excluded))
     } catch {
       this.ctx.logger?.warn('Could not audit model judge decision for ticket %s', ticketId)
     }
     return { decision, reason, cached, revision: this.revision }
   }
 
-  private async requestVerdict(request: JudgeRequest, worktree: string, tier: Tier, key?: string): Promise<ModelVerdict> {
+  private async requestVerdict(request: JudgeRequest, worktree: string, tier: Tier, meter: { call?: ModelCall },
+    key?: string): Promise<ModelVerdict> {
     const { cacheTtlMs, l3 } = this.config
     const timeoutMs = tier === 'L3' ? l3.timeoutMs : this.config.timeoutMs
     const onUnavailable = tier === 'L3' ? 'deny' : this.config.onUnavailable
@@ -201,7 +229,7 @@ export class Judge {
     const onAbort = () => aborted.reject(signal.reason)
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      const streaming = this.askModel(request, worktree, tier, signal)
+      const streaming = this.askModel(request, worktree, tier, signal, meter)
       const verdict = await Promise.race([streaming, aborted.promise])
       signal.throwIfAborted()
       if (key && cacheTtlMs > 0) {
@@ -224,7 +252,7 @@ export class Judge {
   }
 
   private async askModel(
-    request: JudgeRequest, worktree: string, tier: Tier, signal: AbortSignal,
+    request: JudgeRequest, worktree: string, tier: Tier, signal: AbortSignal, meter: { call?: ModelCall },
   ): Promise<Verdict> {
     const llm = service<Llm>(this.ctx, 'llm')
     if (!llm) throw new Error('LLM service unavailable')
@@ -236,12 +264,17 @@ export class Judge {
     const data = reviewInput(request, worktree)
     let text = ''
     let finished = false
+    meter.call = { startedAt: Date.now() }
     for await (const chunk of llm.stream({ ...config, system: tier === 'L3' ? l3System : l2System, signal, tools: [],
       messages: [{ role: 'user', content: [{ type: 'text', text: data }] }],
     })) {
       signal.throwIfAborted()
       if (finished) throw new SyntaxError('Unexpected output after finish')
-      if (chunk.type === 'reasoning-delta' || chunk.type === 'usage') continue
+      if (chunk.type === 'usage') {
+        meter.call.usage = tokens(dshUsage(chunk.usage))
+        continue
+      }
+      if (chunk.type === 'reasoning-delta') continue
       if (chunk.type === 'text-delta') {
         text += chunk.text
         if (text.length > 4_096) throw new SyntaxError('Judge output exceeded limit')

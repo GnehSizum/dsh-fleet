@@ -1,3 +1,4 @@
+import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { DatabaseSync } from 'node:sqlite'
 import { redact } from '../app/redact.ts'
 import type { ScopeTier } from '../app/verifier.ts'
@@ -5,7 +6,7 @@ import type { Usage } from '../reports/schema.ts'
 import type { Ticket } from './types.ts'
 
 type WorkerStage = 'builder' | 'retry' | 'fallback'
-type Stage = WorkerStage | 'evidence' | 'verifier' | 'review' | 'notification'
+type Stage = WorkerStage | 'evidence' | 'verifier' | 'review' | 'judge' | 'notification'
 export type TokenSummary = { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null }
 
 export interface CostEvent {
@@ -35,10 +36,17 @@ export const tokenSums = `sum(input_tokens) AS inputTokens, sum(output_tokens) A
 // before SUM: a complete step must not hide a partial one in the same run.
 export function knownTokens(db: DatabaseSync, ticketId: string, source?: UsageSource, runId?: string): number | null {
   return db.prepare(`SELECT sum(CASE WHEN ? IS NULL THEN coalesce(total_tokens, input_tokens, output_tokens)
+      WHEN coalesce(total_tokens, input_tokens, output_tokens) IS NULL THEN NULL
       ELSE max(coalesce(total_tokens, 0), coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) END) AS known
     FROM runs JOIN run_usage USING (run_id) WHERE ticket_id = ? AND (? IS NULL OR source = ?)
       AND (? IS NULL OR run_id = ?)`)
     .get(runId ?? null, ticketId, source ?? null, source ?? null, runId ?? null, runId ?? null)!.known as number | null
+}
+
+// DSH separates cached and uncached prompt tokens. A provider total already includes both.
+export function dshUsage(usage: TokenUsage): Usage {
+  const { inputTokens, outputTokens, totalTokens, cacheReadTokens = 0, cacheWriteTokens = 0 } = usage
+  return { inputTokens: inputTokens + cacheReadTokens + cacheWriteTokens, outputTokens, totalTokens }
 }
 
 export function tokens(usage: Usage): TokenSummary {
@@ -180,7 +188,7 @@ export function summarizeEvents(events: CostRow[]) {
     total: summarize(events),
     stages: {
       builder: byStage('builder'), retry: byStage('retry'), fallback: byStage('fallback'),
-      evidence: byStage('evidence'), verifier: byStage('verifier'), review: byStage('review'),
+      evidence: byStage('evidence'), verifier: byStage('verifier'), review: byStage('review'), judge: byStage('judge'),
       notification: byStage('notification'),
     },
   }
@@ -190,17 +198,21 @@ export function summarizeCost(db: DatabaseSync, ticket: Ticket, filter?: CostFil
   const now = Date.now()
   const rows = workerCosts(db, ticket.id, now)
   type Stored = Omit<CostRow, 'partialUsage' | 'failed' | 'cacheHit' | 'snapshotHit' | 'replay'> & {
-    failed: number; cacheHit: number | null; snapshotHit: number | null; replay: number
+    missingAttempt: number; failed: number; cacheHit: number | null; snapshotHit: number | null; replay: number
   }
   const recorded = db.prepare(`SELECT e.event_id AS eventId, e.run_id AS runId, r.generation, e.stage, e.request_id AS requestId,
       coalesce(e.target, CASE e.stage WHEN 'verifier' THEN 'unknown' WHEN 'notification' THEN 'session' ELSE 'host' END)
         AS target, e.started_at AS startedAt, e.duration_ms AS durationMs, e.failed,
       e.input_tokens AS inputTokens, e.output_tokens AS outputTokens, e.total_tokens AS totalTokens,
+      CASE WHEN e.stage = 'verifier' AND e.total_tokens IS NOT NULL THEN EXISTS (
+        SELECT 1 FROM audit a WHERE a.ticket_id = r.ticket_id AND a.action = 'usage_missing' AND a.actor = 'verifier'
+          AND CASE WHEN json_valid(a.detail) THEN json_extract(a.detail, '$.eventId') = e.event_id END
+      ) END AS missingAttempt,
       e.scope_tier AS scopeTier, e.patch_bytes AS patchBytes, e.context_bytes AS contextBytes,
       e.verifier_input_bytes AS verifierInputBytes, e.cache_hit AS cacheHit, e.snapshot_hit AS snapshotHit, e.replay
     FROM runs r JOIN cost_events e USING (run_id) WHERE r.ticket_id = ? ORDER BY e.rowid`).all(ticket.id) as Stored[]
-  for (const row of recorded) {
-    rows.push({ ...row, failed: !!row.failed, replay: !!row.replay,
+  for (const { missingAttempt, ...row } of recorded) {
+    rows.push({ ...row, ...(missingAttempt && { partialUsage: true as const }), failed: !!row.failed, replay: !!row.replay,
       cacheHit: row.cacheHit === null ? null : !!row.cacheHit,
       snapshotHit: row.snapshotHit === null ? null : !!row.snapshotHit })
   }

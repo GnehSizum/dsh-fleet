@@ -174,10 +174,15 @@ function classifyWritePaths(paths: string[], cwd: string, resolvePath = (path: s
   return allow()
 }
 
-export function classify(toolCall: ToolCall, { cwd }: { cwd: string }): PolicyDecision {
-  const { name = '', kind, args = {}, locations = [] } = toolCall
+export function nestedDenial(name?: string): PolicyDecision | undefined {
   const nested = nestedOrchestration(name)
   if (nested) return { decision: 'deny', rule: 'nested_orchestration', reason: `Nested orchestration tool is disabled: ${nested}` }
+}
+
+export function classify(toolCall: ToolCall, { cwd }: { cwd: string }): PolicyDecision {
+  const { name = '', kind, args = {}, locations = [] } = toolCall
+  const denied = nestedDenial(name)
+  if (denied) return denied
   if (writeTools.has(name)) return classifyWritePaths(locations.map(({ path }) => path), cwd)
   if (readTools.has(name)) return allow()
   if (kind === 'edit' || kind === 'delete' || kind === 'move') {
@@ -228,6 +233,8 @@ export function classifyDshTool(
   { name, args }: { name: string; args: unknown },
   { cwd, workingDirectory = cwd }: { cwd: string; workingDirectory?: string },
 ): PolicyDecision {
+  const denied = nestedDenial(name)
+  if (denied) return denied
   const fields = args && typeof args === 'object' ? args as Record<string, unknown> : {}
   if (writeTools.has(name)) {
     if (name === 'str_replace_editor' && fields.command === 'view') return allow()

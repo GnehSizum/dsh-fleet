@@ -7,7 +7,8 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { parse } from 'yaml'
 import type { DsTurn, ProbeDetails, ProbeSpec, StartSpec } from '../executors/adapter.ts'
 import { DsBindingError, type DsHost } from '../executors/ds.ts'
-import { classifyDshTool, policyAuditDetail, type PolicyDecision } from '../permissions/policy.ts'
+import { ProcessStop } from '../executors/process.ts'
+import { classifyDshTool, nestedDenial, policyAuditDetail, type PolicyDecision } from '../permissions/policy.ts'
 import type { Ticket, TicketStore } from '../store/db.ts'
 import { checkToolVerdict, reviewToolCall, type ToolJudge } from './judge.ts'
 import type { ModelOptions } from './model-settings.ts'
@@ -137,6 +138,7 @@ function turnEnd(events: readonly SessionEvent[], promptId: string): number | un
 
 export class DshHost implements DsHost {
   private readonly promptIds = new Map<string, string>()
+  private readonly activePrompts = new Map<string, { violation?: ProcessStop }>()
   private readonly guards = new Map<Agent, { cwd?: string; dispose: () => void }>()
   private recoveryQuery?: SessionQuery
   private presets?: AgentPresets
@@ -261,13 +263,23 @@ export class DshHost implements DsHost {
         return { kind: 'deny', reason: new DsBindingError().message }
       }
       const workingDirectory = directory?.get(agent.session) ?? cwd
-      const result = name === 'run_code' && parent === undefined
-        ? this.classifyPtcTransport(args, agent)
+      const transport = name === 'run_code' && parent === undefined
+      const inner = transport ? ptcSdkTool(args) : undefined
+      const result = transport
+        ? this.classifyPtcTransport(inner, agent)
         : classifyDshTool({ name, args }, { cwd, workingDirectory })
       try {
-        this.audit?.(ticketId, 'policy', 'tool_call', policyAuditDetail(name, result))
+        const detail = result.rule === 'nested_orchestration'
+          ? JSON.stringify({ rule: result.rule, decision: result.decision, tool: inner ?? name, code: 'policy_violation' })
+          : policyAuditDetail(name, result)
+        this.audit?.(ticketId, 'policy', 'tool_call', detail)
       } catch {
         this.ctx.logger.warn('Could not audit L0 decision for DS worker %s', sessionId)
+      }
+      if (result.rule === 'nested_orchestration') {
+        const prompt = this.activePrompts.get(sessionId)
+        if (prompt) prompt.violation = new ProcessStop('policy_violation', result.reason)
+        agent.cancel?.({ kind: 'hook', reason: result.reason })
       }
       if (result.decision === 'deny') return { kind: 'deny', reason: result.reason }
       if (result.decision === 'allow') return next()
@@ -282,10 +294,11 @@ export class DshHost implements DsHost {
     this.guards.set(agent, { cwd, dispose })
   }
 
-  private classifyPtcTransport(args: unknown, agent: Agent): PolicyDecision {
+  private classifyPtcTransport(name: string | undefined, agent: Agent): PolicyDecision {
     // DSH reserves run_code for its PTC executor. Arbitrary programs have native
     // Node APIs, so permit only an SDK call whose nested dispatch re-enters this guard.
-    const name = ptcSdkTool(args)
+    const denied = nestedDenial(name)
+    if (denied) return denied
     if (name && this.ctx.tools.get(name, agent)) {
       return { decision: 'allow', rule: 'ptc_sdk_call', reason: 'Single guarded SDK call' }
     }
@@ -469,8 +482,15 @@ export class DshHost implements DsHost {
     this.guardWorker(agent, cwd, sessionId)
     onEvent?.({ type: 'ds_turn', turn })
     signal.throwIfAborted()
-    agent.followup({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
-    await agent.whenIdle()
+    const prompt: { violation?: ProcessStop } = {}
+    this.activePrompts.set(sessionId, prompt)
+    try {
+      agent.followup({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+      await agent.whenIdle()
+    } finally {
+      this.activePrompts.delete(sessionId)
+      if (prompt.violation) throw prompt.violation
+    }
     const endSeq = turnEnd(agent.session.snapshotEvents?.() ?? [], id)
     if (endSeq !== undefined) onEvent?.({ type: 'ds_turn', turn: { ...turn, endSeq } })
     signal.throwIfAborted()

@@ -29,7 +29,9 @@ function fixture(output: string, overrides: NonNullable<Parameters<typeof Config
   const get = vi.fn<(name: string) => typeof llm | undefined>(() => llm)
   const audit = vi.fn()
   const ctx = { get, logger: { warn: vi.fn() } } as unknown as Context
-  return { judge: new Judge(ctx, config, audit), llm, get, audit }
+  const store = { getTicket: vi.fn().mockReturnValue({ currentRunId: 'run' }), isRunCurrent: () => true,
+    recordCost: vi.fn().mockReturnValue(true) }
+  return { judge: new Judge(ctx, config, audit, 0, store), llm, get, audit, store }
 }
 
 afterEach(() => vi.useRealTimers())
@@ -230,4 +232,31 @@ it('keeps L3 disabled even when audit storage fails', async () => {
   })
   expect(llm.stream).toHaveBeenCalledOnce()
   expect(JSON.parse(audit.mock.calls[1][3])).toMatchObject({ tier: 'L3', rule: 'l3', reasonCode: 'disabled' })
+})
+
+it('binds L2 and L3 to the original live run and charges only actual calls', async () => {
+  const { judge, llm, audit, store: { getTicket, recordCost } } = fixture(allow)
+  getTicket.mockReturnValueOnce({ currentRunId: 'first' }).mockReturnValue({ currentRunId: 'second' })
+  llm.stream.mockImplementationOnce(async function* () {
+    yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+    yield { type: 'usage', usage: { inputTokens: 2, cacheReadTokens: 4, cacheWriteTokens: 3, outputTokens: 1 } }
+    yield* reply(escalate)
+  })
+  await reviewToolCall(judge, request, worktree)
+  await reviewToolCall(judge, request, worktree)
+  expect(recordCost.mock.calls.map(([event]) => event)).toMatchObject([
+    { stage: 'judge', runId: 'first', target: 'L2', usage: { inputTokens: 9, outputTokens: 1, totalTokens: 10 } },
+    { stage: 'judge', runId: 'first', target: 'L3', usage: undefined },
+    { stage: 'judge', runId: 'second', target: 'L3', usage: undefined },
+  ])
+  expect(audit).toHaveBeenCalledTimes(4)
+})
+
+it('audits missing judge usage separately when there is no live run', async () => {
+  const { judge, store, audit } = fixture(allow)
+  store.getTicket.mockReturnValue(undefined)
+  await judge.review(request)
+  expect(store.recordCost).not.toHaveBeenCalled()
+  expect(audit).toHaveBeenCalledWith('ticket', 'telemetry', 'judge_usage_excluded', expect.any(String))
+  expect(JSON.parse(audit.mock.calls[1][3])).toEqual({ tier: 'L2', reason: 'no_bound_run', usage: null })
 })
