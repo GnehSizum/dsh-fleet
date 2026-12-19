@@ -49,7 +49,10 @@
   - 证据截断/二进制差异不能通过：手动/自动审阅对 `truncated:true` 的 passed 返回 409 `evidence_truncated` 并不落库；旧通过回执重放同样阻断；团队生产验收新增 `truncated_evidence`；旧记录无标志不追溯补写。
   - 讨论室适配器透传代理/locale 环境、允许技术文本中的反引号/花括号与 `fleet_verify` 名称、拒绝真正越权/注入模式；DS 使用隔离临时 DSH_HOME 仅提取 DeepSeek 账户/设备/API Key 必要凭据，不泄露原始凭据；版本校验改为受审版本/预设摘要白名单，未知版本 fail-closed。
   - Agy bwrap 无模型探测见[AGY-BWRAP-PROBE](AGY-BWRAP-PROBE.md)：空笼下 `agy --help`/`agy acp --help` 可启动；实际认证/网络/写笼仍待阶段 1 验证，Agy 继续默认禁用。
-- **阶段 1（角色闭环，待推进）**：新增多后端 Gate 1 抽象，默认保持 `review.backend:'dsh'` 完全兼容；新增 Codex 只读 Verifier（私有空目录、read-only/never/ephemeral、禁用子代理/多智能体/shell/apps/hooks）与 Agy bwrap 空笼只读 Verifier + L0 零工具全拒绝；`auto` 按 builder 家族路由，目标缺失或身份未知时 fail-closed，不静默同家族/DSH 自审；Agy 增加 bwrap 工作树写笼后仅双重显式授权开放单票/静态团队，并与讨论室 Agy 共用隔离约束；加固 Codex/Agy 模型身份观测；DSH 根会话仅协调/审批提交/进度汇总/人话解释；离线双向路由/隔离拒绝测试后，由宿主单独批准轻量成果导向真实 E2E 冒烟（不设 token 成本比门禁），Agy/fallback/团队仍默认关闭，不自动 merge/push。
+- **阶段 1（角色闭环核心已完成 2026-12-19，提交 `03fa54d`、`1f443f9`、`e86bbcf`）**：
+  - Gate 1 多后端：`review.backend` 省略默认 dsh 完全兼容；Codex 只读 Verifier（空私有目录、read-only/never/ephemeral、禁用子代理/多智能体/shell/apps/hooks、严格 verdict schema、工具/未知事件拒绝、缺失用量 null、审计 `verifier_backend`）；Agy bwrap 空笼只读 Verifier（无仓库/HOME、只读系统/二进制、专用 ADC 单文件 `~/.config/dsh-fleet/agy-verifier-adc.json` 缺失即拒绝、ACP 零工具/权限全拒、Gemini 模型 ID 实际确认与漂移拒绝）；`auto` 按 builder 家族路由（非 gpt→Codex，gpt→Agy；目标缺失/未知身份 fail-closed，不回退同家族/DSH）。
+  - Agy 写笼：新增可选 `agy.isolation: 'bwrap' | 'tool-policy'`（省略保持旧行为，Agy 仍默认禁用）；bwrap 工作树写笼仅当前 worktree 可写、无共享 Git/宿主 HOME、专用 ADC；`bwrap-worktree` 隔离审计进入团队生产验收（缺失记 `agy_isolation_unproven`）；静态团队 Agy 任务须同时开启 `agy.enabled: true`、`agy.isolation: bwrap`、宿主审批文件哈希白名单且仅 implement，旧 codex/ds 计划与旧 planDigest/批准/账本兼容不变。
+  - 验证：核心 1119 项、评测 191 项通过（4 个真实模型 E2E 跳过）；Agy ADC/真实认证、网络与真实模型调用未验证，Agy/fallback/团队默认关闭保持；讨论室 Agy 适配器、DSH 人话汇总/根提示词示例与宿主批准的成果导向真实 E2E 冒烟为余项。
 - **阶段 2（大型项目体验，待推进）**：新增 `fleet_evidence_file` 分页取证与覆盖记录；将 500 文件/8 MiB/128 MiB 团队快照、Gate 0 10 分钟/maxCommands、review/Agy 超时改为可配置且在真实样本验证，流式/分片处理控制内存；优化 node_modules 安全挂载与 pnpm 软链；缓解长命令被 idle_timeout 误杀，保留墙钟硬止损；团队并发三处上限统一可配 1–4（默认仍 2）；补充 Python/Go/Rust 轻量反作弊。
 - **阶段 3（M7 按需）**：先做 M7-A 持久化 Integration Worktree + 人工交付摘要包（禁止自动 merge/commit/push，纳入 fleet-ops GC），在真实团队高频/手工合并痛点出现后启动；M7-B Success Auditor 仅在观测到逐票通过但组合语义漏检案例后按需复用外部只读 Verifier。
 - **M6-Pilot 定位**：`28c7c66d…` 冻结协议与历史复现保留，但不再作为默认成本比试点/准入门禁；新真实验证按成果与安全验收，usage 仅作观测；旧 M2.5/M5 历史结论不变。

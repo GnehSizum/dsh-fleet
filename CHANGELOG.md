@@ -39,6 +39,10 @@
 - 阶段 0：顶层证据 `truncated:true`（补丁超 64 KiB 或二进制差异）不再能获得 `passed`/`productionAccepted`；手动与自动审阅返回 409 `evidence_truncated`，旧通过回执重放同样阻断；团队生产验收新增 `truncated_evidence` 原因（旧记录无标志不追溯补写）。
 - 阶段 0：讨论室真实适配器修复代理/locale 环境透传、技术文本反引号/花括号误杀、DS 登录凭据隔离读取（临时 DSH_HOME、仅必要条目、失败 fail-closed）和受审 DSH 版本/预设摘要白名单；未知版本/篡改预设拒绝。
 
+### Added
+
+- 阶段 1-A/B：`review.backend` 多后端 Gate 1（省略默认 DSH 兼容）；新增 Codex 只读 Verifier、Agy bwrap 空笼只读 Verifier、`auto` 跨家族路由（gpt→Agy，其他→Codex，目标缺失/身份未知 fail-closed）；模型身份与隔离审计；Agy 可选 `isolation: bwrap` 工作树写笼与静态团队双重显式授权（默认仍禁用，缺隔离审计团队报告 `agy_isolation_unproven`）；M5/M6 冻结 hash 与旧默认配置不变。
+
 ### Changed
 
 - 成本策略 P1：讨论室默认不限 token（`--tokens 0`），缺测 usage 记为 null 并继续，显式正上限仍可预算止损；轮次/输出/时间默认值与上限分离（轮次 1–6、输出上限 65536 字节、单次 timeout 上限 10 分钟、墙钟上限 30 分钟）；新增约 6 轮中总结最后一轮。订阅限流/额度/余额不足错误改为中文人话提示，保留工作树与会话、不自动切换、不绕过额度；HostQuota 默认仅 warning 不阻断，显式暂停仍生效，熔断 10 分钟与重试/fallback 语义不变。

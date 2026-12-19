@@ -211,7 +211,7 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
 | `verification.isolation` | 单票 Gate 0 默认 `bwrap`，要求 Linux 和可用的 `/usr/bin/bwrap`。仅宿主可显式设为 `host`，详见[单票验证隔离](#单票验证隔离)。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
-| `review` | 默认启用，`agentPreset` 默认 `minimal`（只读），超时 180000 ms，`maxReworks` 默认 2。`requireCrossFamily` 默认 `true`，仅非生产调试可按[审查配置](VERIFIER.md)显式降级。 |
+| `review` | 默认启用，`agentPreset` 默认 `minimal`（只读），超时 180000 ms，`maxReworks` 默认 2。`requireCrossFamily` 默认 `true`，仅非生产调试可按[审查配置](VERIFIER.md)显式降级。可选 `backend: dsh|codex|agy|auto`（省略默认 dsh，兼容旧配置）；`codex: { model, effort? }` 指定只读 Codex 验收模型（省略时取显式 `codex.model`）；`auto` 按 builder 家族路由（gpt→Agy，其他已知家族→Codex，目标缺失/未知身份 fail-closed，不回退同家族）。 |
 | `budget` | `maxTicketTokens` 默认 `0`（不限制），`lowQuotaPercent` 默认 `10`，`pauseOnLowQuota` 默认 `false`。仅当适配器报告剩余比例低于阈值或额度用尽时告警，开启暂停后停止该次启动。 |
 | `fallback` | 默认关闭。只有同时显式配置 `agy: { enabled: true }` 和 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |

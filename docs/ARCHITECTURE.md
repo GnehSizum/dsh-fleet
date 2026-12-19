@@ -14,7 +14,7 @@
 
 ## 验收与恢复
 
-实现报告进入 ready 后，Gate 0 在宿主控制的隔离环境运行检查，Gate 1 对绑定到当前代次的证据作独立审查。变更证据后须重新取证。详见[验证契约](VERIFIER.md)。团队报告的 `production` 是对已记录工程证据的只读三态判定（accepted/rejected/unproven），调度 `succeeded` 不等于生产验收；`metering` 是独立的只读观测字段，用量缺测不阻断质量验收。顶层证据 `truncated:true`（补丁截断/二进制差异）不能通过审阅，手动/自动 passed 均返回 409 `evidence_truncated`；团队生产验收另核对 `truncated_evidence`。静态团队预算支持显式 `null` 表示该层不设 token 上限，正整数上限继续有效；冻结租约诊断、审计解冻和终态 worktree GC 通过 `fleet-ops` 完成，见[运维手册](OPERATOR.md#运维工具与计量口径m6-a)。当前自动 Gate 1 仍默认使用 DSH 子会话；下一阶段的外部 Verifier（Codex 只读、Agy bwrap 空笼只读）必须复用同一证据绑定、跨家族与 fail-closed 边界，Agy 在隔离验证前保持默认禁用。结果回传失败由补发队列处理，排查时先核对账本、trace 与会话归属，见[运维手册](OPERATOR.md#结果回传与补发队列)。
+实现报告进入 ready 后，Gate 0 在宿主控制的隔离环境运行检查，Gate 1 对绑定到当前代次的证据作独立审查。变更证据后须重新取证。详见[验证契约](VERIFIER.md)。团队报告的 `production` 是对已记录工程证据的只读三态判定（accepted/rejected/unproven），调度 `succeeded` 不等于生产验收；`metering` 是独立的只读观测字段，用量缺测不阻断质量验收。顶层证据 `truncated:true`（补丁截断/二进制差异）不能通过审阅，手动/自动 passed 均返回 409 `evidence_truncated`；团队生产验收另核对 `truncated_evidence`。静态团队预算支持显式 `null` 表示该层不设 token 上限，正整数上限继续有效；冻结租约诊断、审计解冻和终态 worktree GC 通过 `fleet-ops` 完成，见[运维手册](OPERATOR.md#运维工具与计量口径m6-a)。自动 Gate 1 默认仍使用 DSH 子会话，`review.backend` 可选 Codex 只读、Agy bwrap 空笼只读或按 builder 家族自动路由；所有外部后端复用同一证据绑定、截断拒绝、反作弊、跨家族与 fail-closed 边界，模型身份/隔离审计记录在既有审计与报告中。Agy 仍默认禁用，仅显式开启并配置 `isolation: bwrap`（只读审阅使用专用 ADC 单文件）后可用于单票/经宿主审批的静态团队；写笼仅暴露当前 worktree，无共享 Git，生产验收缺隔离审计时标 `agy_isolation_unproven`。真实认证/模型调用与宿主成果 E2E 仍待单独授权验证。结果回传失败由补发队列处理，排查时先核对账本、trace 与会话归属，见[运维手册](OPERATOR.md#结果回传与补发队列)。
 
 ## 决策和扩展边界
 
