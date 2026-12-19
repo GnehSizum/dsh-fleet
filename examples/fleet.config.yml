@@ -14,7 +14,7 @@
     verification:
       isolation: bwrap
     fallback:
-      enabled: false  # Set true to opt into a single Codex to Antigravity handoff.
+      enabled: false  # A Codex to Antigravity handoff also requires agy.enabled: true.
       from: codex
       to: agy
     deliver:
@@ -26,6 +26,7 @@
       # Set autoReview to false when using read-only.
       autoReview: true
     agy:
+      enabled: false
       model: gemini-4-neon-high
       timeoutMs: 900000
     ds:

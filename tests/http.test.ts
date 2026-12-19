@@ -241,7 +241,7 @@ it('maps session to initiatorSession and combines it with needs, state and kind'
   expect((await call(`${prefix}?session=${'a'.repeat(128)}`)).status).toBe(200)
 })
 
-it('forwards cluster and direct ticket queries', async () => {
+it('forwards deprecated session cluster and direct ticket queries', async () => {
   const { fleet, call } = fixture()
   expect((await call(`${prefix}?session=one&cluster=true&limit=50`)).status).toBe(200)
   expect(fleet.status).toHaveBeenLastCalledWith({ initiatorSession: 'one', cluster: true, limit: 50, offset: 0 })

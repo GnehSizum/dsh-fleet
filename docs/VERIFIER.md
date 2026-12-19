@@ -173,7 +173,7 @@ verification:
 
 ### 缓存与审计快照
 
-数据库自动升级到 v13，`reviews` 新增 `degraded` 和 `models`。升级后请重新取证。宿主结果按工单、代次、运行、HEAD 和 `commandsHash` 持久化，哈希覆盖命令、验证配置、完整补丁指纹和 `checksHash`。检查项的 id、命令、顺序或预期退出码变化，以及同一 HEAD 下的未提交改动，都会改变缓存键。重复取证、重启或审查可复用相同结果。审查和面板 GET 不启动脚本，需要验证但缓存缺失时返回 409，请先调用 `fleet_evidence`。
+数据库自动升级到 SQLite schema v15，`reviews` 保留 `degraded` 和 `models`。升级后请重新取证。宿主结果按工单、代次、运行、HEAD 和 `commandsHash` 持久化，哈希覆盖命令、验证配置、完整补丁指纹和 `checksHash`。检查项的 id、命令、顺序或预期退出码变化，以及同一 HEAD 下的未提交改动，都会改变缓存键。重复取证、重启或审查可复用相同结果。审查和面板 GET 不启动脚本，需要验证但缓存缺失时返回 409，请先调用 `fleet_evidence`。
 
 每次主动取证都要传完整检查集，省略等同于空数组。相同工单、代次、运行、报告和 HEAD 以最近成功取证的检查集为准。`evidenceDigest` 同时绑定 `checksHash`、`acceptanceChecks` 及汇总。手动审查直接传回本次摘要即可。更换检查集后须用新摘要和新请求 ID。
 
@@ -230,3 +230,21 @@ verification:
 与上一次实际返工相比，完整补丁指纹相同，或全部发现的关键签名相同，均返回 409 `rework_no_progress`。指纹复用取证的完整工作树指纹，覆盖 HEAD 和未提交内容。签名按 severity、file、message 比较，统一字符形式、大小写、空白、路径分隔符和开头的 `./`，忽略顺序、行号和证据摘录。两组空发现也视为相同。升级前的返工计入次数并比较发现，缺失的历史指纹不做推断。
 
 遇到这两种拒绝时不会写入本次审查或排队。请人工核实需求和补丁，必要时只记录结论。评测方法见 [Stage 1 评测规范](archive/EVAL-stage1.md)。
+
+## 团队生产验收矩阵
+
+`fleet_team_report` 只读取账本与 Store。调用成功仍返回 `status: 200`，生产交付看 `production.status` 和去重的 `production.reasons[]`。逐票原因见 `tasks[].productionReasons[]`。
+
+| 维度 | 生产验收条件 | 未满足时的示例 |
+| --- | --- | --- |
+| 调度 | 团队及所有任务均以 `succeeded` 结束 | `team_pending`、`task_failed` |
+| 审批 | 建队时有效的一次性宿主回执绑定 teamId 和 planDigest，派工绑定一致 | `missing_approval`、`approval_mismatch`、`binding_mismatch` |
+| 策略 | 显式要求 Gate 0 和 Verifier | `missing_verification_policy`、`gate0_not_required`、`verifier_not_required` |
+| 逐票证据 | 最后一次尝试通过 Gate 0，bwrap 隔离记录、当前代次、运行、报告、证据摘要和验收回执一致 | `gate0_unproven`、`isolation_unproven`、`stale_evidence` |
+| Gate 1 | 逐票 `productionAccepted=true`，独立 Verifier 实际执行、跨已知家族、未降级，审查与补丁匹配 | `missing_verifier`、`review_mismatch`、`cross_family_unproven`、`review_not_accepted` |
+| 集成 | 冻结了非空检查，`integration.status=passed` 且各票快照匹配 | 未配置仍显示 `skipped`，原因 `integration_not_configured`。另有 `integration_unproven`、`integration_tree_mismatch`、`integration_failed` |
+| 计量 | `metering.status=complete`，含重试、返工的所有尝试都有完整用量且与结算一致 | `unknown` 时见 `metering.reasons[]` 中的 `missing_usage`、`unknown_usage`、`late_usage`、`usage_mismatch` |
+
+团队或任务终态不成功、集成失败时为 `rejected`。其余有缺项、证据冲突或尚未完成时为 `unproven`。全部满足才为 `accepted`，原因数组为空。旧计划沿用原状态和逐票字段，不补推证明。审批重放或账本损坏仍可在读取阶段被拒绝。
+
+判定仅覆盖已记录的快照与 Fleet 可见的运行用量，不重读实时工作树，也不覆盖宿主未上报的根会话消耗。`knownTokens` 和 `lateUsage` 仍按原口径展示，迟到用量不会改写调度终态或历史评测。

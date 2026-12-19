@@ -18,6 +18,7 @@ const batchReadBody = z.strictObject({
 const redeliverBody = z.strictObject({ runKey: trimmedText.max(256) })
 const ticketQuery = z.object({
   state: z.enum(ticketStateFilters).optional(),
+  /** @deprecated Session preview compatibility only. */
   cluster: z.literal('true').transform(() => true as const).optional(),
   ticketId: ticketIdSchema.max(128).optional(),
   deliveryIssues: z.literal('true').transform(() => true as const).optional(),

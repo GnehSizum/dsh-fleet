@@ -336,7 +336,7 @@ it('returns the most recently updated session tickets before paginating', () => 
   }
 })
 
-it('selects active and pending session tickets before limiting the cluster preview', () => {
+it('selects active and pending session tickets before limiting the deprecated cluster preview', () => {
   vi.useFakeTimers({ toFake: ['Date'] })
   try {
     const initiatorSession = 'preview'

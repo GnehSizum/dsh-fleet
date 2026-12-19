@@ -1,18 +1,18 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-17 三方架构复盘更新 M5–M7 计划），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。M5 进行中。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-17 三方架构复盘更新 M5–M7 计划），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。M5-C2-v5 已执行，质量与并发通过，团队成本计量仍不完整。M6-A 尚未完成。
 > 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
 > 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](archive/PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](archive/EVAL-stage1.md)。
 
 ## 0. 当前路线结论
 
-当前路线收敛为 `M1 → M2 → M2.5 → M3 → M4`，按阶段退出条件推进，不跳阶段。宿主于 2026-12-16 决定暂缓成本门禁、优先完善架构功能，进入 M3/M4；新能力默认关闭，M4 并发硬上限 2，Agy 继续禁用，成本归因保留，后续再决定是否重跑成本验证：
+当前路线为 `M1 → M2 → M2.5 → M3 → M4 → M5 → M6 → M7`，按阶段退出条件推进，不跳阶段。宿主于 2026-12-16 决定暂缓成本门禁、优先完善架构功能，进入 M3/M4；新能力默认关闭，M4 并发硬上限 2，Agy 继续禁用，成本归因保留，后续再决定是否重跑成本验证：
 
 ```text
 M1  P0.5 执行器收口（三层关闸、idleTimeoutMs / maxDurationMs、进程组回收、文档口径）
  ↓
-M2  Gate 0/1 与并发保护（ownedPaths 租约、同 worktree 并发边界、反作弊分级、跨家族异构 Verifier、固定评测）
+M2  Gate 0/1 与并发保护（ownedPaths 租约、独立 worktree 并发边界、反作弊分级、跨家族异构 Verifier、固定评测）
  ↓
 M2.5 成本归因与降本 Go/No-Go（保留 1.5× 目标，宿主裁决是否进入团队阶段）
  ↓
@@ -21,7 +21,7 @@ M3  Phase 1A 团队状态基础（极简状态机、teamId/taskKey/原子 ledger
 M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个独立子目录任务并发）
 ```
 
-现有评测证明独立 Verifier 有价值，但 D 组成本为 C 组的 1.92× 耗时、2.09× token，超过原 1.5× 目标。因此 M2.5 是进入 M3/M4 前的硬门槛；未通过时允许在隔离环境继续降本，不允许默认启用、扩大并发或规模化推广。
+现有评测证明独立 Verifier 有价值，但 D 组成本为 C 组的 1.92× 耗时、2.09× token，超过原 1.5× 目标。M2.5 原定为进入 M3/M4 前的硬门槛，宿主已暂缓该门禁；未通过时允许在隔离环境继续降本，不允许默认启用、扩大并发或规模化推广。
 
 ## 1. 阶段目标与退出条件
 
@@ -47,12 +47,12 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 - `ownedPaths` 规范化、冲突检查和独占租约，包含 TTL 与续租；正常结束、取消、崩溃和超时统一回收，释放前先确认旧执行器停止。
 - 共享配置文件（`package.json`、lockfile、`tsconfig` 等）默认只读或全局互斥。
-- 同一 worktree 默认串行；仅当两个任务位于独立子目录、读写依赖无冲突、构建/测试缓存与资源独立、验证命令可限定作用域时允许双并发；全量构建/测试和全局差异检查在并发结束后统一执行。
+- 同一 worktree 不并发写入。仅当两个任务位于独立 worktree、读写依赖无冲突、构建/测试缓存与资源独立、验证命令可限定作用域时允许双并发；全量构建/测试和全局差异检查在并发结束后统一执行。
 - Gate 0 增量反作弊扫描：高置信信号（新增无因 `.skip`/`.only`、断言骤降、新增 `@ts-ignore`/`@ts-expect-error`/`eslint-disable`）硬阻断；中置信信号交 Gate 1 复核，保留原始差异和判定依据。
 - Gate 1 异构校验按实际 provider + 规范化 model family 跨家族判定，生产验证优先跨 provider；身份不可确认时拒绝通过；非生产调试降级需宿主显式签字并写审计，结果不得用于生产验收。
 - 沿用固定 8×4×3 评测并分别报告质量与成本结果。
 
-实现说明：当前 Fleet 为每张工单使用独立 worktree，因此并发保护以**仓库级路径独占租约**落地：路径重叠、父子目录、符号链接别名和共享配置自动串行；声明路径完全不相交的工单可在并发与池允许时并行，全量构建/测试与全局差异检查仍在各票取证/审查阶段执行。同 worktree 内多任务共享写入属于 M3/M4 团队能力，届时沿用同一租约边界。固定 8×4×3 评测资产及离线注入、跨票回放、P2 readiness/成本测试在 `pnpm check` 中复跑通过（47 个测试文件，840 passed / 4 skipped），质量门槛未削弱；本轮未再次发起 96 次真实模型配对运行，Stage 1 成本记录保持不变并进入 M2.5 成本门禁。
+实现说明：当前 Fleet 为每张工单使用独立 worktree，因此并发保护以**仓库级路径独占租约**落地：路径重叠、父子目录、符号链接别名和共享配置自动串行；声明路径完全不相交的工单可在并发与池允许时并行，全量构建/测试与全局差异检查仍在各票取证/审查阶段执行。M3/M4 团队也沿用每票独立 worktree。固定 8×4×3 评测资产及离线注入、跨票回放、P2 readiness/成本测试在 `pnpm check` 中复跑通过（47 个测试文件，840 passed / 4 skipped），质量门槛未削弱；本轮未再次发起 96 次真实模型配对运行，Stage 1 成本记录保持不变并进入 M2.5 成本门禁。
 
 退出条件：路径重叠、父子目录、符号链接、并发竞争与租约回收测试通过；双并发准入与串行回退测试通过；反作弊对抗集与合法重构对照通过；异构身份未知/同家族正确阻断；固定评测完成且不削弱既有质量门槛。
 
@@ -69,7 +69,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 退出条件：分项归因与降本前后同条件对比完成，质量无退化，宿主明确维持或重定义成本口径并签字；通过前不得进入 M3/M4。
 
-实现与决议：追加 SQLite v14 成本归因事件，按工单/代次/run/`requestId`/阶段记录 builder、retry/fallback、evidence、verifier、review/notification 的耗时、输入输出 token、失败消耗、缓存命中与字节数，并保持 `run_usage` 与回放去重；低风险降本实现 Context Pack 精简（固定样例 447→368 字节）、Verifier 精简/diff-only 输入与全层通过输出省略去重（M2.5-B 后固定样例：纯文档 6881→3649、源码 6878→3648、测试 6884→3653、配置 6878→3648、混合 6896→3665 字节）及按 `docs/tests/source/config/mixed` 的安全分层输入，未绕过任何校验。固定基线脚本显示 D/C 耗时 1.92×、token 2.09×，未达 1.5×。宿主第 2 版真实配对复测 `M25-B-v1-rev2` 已完成 96/96：D 组 24/24 最终成功、0 误通过；D/C 耗时 **2.71×**，token 因 C 组 1 个样本遥测缺测无法正式判定（已知比值 2.48×）；详见 [M25-REV2-RESULTS](../evals/stage1/formal/M25-REV2-RESULTS.md)。按门禁维持 **No-Go**，不进入 M3/M4；累计与独立盲判、附加场景、clean-control 和成本口径调整须在新的宿主批准后另行执行。
+实现与决议：SQLite v14 引入成本归因事件（当前 schema v15），按工单/代次/run/`requestId`/阶段记录 builder、retry/fallback、evidence、verifier、review/notification 的耗时、输入输出 token、失败消耗、缓存命中与字节数，并保持 `run_usage` 与回放去重；低风险降本实现 Context Pack 精简（固定样例 447→368 字节）、Verifier 精简/diff-only 输入与全层通过输出省略去重（M2.5-B 后固定样例：纯文档 6881→3649、源码 6878→3648、测试 6884→3653、配置 6878→3648、混合 6896→3665 字节）及按 `docs/tests/source/config/mixed` 的安全分层输入，未绕过任何校验。固定基线脚本显示 D/C 耗时 1.92×、token 2.09×，未达 1.5×。宿主第 2 版真实配对复测 `M25-B-v1-rev2` 已完成 96/96：D 组 24/24 最终成功、0 误通过；D/C 耗时 **2.71×**，token 因 C 组 1 个样本遥测缺测无法正式判定（已知比值 2.48×）；详见 [M25-REV2-RESULTS](../evals/stage1/formal/M25-REV2-RESULTS.md)。按门禁维持 **No-Go**，不进入 M3/M4；累计与独立盲判、附加场景、clean-control 和成本口径调整须在新的宿主批准后另行执行。
 
 ### 宿主成本门禁暂缓决议（2026-12-16）
 
@@ -82,7 +82,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 交付：
 
 - 只实现 `queued/running/waiting/succeeded/failed/cancelled/timed_out` 七种状态，定义合法转换，终态不可回退。
-- 单写者、单文件原子替换 ledger；`(teamId, taskKey)` 标识逻辑任务，每次执行使用独立 `requestId`，形成 1:N 重试记录并保留各次结果与成本。
+- M3 最初以单写者原子替换文件账本。P1-B 起由 SQLite v15 单库事务接管，旧 v1/v2 文件仅作只读导入。`(teamId, taskKey)` 标识逻辑任务，每次执行使用独立 `requestId`，形成 1:N 重试记录并保留各次结果与成本。
 - 新增 `fleet_wait` 事件驱动等待，替代轮询；定义等待超时、重复请求和终态幂等语义。
 - 父/团队取消级联终止在途执行器，确认退出后释放 `ownedPaths`；宿主重启依据 ledger、进程组和进程启动身份对账孤儿任务与残留租约；身份不明时冻结路径交宿主处理。
 
@@ -105,7 +105,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 实现进度：**M4-A 已完成**（提交 `09c908f`）——新增仅 `team.enabled=true` 注册的 `fleet_team_start` 静态审批计划（`approval`、固定任务/DAG/路径/执行器/模型/预算、`planDigest` 冻结校验，拒绝 Agy、修改/追加、循环依赖与越界路径）；确定性 Foreman 按依赖顺序派发，仅满足 M2 隔离条件的两个独立任务可双并发、冲突时串行回退并审计；任务/团队预算耗尽、失败、阻塞、取消、越界、冻结路径、绑定异常均失败止损并级联取消、确认停止后释放租约；团队工单禁用自动重试/降级与普通续跑/恢复重写，重启不重派已预留尝试。**M4-B 已完成**（提交 `774b6a1`）——静态计划可冻结集成检查，全部任务成功后基于共同 baseCommit 构建隔离组合快照，在 Bubblewrap 只读离线环境运行宿主白名单检查并记录结果；路径/基准/指纹/共享配置冲突 fail-closed；新增 `fleet_team_report` 汇总任务/尝试/差异/审查引用/成本缺测/并发峰值/串行回退/集成明细；离线同计划串行与双并发对照峰值分别为 1 与 2、组合快照集成均通过。合并后 `pnpm check` 979 项通过（4 项跳过）；真实模型端到端成本复测因宿主暂缓成本门禁未执行，详见 [M4-PILOT-REPORT](archive/M4-PILOT-REPORT.md)。M4 功能架构范围完成；默认关闭、并发上限 2、Agy 禁用，不默认启用或扩大并发；Gate 3 Success Auditor/自动合并/推送不在本轮范围。
 
-### M5｜团队工程可用性与质量/成本闭环（进行中：M5-A、M5-B、M5-C1 已完成；M5-C2 已执行 v5，质量/并发通过、团队成本计量不完整）
+### M5｜团队工程可用性与质量/成本闭环（M5-A、M5-B、M5-C1 已完成；M5-C2 已执行 v5，质量/并发通过、团队成本计量不完整）
 
 完整三方复盘与 M5–M7 计划见 [M5-M7-PLAN](M5-M7-PLAN.md)、[Agy 独立评审](archive/reviews/AGY-2026-12-17.md) 与 Codex plan 报告（工单 `#c03389eb`）。
 
@@ -120,6 +120,12 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
 - 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
+### 插件精简 P3-A / P3-B（已完成 2026-12-18）
+
+- **P3-A 已完成（`fe402e0`）**。核心检查使用 `pnpm check`，评测检查独立使用 `pnpm check:eval`，历史文档已归档。
+- **P3-B 已完成（`cf2c126`）**。Agy 默认关闭，自动交接须同时启用 Agy 和 fallback。静态团队仍在同包内，默认关闭。
+- 旧会话预览参数 `cluster=true` 已弃用。HTTP 仍要求同时指定 `session`，Store 保留分页前的优先排序，供兼容测试覆盖。
+
 ### 插件精简 P2（已完成 2026-12-18）
 
 - **P2-A 已完成**：统一收件箱 + 会话顶栏计数入口；移除重复集群/右侧栏详情、宿主标签栏 DOM 补丁、外部进程扫描 `/fleet/api/external`、侧栏额度 footer 与高级设置编辑器；客户端 5,186 → 2,698 行（-48%）；保留核心工单/报告/diff/审查/回答/重试/recheck/健康/暂停与并发控制；服务端 HTTP/配置暂兼容，`pnpm check` 1123 passed / 4 skipped。
@@ -133,7 +139,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 ### 插件精简 P0（已完成，2026-12-17，提交 `6fdbf5f`）
 
-三方共识与 P0–P3 计划见 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](archive/reviews/AGY-2026-12-17-SIMPLIFY.md)（Codex 工单 `#f0eca0bf`）。P0 已落地：自动 `codex → agy` fallback 默认关闭/显式 opt-in；M6 讨论室独立为 `dsh-discussion-room` 或独立脚本；单票 Gate 0 默认对齐 Linux Bubblewrap 只读隔离（隔离失败拒绝，显式 `host` 回退标记 `unisolated` 并绑定缓存/证据/报告/审计）；README/VERIFIER/示例与兼容基线更新。合并后 `pnpm check` 1127 passed，4 skipped。P1 下一步：团队单存储、去除重复逻辑/遗留账本等。
+三方共识与 P0–P3 计划见 [SIMPLIFICATION-PLAN](SIMPLIFICATION-PLAN.md) 与 [Agy 精简评审](archive/reviews/AGY-2026-12-17-SIMPLIFY.md)（Codex 工单 `#f0eca0bf`）。P0 已落地：自动 `codex → agy` fallback 默认关闭/显式 opt-in；M6 讨论室独立为 `dsh-discussion-room` 或独立脚本；单票 Gate 0 默认对齐 Linux Bubblewrap 只读隔离（隔离失败拒绝，显式 `host` 回退标记 `unisolated` 并绑定缓存/证据/报告/审计）；README/VERIFIER/示例与兼容基线更新。合并后 `pnpm check` 1127 passed，4 skipped。后续单存储与重复逻辑清理见 P1。
 
 ### M7｜Gate 3、治理与维护债（按需启动）
 
@@ -145,7 +151,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - Best-of-N、模型委员会、完整 Quota Governor、`fleet_evidence_file`；
 - 厂商受控嵌套、DSH 上游外部任务成员；
 - 无界自由 agent 群聊、让讨论室直接执行代码/派工或自动修改计划（M6 讨论室仅受控只读建议）；
-- 自动合并或推送、通用多 worktree/容器隔离、动态拆票、超过双并发的调度、数据库或分布式编排。
+- 自动合并或推送、通用多 worktree/容器隔离、动态拆票、超过双并发的调度、外部数据库或分布式编排。
 
 ## 3. 已完成基线（Stage 0 / Stage 1）
 
@@ -153,7 +159,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - P0：Context Pack、只读取证、结构化审查、原票返工已实现。
 - Stage 1 / MVP-A：Gate 0 宿主可信测试、`integrityMismatch`、写后 `ownedPaths` 范围门、可执行 acceptance checks、Gate 1 独立 Verifier（`fleet_verify` / `fleet_review`、最多两轮返工、防重复 finding、幂等 `requestId`、过期证据 409）已实现。
 - 固定评测 8 题 × 4 组 × 3 次共 96 次完成（D 24/24、C 0/24），06/08/11/12 场景验证通过；clean-control 误报 0/9；盲判由用户授权的独立 Codex 完成；`p2-readiness.mjs` 当前输出 `ready: true`。
-- M2-A 已实现派工前 `ownedPaths` 租约与共享配置互斥。M2-B 已接入 Gate 0 增量反作弊扫描和 Gate 1 跨家族校验，见[工单验收](VERIFIER.md)。同 worktree 双并发和固定评测复测仍需独立验收。
+- M2-A 已实现派工前 `ownedPaths` 租约与共享配置互斥。M2-B 已接入 Gate 0 增量反作弊扫描和 Gate 1 跨家族校验，见[工单验收](VERIFIER.md)。双并发验证覆盖独立 worktree，不覆盖共享写入。固定评测真实复测见 M2.5 rev2，M5-C2-v5 为独立小规模试点。
 
 ## 4. 风险与治理约束
 

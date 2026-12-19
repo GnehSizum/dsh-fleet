@@ -72,6 +72,7 @@ export function queryTickets(db: DatabaseSync, { state, kind, repo, q, needs, de
 } {
   const states = state === 'open' || state === 'ended' ? stateGroups[state] : state && [state]
   // The count and page share one snapshot, including when the offset yields no items.
+  /** @deprecated Preserve the legacy session preview order before pagination. */
   const clusterPriority = `CASE
     WHEN state = 'running' THEN 1
     WHEN state IN ('waiting', 'blocked') THEN 2

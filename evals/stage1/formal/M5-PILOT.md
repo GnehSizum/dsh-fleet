@@ -29,7 +29,7 @@ Linux、Git、Node 24+、锁定依赖和可用的 `/usr/bin/bwrap`。从仓库�
 
 ```sh
 node --import ./tests/support/register-ts.mjs evals/stage1/formal/m5-pilot.mjs --preflight
-pnpm test tests/eval-m5-pilot-runner.test.mjs tests/eval-m5-pilot.test.mjs tests/eval-m5-metrics.test.mjs
+pnpm check:eval
 ```
 
 [预检入口](m5-pilot.mjs)只接受空参数、`--preflight`、`--dry-run`。成功退出 0 且 `modelCalls: 0`、`hostApproval: "pending"`，其他参数或失败退出 1。没有真实执行分支。复用 M25 的本地 Git/目录工具与模型定义，未启动 DSH、Codex 或 Agy，未挂载凭据。预检只在工单的 `.local-check/` 新建临时目录，结束时清理。

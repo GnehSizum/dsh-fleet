@@ -12,7 +12,7 @@ batch="$HOME/.local/state/dsh-fleet-evals/M25-B-v1-rev2"
 node evals/stage1/formal/m5-metrics.mjs "$batch/status.json"
 node evals/stage1/formal/m5-metrics.mjs "$batch"
 node evals/stage1/formal/m5-metrics.mjs --summary "$batch/results"
-pnpm test tests/eval-m5-metrics.test.mjs tests/eval-m25-cost.test.mjs
+pnpm check:eval
 ```
 
 - 文件模式默认读取原 [status.json](status.json)。完整 C/D 成本直接复用 [compareCost](m25-cost.mjs)；缺一项时独立列出仍能判定的项。汇总缺逐次绑定，输出 `groups: null`、`unavailable: "needs per-run results"`，不反推单位成本与阶段分布。
