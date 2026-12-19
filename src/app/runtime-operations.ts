@@ -30,10 +30,11 @@ export class RuntimeOperations {
   async startTeam(input: PlanInput, signal: AbortSignal, session: string) {
     await this.recovery()
     signal.throwIfAborted()
-    if (!this.teams?.available || this.teams.quarantined.has(input.teamId) || this.cleanup.aborted) return { status: 409, code: 'team_unavailable' }
+    if (!this.teams?.available || ('teamId' in input && this.teams.quarantined.has(input.teamId)) || this.cleanup.aborted) return { status: 409, code: 'team_unavailable' }
     try {
       return { status: 200, ...await this.teams.start(input, session) }
     } catch (error) {
+      if (error instanceof Error && error.message === 'Team quarantined') return { status: 409, code: 'team_unavailable' }
       if (error instanceof Error && error.message === 'Duplicate teamId') return { status: 409, code: 'duplicate_team' }
       return { status: 400, code: 'team_start_rejected' }
     }
@@ -107,6 +108,27 @@ export class RuntimeOperations {
     if (teams.recoveryFailure || teams.quarantined.has(teamId!)) return { status: 409, code: 'team_unavailable' }
     return waitForChange(teams.changes, teamId!, timeoutMs, lifetime,
       () => teams.scoped(teamId!, session, team => teamSnapshot(team, taskKey)))
+  }
+
+  async hostTeams(teamId?: string, cancelReason?: string) {
+    const teams = this.teams
+    const missing = { status: 404, code: 'team_not_found' }
+    const unavailable = { status: 409, code: 'team_unavailable' }
+    if (!teams) return missing
+    if (!teams.available || teams.recoveryFailure || this.cleanup.aborted) return unavailable
+    if (!teamId) {
+      const rows = (await teams.listTeams()).filter(team => !teams.quarantined.has(team.teamId))
+      return { status: 200, teams: rows.map(team => {
+        const { teamId, state, repo, tasks, frozen, integration, production } = teamReport(team, this.store)
+        return { teamId, state, repo, total: tasks.length, succeeded: tasks.filter(t => t.state === 'succeeded').length,
+          frozen: frozen.length, integration: integration.status, production: production.status }
+      }) }
+    }
+    if (teams.quarantined.has(teamId)) return unavailable
+    const team = await teams.getTeam(teamId)
+    if (!team) return missing
+    if (cancelReason === undefined) return teamReport(team, this.store)
+    return teams.cancelFromHost(teamId, cancelReason)
   }
 
   async teamReport(teamId: string, session: string) {

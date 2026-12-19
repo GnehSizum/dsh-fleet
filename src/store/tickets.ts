@@ -8,6 +8,16 @@ import {
   type Ticket, reviewMetadata,
 } from './types.ts'
 
+export function ticketTeamId(db: DatabaseSync, ticketId: string): string | null {
+  const row = db.prepare(`SELECT team_id FROM team_attempts WHERE ticket_id = ?
+    UNION ALL SELECT d.team_id FROM team_denied d LEFT JOIN runs r ON r.run_id = d.run_id
+      WHERE d.ticket_id = ? OR r.ticket_id = ?
+    UNION ALL SELECT json_extract(detail, '$.teamId') FROM audit
+      WHERE ticket_id = ? AND actor = 'foreman' AND action = 'team_dispatch' AND json_valid(detail)
+    LIMIT 1`).get(ticketId, ticketId, ticketId, ticketId)
+  return typeof row?.team_id === 'string' ? row.team_id : null
+}
+
 export const stuckDelivery = "state IN ('pending', 'sending') AND attempts >= 3"
 export const droppedDelivery = `state = 'dropped' AND last_error IS NOT 'withdrawn' AND rowid = (
   SELECT MAX(latest.rowid) FROM deliveries latest WHERE latest.ticket_id = deliveries.ticket_id

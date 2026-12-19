@@ -116,8 +116,32 @@ try {
     args: ['--disable-crash-reporter', '--disable-breakpad', '--disable-dev-shm-usage', '--disable-sync', '--no-first-run'],
   })
   await context.route(url => url.origin !== origin, route => route.abort())
+  let teamEnabled = false
+  let teamCancelled = false
+  const teamRequests = []
   await context.route(url => url.pathname.startsWith('/fleet/api/'), async route => {
     const { pathname, searchParams: query } = new URL(route.request().url())
+    if (teamEnabled && pathname === '/fleet/api/control') {
+      const response = await route.fetch()
+      return route.fulfill({ json: { ...await response.json(), team: { available: true } } })
+    }
+    if (pathname.startsWith('/fleet/api/teams')) {
+      const request = route.request()
+      assert.equal(request.headers()['x-fleet-request'], '1')
+      teamRequests.push(pathname)
+      const row = { teamId: 'alpha', state: teamCancelled ? 'cancelled' : 'running', succeeded: 1, total: 2 }
+      if (pathname === '/fleet/api/teams') return route.fulfill({ json: { teams: [row] } })
+      if (pathname === '/fleet/api/teams/alpha') return route.fulfill({ json: {
+        ...row, knownTokens: 15, totalBudgetTokens: 100, endedAt: teamCancelled ? 1 : null,
+        tasks: [{ taskKey: 'a', state: 'succeeded' }, { taskKey: 'b', dependsOn: ['a'], frozenReason: 'lease' }],
+        integration: { status: 'pending' }, production: { status: 'unproven', reasons: ['team_pending'] },
+      } })
+      assert.equal(pathname, '/fleet/api/teams/alpha/cancel')
+      assert.equal(request.method(), 'POST')
+      assert.ok(request.postDataJSON().reason.trim())
+      teamCancelled = true
+      return route.fulfill({ json: { cancelled: true } })
+    }
     if (pathname === '/fleet/api/health' || pathname === '/fleet/api/control') return route.continue()
     if (pathname !== '/fleet/api/tickets') {
       unexpected.push(pathname)
@@ -143,6 +167,7 @@ try {
     if (!row) return route.fulfill({ status: 503, json: { error: 'Fixture unavailable' } })
     const fallbackFrom = row.id === active.id ? 'agy' : undefined
     await route.fulfill({ json: {
+      teamId: 'alpha',
       ticket: { ...row, branch: 'fleet/fixture', generation: 2, createdAt: eventTime(3), updatedAt: eventTime(1),
         fallbackFrom, currentRunId: row.stage === 'blockedLegacy' ? 'unfinished-run' : undefined },
       attention: row.stage === 'attention' ? {
@@ -207,6 +232,7 @@ try {
   await panel.getByText(/map.ts \| 2 \+\+/).first().waitFor()
   assert.ok(polls.some(query => query.limit === '20' && !query.session))
 
+  await panel.getByText('团队 ID · alpha').waitFor()
   phase = 'dispatch controls and health'
   await panel.getByRole('tab', { name: '设置' }).click()
   const settings = panel.getByRole('tabpanel', { name: '设置' })
@@ -223,6 +249,21 @@ try {
   assert.equal(paused, false)
   assert.equal(limits.maxConcurrent, 3)
   assert.equal(limits.pools.codex, 1)
+
+  phase = 'optional team view'
+  assert.equal(await settings.getByRole('heading', { name: '团队' }).count(), 0)
+  assert.deepEqual(teamRequests, [])
+  teamEnabled = true
+  await settings.getByRole('button', { name: /alpha · running/ }).click()
+  await settings.getByText(/15 \/ 100 tokens/).waitFor()
+  await settings.getByText(/← a/).waitFor()
+  await settings.getByText('team_pending').waitFor()
+  await settings.getByRole('button', { name: '取消团队' }).click()
+  assert.equal(teamCancelled, false)
+  await settings.getByRole('button', { name: '确认取消团队' }).click()
+  await settings.getByRole('button', { name: /alpha · cancelled/ }).waitFor()
+  assert.equal(teamCancelled, true)
+  teamEnabled = false
 
   phase = 'desktop split view and 390px detail navigation'
   await panel.getByRole('tab', { name: '工单', exact: true }).click()

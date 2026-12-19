@@ -637,6 +637,10 @@ export const panelStyles = `
   border-radius: var(--fleet-radius-card);
   background: var(--fleet-surface);
 }
+.fleet-panel .fleet-team-row, .fleet-panel .fleet-team-row > button {
+  min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+}
+.fleet-panel .fleet-team-detail { display: grid; gap: .4rem; margin-block-start: .5rem; font-size: var(--fleet-label-size); }
 .fleet-panel .fleet-settings-section h2 { font-size: .875rem; font-weight: 600; letter-spacing: normal; }
 .fleet-panel .fleet-settings-page .fleet-muted { font-size: var(--fleet-label-size); }
 .fleet-panel .fleet-settings-section input {

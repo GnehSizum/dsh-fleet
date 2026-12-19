@@ -63,7 +63,11 @@ export const templateSchema = createTeamSchema.omit({ initiatorSession: true }).
   ...planFields.omit({ approval: true }).shape, tasks: z.array(requested).nonempty(),
 })
 export const planSchema = templateSchema.extend({ approval: z.strictObject({ approvalId: approvalMetadata.shape.approvalId }) })
-export type PlanInput = z.input<typeof planSchema>
+export const startSchema = z.union([
+  z.strictObject({ approvalId: approvalMetadata.shape.approvalId, expectedPlanDigest: z.string().regex(/^[a-fA-F0-9]{64}$/) }),
+  planSchema,
+])
+export type PlanInput = z.input<typeof startSchema>
 export type RequestedTask = z.output<typeof requested>
 
 // Project only approved fields, in schema order. Mutable attempt data never enters the hash.

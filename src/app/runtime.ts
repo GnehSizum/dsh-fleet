@@ -13,6 +13,7 @@ import { DsAdapter, DsBindingError } from '../executors/ds.ts'
 import { AgyCapabilityGuard } from '../executors/guard.ts'
 import { dshUsage, tokens } from '../store/cost.ts'
 import { TicketStore, type ContinuationResult, type TeamBinding, type Ticket, type TicketQuery } from '../store/db.ts'
+import { ticketTeamId } from '../store/tickets.ts'
 import { Foreman } from '../team/foreman.ts'
 import { recordedTree } from '../team/snapshot.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
@@ -456,6 +457,7 @@ export class FleetRuntime {
       canCancel: this.scheduler.canCancel(ticket) && (ticket.state !== 'running' || run?.finishedAt === null),
     })
     return {
+      teamId: this.store.teamTransaction(db => ticketTeamId(db, ticketId), 'read'),
       action, ...ticketTimes(ticket, run),
       ...(action?.kind === 'retry' && { retryModel: {
         settings: ticketOverrides(ticket), inherited: resolveExecutionConfig(ticket.kind, this.modelDefaults[ticket.kind]),
@@ -553,6 +555,7 @@ export class FleetRuntime {
   health() { return this.operations.health() }
   startTeam(...args: Parameters<RuntimeOperations['startTeam']>) { return this.operations.startTeam(...args) }
   wait(...args: Parameters<RuntimeOperations['wait']>) { return this.operations.wait(...args) }
+  hostTeams(...args: Parameters<RuntimeOperations['hostTeams']>) { return this.operations.hostTeams(...args) }
   teamReport(...args: Parameters<RuntimeOperations['teamReport']>) { return this.operations.teamReport(...args) }
   cancelTeam(...args: Parameters<RuntimeOperations['cancelTeam']>) { return this.operations.cancelTeam(...args) }
   cancel(...args: Parameters<RuntimeOperations['cancel']>) { return this.operations.cancel(...args) }

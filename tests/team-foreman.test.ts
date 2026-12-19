@@ -185,12 +185,17 @@ it('validates approval, fixed DAG, model constraints, confinement and limits bef
 it('rejects self-approval, unpinned or altered files and mismatched frozen plans without publishing anything', async () => {
   const template = { ...plan(task('a'), task('b', ['b'], ['a'])), verificationPolicy: { requireGate0: true }, integration }
   const record = await issue(template)
-  const { input, path } = record
-  for (const args of [template, { ...template, approval }, input,
+  const { input, path, lightweight } = record
+  for (const args of [template, { ...template, approval }, input, lightweight,
     ...[randomUUID(), '../bad', '/abs'].map(approvalId => ({ ...template, approval: { approvalId } }))]) {
     expect(await submit(args)).toMatchObject({ status: 400 })
   }
   hashes.push(record.fileHash)
+  for (const change of [{ approvalId: randomUUID() }, { expectedPlanDigest: '0'.repeat(64) },
+    { expectedPlanDigest: '0' }, { extra: true }, { approvalId: '../bad' }]) {
+    expect(await submit({ ...lightweight, ...change })).toMatchObject({ status: 400 })
+  }
+  expect(await fleet.startTeam(lightweight, new AbortController().signal, 'foreign')).toMatchObject({ status: 400 })
   expect(await fleet.startTeam(input, new AbortController().signal, 'foreign')).toMatchObject({ status: 400 })
   for (const change of [
     { approval: { ...input.approval, ...approval } }, { teamId: 'another' }, { repo: dir }, { maxConcurrency: 1 },
@@ -203,20 +208,20 @@ it('rejects self-approval, unpinned or altered files and mismatched frozen plans
   const data = JSON.parse(bytes.toString())
   expect(fileHash(bytes)).toBe(record.fileHash)
   await writeFile(path, JSON.stringify({ ...data, reason: 'substituted' }) + '\n')
-  expect(await submit(input)).toMatchObject({ status: 400 })
+  for (const args of [input, lightweight]) expect(await submit(args)).toMatchObject({ status: 400 })
   for (const patch of [{ expiresAt: Date.now() - 1 }, { approvedAt: Date.now() + 1_000_000 },
     { extra: 1 }, { approvalId: randomUUID() }, { approvedBy: '' }]) {
     const modified = Buffer.from(JSON.stringify({ ...data, ...patch }) + '\n')
     hashes.push(fileHash(modified))
     await writeFile(path, modified)
-    expect(await submit(input)).toMatchObject({ status: 400 })
+    for (const args of [input, lightweight]) expect(await submit(args)).toMatchObject({ status: 400 })
   }
   await writeFile(path, '{')
-  expect(await submit(input)).toMatchObject({ status: 400 })
+  for (const args of [input, lightweight]) expect(await submit(args)).toMatchObject({ status: 400 })
   await writeFile(path, bytes)
   await writeFile(join(repo, 'another'), 'changed')
   await commit(repo)
-  expect(await submit(input)).toMatchObject({ status: 400 })
+  for (const args of [input, lightweight]) expect(await submit(args)).toMatchObject({ status: 400 })
   expect(await fleet.teams!.listTeams()).toEqual([])
   expect(store.listTickets()).toEqual([])
   expect(existsSync(ledgerPath())).toBe(false)
@@ -327,10 +332,31 @@ it('rejects a missing or damaged durable host receipt at recovery', async () => 
   expect(workers.size).toBe(0)
 })
 
+it('starts with the pinned digest and exposes the same report and ticket binding to the host', async () => {
+  fleet.control({ paused: true })
+  const record = await issue(plan(task('a')))
+  hashes.push(record.fileHash)
+  expect(await submit(record.lightweight)).toEqual({ status: 200, teamId, planDigest: record.lightweight.expectedPlanDigest })
+  expect(await submit(record.input)).toMatchObject({ status: 409, code: 'duplicate_team' })
+  await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
+  expect(fleet.detail(store.listTickets()[0].id)?.teamId).toBe(teamId)
+  expect(await fleet.hostTeams()).toMatchObject({ teams: [{ teamId, total: 1, succeeded: 0 }] })
+  expect(await fleet.hostTeams('missing')).toMatchObject({ status: 404 })
+  expect(await fleet.cancelTeam(teamId, 'halt', 'foreign')).toMatchObject({ status: 404 })
+  expect(await fleet.hostTeams(teamId, 'halt')).toMatchObject({ status: 200, cancelled: true })
+  expect(await fleet.hostTeams(teamId)).toEqual(await report())
+  fleet.teams!.quarantined.add(teamId)
+  expect(await fleet.hostTeams(teamId)).toMatchObject({ status: 409 })
+  expect(await fleet.hostTeams(teamId, 'halt')).toMatchObject({ status: 409 })
+  fleet.teams!.quarantined.delete(teamId)
+  expect((await snapshot()).audit).toContainEqual(expect.objectContaining({ action: 'team_cancel', actor: 'host', reason: 'halt' }))
+})
+
 it('claims an approval once under concurrent starts, persists its audit and refuses replay after ledger loss', async () => {
   fleet.control({ paused: true })
-  const input = await authorize(plan(task('a')))
-  const results = await Promise.all([submit(input), submit(input)])
+  const { input, lightweight, fileHash } = await issue(plan(task('a')))
+  hashes.push(fileHash)
+  const results = await Promise.all([submit(input), submit(lightweight)])
   expect(results).toContainEqual(expect.objectContaining({ status: 409 }))
   expect(results).toContainEqual(expect.objectContaining({ status: 200 }))
   await vi.waitFor(() => expect(store.listTickets()).toHaveLength(1))
@@ -342,6 +368,7 @@ it('claims an approval once under concurrent starts, persists its audit and refu
   expect(await report()).toMatchObject({ approval: receipt, planDigest: team.planDigest })
   await cancel()
   loseSnapshot()
+  expect(await submit(lightweight)).toMatchObject({ status: 400 })
   expect(await submit(input)).toMatchObject({ status: 400 })
   expect(existsSync(ledgerPath())).toBe(false)
   expect(store.listTickets()).toHaveLength(1)

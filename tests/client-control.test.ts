@@ -6,7 +6,7 @@ import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
 import {
-  adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
+  teamListPath, adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
   initialTicketFilters, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
   orderedFindings, pruneSelection, togglePage, toggleTicket,
 } from '../src/client/control.ts'
@@ -321,4 +321,11 @@ it('orders findings by severity without reordering the stored review', () => {
   const findings = (['minor', 'blocker', 'major', 'blocker'] as const).map((severity, i) => ({ severity, message: String(i) }))
   expect(orderedFindings(findings).map(item => item.message)).toEqual(['1', '3', '2', '0'])
   expect(findings[0].severity).toBe('minor')
+})
+
+it('only polls teams in settings with an available foreman', () => {
+  expect(teamListPath('settings')).toBeUndefined()
+  expect(teamListPath('settings', { available: false })).toBeUndefined()
+  expect(teamListPath('tickets', { available: true })).toBeUndefined()
+  expect(teamListPath('settings', { available: true })).toBe('/fleet/api/teams')
 })

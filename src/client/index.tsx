@@ -15,7 +15,7 @@ import type { TraceEvent } from '../app/trace.ts'
 import { executorKinds, maxInputLength, type AgentKind } from '../contracts.ts'
 import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
 import {
-  adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
+  teamListPath, adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
   initialTicketFilters, isComposing, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
   orderedFindings, pruneSelection, shouldSubmitAnswer, ticketError, ticketOutcome, togglePage, toggleTicket, type TicketAction,
   type LimitDraft, type PanelTab, type TicketFilters, type TicketFilterState,
@@ -35,6 +35,9 @@ const healthApi = '/fleet/api/health'
 
 const zh = {
   ...statusZh,
+  teams: '团队', teamId: '团队 ID', noTeams: '暂无团队', teamError: '团队信息暂不可用', teamBudget: '已知用量 / 预算上限',
+  teamFrozen: '冻结', teamIntegration: '集成', teamProduction: '生产验收', teamCancel: '取消团队', teamConfirm: '确认取消团队',
+  teamKeep: '返回', teamCancelError: '取消未完成，请刷新查看团队状态。',
   ...ticketReportZh,
   review: '审查', unreviewed: '未审查', passed: '通过', changes_requested: '需修改', insufficient_evidence: '证据不足',
   debugPass: '调试降级通过（非生产）', legacyPass: '历史通过（未核实模型）',
@@ -136,6 +139,9 @@ const zh = {
 }
 const en: Record<keyof typeof zh, string> = {
   ...statusEn,
+  teams: 'Teams', teamId: 'Team ID', noTeams: 'No teams', teamError: 'Team information unavailable', teamBudget: 'Known usage / budget',
+  teamFrozen: 'Frozen', teamIntegration: 'Integration', teamProduction: 'Production acceptance', teamCancel: 'Cancel team',
+  teamConfirm: 'Confirm cancellation', teamKeep: 'Back', teamCancelError: 'Cancellation incomplete. Refresh to check team status.',
   ...ticketReportEn,
   review: 'Review', unreviewed: 'Not reviewed', passed: 'Passed', changes_requested: 'Changes requested', insufficient_evidence: 'Insufficient evidence',
   debugPass: 'Debug override (non-production)', legacyPass: 'Historical pass (models unverified)',
@@ -263,7 +269,7 @@ class FleetHttpError extends Error {
 }
 
 async function request<T>(path: string, signal: AbortSignal, method = 'GET',
-  body?: FleetControlUpdate | TicketActionBody | { ticketIds: string[] },
+  body?: { reason: string } | FleetControlUpdate | TicketActionBody | { ticketIds: string[] },
 ): Promise<T> {
   const headers: Record<string, string> = { 'x-fleet-request': '1' }
   if (body !== undefined) headers['content-type'] = 'application/json'
@@ -537,6 +543,76 @@ function DispatchLoad({ t, data: { load, pressure, limits } }: { t: T; data: Con
     <p className="fleet-muted">{t('repoLimitHint')}</p>
     <p className="fleet-muted">{t('backoffHint')}</p>
   </div>
+}
+
+type HostTeamResult = Awaited<ReturnType<FleetRuntime['hostTeams']>>
+
+function TeamDetail({ path, revision, t, onChange }: { path: string; revision: number; t: T; onChange: () => void }) {
+  const { data, error } = usePolling<Extract<HostTeamResult, { tasks: unknown }>>(path, revision)
+  const [action, setAction] = useState<'confirm' | 'pending' | 'failed'>()
+  const pending = useRef<AbortController | undefined>(undefined)
+  useEffect(() => () => pending.current?.abort(), [])
+
+  async function cancelTeam() {
+    if (pending.current) return
+    const controller = new AbortController()
+    pending.current = controller
+    setAction('pending')
+    try {
+      await request(path + '/cancel', controller.signal, 'POST', { reason: 'Cancelled from Fleet panel' })
+      if (!controller.signal.aborted) setAction(undefined)
+    } catch {
+      if (!controller.signal.aborted) setAction('failed')
+    } finally {
+      pending.current = undefined
+      if (!controller.signal.aborted) onChange()
+    }
+  }
+
+  if (error || !data) return <p>{t(error ? 'teamError' : 'loading')}</p>
+  return <div className="fleet-team-detail">
+    <p>{data.repo} · {data.state}</p>
+    <p>{t('teamBudget')} · {data.knownTokens} / {data.totalBudgetTokens ?? '—'} tokens</p>
+    {data.tasks.map(task => <div key={task.taskKey}>
+      <strong>{task.taskKey}</strong> · {task.title} · {task.state}
+      {!!task.dependsOn?.length && <> ← {task.dependsOn.join(', ')}</>}
+      {task.frozenReason && <span className="fleet-error"> · {t('teamFrozen')} · {task.frozenReason}</span>}
+    </div>)}
+    <p>{t('teamIntegration')} · {data.integration.status} {data.integration.reason}</p>
+    <p>{t('teamProduction')} · {data.production.status}</p>
+    <p className="fleet-muted">{data.production.reasons.join(', ')}</p>
+    {action === 'failed' && <p role="alert" className="fleet-error">{t('teamCancelError')}</p>}
+    {data.endedAt === null && <div className="fleet-form-actions">
+      {action === 'confirm' && <button type="button" onClick={() => setAction(undefined)}>{t('teamKeep')}</button>}
+      <button type="button" className="fleet-danger-button" disabled={action === 'pending'}
+        onClick={() => action === 'confirm' ? void cancelTeam() : setAction('confirm')}>
+        {t(action === 'confirm' ? 'teamConfirm' : action === 'pending' ? 'cancelling' : 'teamCancel')}
+      </button>
+    </div>}
+  </div>
+}
+
+function TeamPanel({ tab, team, revision, t, onChange }: {
+  tab: PanelTab; team: ControlView['team']; revision: number; t: T; onChange: () => void
+}) {
+  const path = teamListPath(tab, team)
+  const { data, error } = usePolling<Extract<HostTeamResult, { teams: unknown }>>(path, revision)
+  const [selected, select] = useState<string>()
+  if (!team) return null
+  return <section className="fleet-settings-section">
+    <h2>{t('teams')}</h2>
+    {!team.available || error ? <p role="alert">{t('teamError')}</p> : !data?.teams.length
+      ? <p>{t(data ? 'noTeams' : 'loading')}</p>
+      : data.teams.map(row => <div key={row.teamId} className="fleet-team-row">
+        <button type="button" aria-expanded={selected === row.teamId}
+          onClick={() => select(selected === row.teamId ? undefined : row.teamId)}>
+          {row.teamId} · {row.state} · {row.succeeded}/{row.total}
+          {!!row.frozen && <> · {t('teamFrozen')} {row.frozen}</>}
+        </button>
+        {selected === row.teamId && <TeamDetail path={path + '/' + encodeURIComponent(row.teamId)}
+          revision={revision} t={t} onChange={onChange} />}
+      </div>)}
+  </section>
 }
 
 function DispatchSettings({ t, control }: { t: T; control: ReturnType<typeof useDispatchControl> }) {
@@ -893,6 +969,7 @@ function TicketDetail({ row, t, onChange, revision }: {
         <div className="fleet-detail-title">
           <h2>{data?.ticket.title ?? row.title}</h2>
           <div className="fleet-meta">
+            {data?.teamId && <span>{t('teamId')} · {data.teamId}</span>}
             {stage && <Pill tone={stageTones[stage]}>{t(stage)}</Pill>}
             {current.acknowledged && <Pill tone="neutral">{t('ignored')}</Pill>}
             <Pill tone={stateTones[latestState]}>{t(latestState)}</Pill>
@@ -1518,6 +1595,7 @@ function Panel({ t, initialSession }: { t: T; initialSession?: string }) {
       <div id={tabPanelId(inactiveListTab)} role="tabpanel" aria-labelledby={tabId(inactiveListTab)} hidden />
       <div id={tabPanelId('settings')} className="fleet-tabpanel fleet-settings-page" role="tabpanel"
         aria-labelledby={tabId('settings')} hidden={activeTab !== 'settings'} tabIndex={0}>
+        <TeamPanel tab={activeTab} team={control.data?.team} revision={revision} t={t} onChange={refresh} />
         <DispatchSettings t={t} control={control} />
         <DispatchHelp t={t} />
       </div>

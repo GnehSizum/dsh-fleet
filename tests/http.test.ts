@@ -12,6 +12,7 @@ import { attachTools } from '../src/app/tools.ts'
 import type { FleetHealth } from '../src/app/health.ts'
 import { Config } from '../src/index.ts'
 import { TicketStore } from '../src/store/db.ts'
+import { ticketTeamId } from '../src/store/tickets.ts'
 import { tempDir } from './support.ts'
 
 const endpoint = { host: '127.0.0.1', port: 3080, protocol: 'http:' as const }
@@ -27,6 +28,8 @@ const controlView = {
 
 function fixture(server = endpoint) {
   const fleet = {
+    teams: undefined as FleetRuntime['teams'],
+    hostTeams: vi.fn<FleetRuntime['hostTeams']>(),
     status: vi.fn<Parameters<typeof fleetRoute>[1]['status']>(() => ({ tickets: [], total: 0 })),
     evidence: vi.fn<FleetRuntime['evidence']>(),
     detail: vi.fn<Parameters<typeof fleetRoute>[1]['detail']>(),
@@ -166,7 +169,7 @@ it('returns the ticket list and looks up detail by decoded ticket ID', async () 
     id: 'ticket-a', title: 'Example', kind: 'codex', mode: 'implement', state: 'queued', acknowledged: false,
     brief: 'Example', repo: '/repo', cwd: '/repo', branch: 'fleet/example', attempts: 0, generation: 0, createdAt: 1, updatedAt: 1,
   } as const
-  const detail = { ticket, cost: undefined, review: null, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
+  const detail = { ticket, teamId: 'alpha', cost: undefined, review: null, permissions: [], runElapsedMs: null, elapsedMs: 0, action: { kind: 'cancel' as const, disabledReason: null }, report: null, reportId: null, delivery: null, audit: [], trace: [],
     usage: { inputTokens: null, outputTokens: null, totalTokens: null }, usageByRun: [] }
   fleet.detail.mockReturnValueOnce(detail)
   expect(await call(prefix)).toEqual({ status: 200, payload: { tickets: [], total: 0, offset: 0, limit: 50 } })
@@ -646,6 +649,7 @@ it('only requeues matching current deliveries from the local panel and preserves
       const [claim] = store.claimDueDeliveries(Date.now(), 1)
       store.markDropped(id, 'ECONNRESET', claim.lockedAt, true)
     }
+    expect((await call(`${prefix}/current`)).payload.teamId).toBeNull()
     const path = `${prefix}/current/redeliver`
     const post = { method: 'POST', body: JSON.stringify({ runKey: 'current' }) }
     expect((await call(path)).status).toBe(404)
@@ -683,4 +687,51 @@ it('guards read-only evidence and forwards binding conflicts', async () => {
   fleet.evidence.mockResolvedValueOnce({ status: 409, error: 'changed' })
   expect(await call(path)).toMatchObject({ status: 409, payload: { error: 'changed' } })
   expect(fleet.evidence).toHaveBeenCalledWith('task', undefined, undefined, undefined, false)
+})
+
+it('gates team reads and cancellation on enabled loopback host access', async () => {
+  const { fleet, call } = fixture()
+  const path = '/fleet/api/teams'
+  const cancel = path + '/alpha/cancel'
+  const post = { method: 'POST', body: '{}' }
+  expect((await call(path)).status).toBe(404)
+  expect((await call(path + '/alpha')).status).toBe(404)
+  expect((await call(cancel, post)).status).toBe(404)
+  fleet.teams = {} as FleetRuntime['teams']
+  for (const options of [{ headers: { host: headers.host } }, { headers: { ...headers, 'x-fleet-request': '0' } },
+    { headers: { ...headers, origin: 'https://example.org' } }, { remoteAddress: '192.0.2.1' }]) {
+    expect((await call(path, options)).status).toBe(403)
+    expect((await call(cancel, { ...post, ...options })).status).toBe(403)
+  }
+  for (const body of ['{', '{"reason":" "}', '{"global":true}']) {
+    expect((await call(cancel, { ...post, body })).status).toBe(400)
+  }
+  expect(fleet.hostTeams).not.toHaveBeenCalled()
+  fleet.hostTeams.mockResolvedValueOnce({ status: 200, teams: [] })
+    .mockResolvedValueOnce({ status: 404, code: 'team_not_found' })
+    .mockResolvedValueOnce({ status: 409, code: 'team_unavailable' })
+    .mockResolvedValueOnce({ status: 200, cancelled: true, teamId: 'alpha', state: 'cancelled' })
+  expect((await call(path)).payload.teams).toEqual([])
+  expect((await call(path + '/unknown')).status).toBe(404)
+  expect((await call(path + '/alpha')).status).toBe(409)
+  expect((await call(cancel, { ...post, body: '{"reason":" halt "}' })).payload.cancelled).toBe(true)
+  expect(fleet.hostTeams.mock.calls).toEqual([[undefined, undefined], ['unknown', undefined], ['alpha', undefined], ['alpha', 'halt']])
+})
+
+it('resolves legacy denied runs and dispatches without indexed attempts', async () => {
+  const store = new TicketStore(':memory:')
+  try {
+    const ticket = store.createTicket({ id: 'legacy', title: 'Legacy', brief: 'Test', kind: 'codex',
+      repo: '/fixture', cwd: '/fixture', branch: 'fixture' })
+    const runId = store.beginRun(ticket, 'first')!
+    const lookup = () => store.teamTransaction(db => ticketTeamId(db, ticket.id), 'read')
+    expect(lookup()).toBeNull()
+    store.appendAudit(ticket.id, 'foreman', 'team_dispatch', JSON.stringify({ teamId: 'dispatch' }))
+    expect(lookup()).toBe('dispatch')
+    store.teamTransaction(db => db.prepare(`INSERT INTO team_imports(team_id, recorded_at, error, denied)
+      VALUES ('denied', 1, 'import_conflict', ?)`).run(JSON.stringify([{ runId }])))
+    expect(lookup()).toBe('denied')
+  } finally {
+    store.close()
+  }
 })

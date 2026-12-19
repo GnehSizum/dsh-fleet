@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Evidence } from '../app/evidence.ts'
+import { redact } from '../app/redact.ts'
 import type { Scheduler } from '../app/scheduler.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { knownUsage } from '../store/cost.ts'
@@ -51,6 +52,7 @@ export class Foreman extends TeamCoordinator {
   async start(input: PlanInput, session: string) {
     if (!this.available) throw new Error('Foreman unavailable')
     const plan = await approvedPlan(input, session, this.config, repo => this.worktrees.resolveBase(repo, this.shutdown.signal))
+    if (this.quarantined.has(plan.teamId)) throw new Error('Team quarantined')
     for (const task of plan.tasks) {
       const { model, effort } = this.host.resolve(task)
       if (task.model !== model || task.effort !== effort) throw new Error('Approved model changed')
@@ -270,6 +272,32 @@ export class Foreman extends TeamCoordinator {
         this.host.error(error)
       })
     }
+  }
+
+  // Host requests have no initiating session, including for ownerless v1 ledgers.
+  // Use the same ordered stop and staged audit as session cancellation.
+  async cancelFromHost(teamId: string, reason: string) {
+    const team = await this.coordinate(teamId, async current => {
+      if (isTerminal(current.state) || (isStatic(current) && current.audit?.some(a => a.action === 'team_cancel'))) return current
+      const tickets = new Set<string>()
+      for (const task of current.tasks) {
+        const attempt = task.attempts.at(-1)
+        if (!attempt || isTerminal(attempt.state)) continue
+        const id = attempt.ticketId ?? (attempt.runId && this.store.getRun(attempt.runId)?.ticketId)
+        if (id) tickets.add(id)
+      }
+      if (isStatic(current)) {
+        current.stopReason ??= 'host_cancel'
+        if (current.integrationResult?.status === 'running') await this.cancelIntegration(current)
+      }
+      await this.cascade(current, redact(reason))
+      if (current.tasks.every(task => isTerminal(task.state)) &&
+          (!current.tasks.length || current.tasks.some(task => task.state === 'cancelled') ||
+            (current.integration?.checks.length && current.stopReason === 'host_cancel'))) current.cancelledByHost = true
+      this.audit(current, 'team_cancel', reason, [...tickets])
+      return current
+    })
+    return { status: isTerminal(team.state) ? 200 : 409, teamId, state: team.state, cancelled: team.state === 'cancelled' }
   }
 
   protected override async cancelIntegration(team: StaticTeam) {

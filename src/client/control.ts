@@ -6,6 +6,10 @@ import type { TicketStage, TicketState } from '../store/db.ts'
 
 export const panelTabs = ['needs', 'tickets', 'settings'] as const
 export type PanelTab = typeof panelTabs[number]
+export function teamListPath(tab: PanelTab, team?: { available: boolean }) {
+  return tab === 'settings' && team?.available ? '/fleet/api/teams' : undefined
+}
+
 export const filterStates = ['open', 'queued', 'running', 'waiting', 'ready', 'blocked', 'failed', 'cancelled', 'done', 'deliveryIssues', 'all'] as const
 export type TicketFilterState = typeof filterStates[number]
 export const pageSizes = [10, 20, 50] as const

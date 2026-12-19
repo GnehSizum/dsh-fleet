@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { DeploymentConfig } from '../deployment.ts'
 import type { Team } from './state.ts'
-import { approvalMetadata, checkPolicy, freezeTemplate, frozenFields, id, oid, planDigest, planSchema, templateSchema,
+import { approvalMetadata, checkPolicy, freezeTemplate, frozenFields, id, oid, planDigest, startSchema, templateSchema,
   type PlanInput } from './plan.ts'
 
 export const approvalFile = approvalMetadata.extend({
@@ -69,17 +69,23 @@ export function checkReceipt(db: DatabaseSync, { teamId, planDigest, approval }:
 
 export async function approvedPlan(input: PlanInput, session: string, config: DeploymentConfig,
   resolveBase: (repo: string) => Promise<string>) {
-  const { approval: { approvalId }, ...requested } = planSchema.parse(input)
+  const args = startSchema.parse(input)
+  const approvalId = 'approval' in args ? args.approval.approvalId : args.approvalId
   const { data, hash } = await readApproval(config, approvalId)
   const { initiatorSession, template, baseCommit, paths, ...metadata } = data
   const now = Date.now()
-  if (initiatorSession !== session || metadata.approvedAt > now || metadata.expiresAt <= now ||
-      !isDeepStrictEqual(template, requested)) throw new Error('Approval mismatch')
+  if (initiatorSession !== session || metadata.approvedAt > now || metadata.expiresAt <= now) throw new Error('Approval mismatch')
+  if ('approval' in args) {
+    const { approval, ...requested } = args
+    if (!isDeepStrictEqual(template, requested)) throw new Error('Approval mismatch')
+  }
   checkPolicy(template, config.team.maxConcurrency, config.verification)
   const frozen = await freezeTemplate(template, resolveBase)
   if (frozen.baseCommit !== baseCommit || !isDeepStrictEqual(frozen.tasks.map(frozenPaths), paths)) {
     throw new Error('Approved baseline changed')
   }
   const plan = { ...frozen, initiatorSession, approval: { ...metadata, fileHash: hash } }
-  return { ...plan, planDigest: planDigest(plan) }
+  const digest = planDigest(plan)
+  if ('expectedPlanDigest' in args && args.expectedPlanDigest.toLowerCase() !== digest) throw new Error('Approval mismatch')
+  return { ...plan, planDigest: digest }
 }

@@ -3,13 +3,15 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { defaultTicketLimit, maxTicketLimit, ticketStateFilters } from '../store/db.ts'
 import { maxBatchReadSize } from '../contracts.ts'
+import { teamIdSchema } from '../team/plan.ts'
 import { controlUpdateSchema } from './control.ts'
 import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
 type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
-  'acknowledge' | 'markBatchRead'>
+  'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
+const teamCancelBody = z.strictObject({ reason: trimmedText.optional() })
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
 const acknowledgeBody = z.strictObject({ acknowledged: z.boolean() })
 const batchReadBody = z.strictObject({
@@ -94,7 +96,21 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
 
       const { pathname } = url
       try {
-        if (req.method === 'GET' && pathname === '/fleet/api/health') {
+        const team = /^\/fleet\/api\/teams(?:\/([^/]+)(\/cancel)?)?$/.exec(pathname)
+        if (fleet.teams && team && req.method === (team[2] ? 'POST' : 'GET')) {
+          let id: string | undefined
+          let reason: string | undefined
+          try {
+            if (team[1]) id = teamIdSchema.parse(decodeURIComponent(team[1]))
+            if (team[2]) reason = teamCancelBody.parse(await readBody(req)).reason ?? 'Cancelled from Fleet panel'
+          } catch {
+            req.resume()
+            json(res, 400, { error: 'Invalid team request' })
+            return
+          }
+          const result = await fleet.hostTeams(id, reason)
+          json(res, result.status, result)
+        } else if (req.method === 'GET' && pathname === '/fleet/api/health') {
           json(res, 200, await fleet.health())
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {
           json(res, 200, fleet.control())
