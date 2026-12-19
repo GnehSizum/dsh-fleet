@@ -143,7 +143,9 @@ node scripts/discussion-room.mjs --enable --adapter ds --state-dir /private/room
 
 ### M6-Pilot 离线预检（M6-B）
 
-M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`protocolHash=28c7c66d…`，`subject=bc1240ff…`，batchId `M6-pilot-v1`，整批 4,800,000 token / 3 小时。当前只做离线预检（`node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot.mjs --preflight`，`modelCalls: 0`、`hostApproval: pending`）；runner/host 明确拒绝真实入口，需宿主单独审核、签字并接入批次校验后才能执行真实小试点。旧 M5 的 `48ebb050…`、1.5×/No-Go 与历史结果保持不变。
+M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`protocolHash=28c7c66d…`，`subject=bc1240ff…`，batchId `M6-pilot-v1`，整批 4,800,000 token / 3 小时。离线预检（`node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs --preflight`）已通过：`modelCalls: 0`、`hostApproval: pending`。
+
+真实执行闸门：宿主先单独执行 `node --import ./tests/support/register-ts.mjs scripts/approve-m6-pilot.mjs --out <仓库外全新绝对目录> --approved-by <NAME> --reason <REASON> --ttl-ms 10800000` 生成绑定协议/预算/模型/输出目录的私有批准文件；runner 每组必须 `--slot <single|serial|dual> --out <DIR> --approval <PATH>`，启动前校验文件权限/时效/路径/摘要/顺序/防重放。预检和 `--report` 禁止 approval。**真实 `--slot` 会调用真实模型；当前尚未执行，未自签或调用真实模型。** 旧 M5 的 `48ebb050…`、1.5×/No-Go 与历史结果保持不变。
 
 ### 升级到 P2-B
 

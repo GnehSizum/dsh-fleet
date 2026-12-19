@@ -117,7 +117,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 ### M6｜安全对齐、运维闭环与最小可观测性
 
 - **M6-A（已完成 2026-12-19，提交 `414fddf`、`c8eb546`、`d440879`）**：单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 显式 opt-in；DS/PTC 嵌套编排 L0 强阻断；DS/通知/Verifier 缓存 token 与缺测、Judge 用量归属修复；新增 `fleet-ops` 只读诊断、受审计解冻与安全 worktree GC；`fleet_team_report` 增加生产验收三态矩阵；清理失效依赖与文档漂移；`cluster` 兼容参数标记弃用。
-- **M6-B（离线准备完成）**：已完成 `fleet_team_start` 轻量审批（`5f20824`）、只读 `/fleet/api/teams*`、设置页团队视图与单票 `teamId`；独立 `scripts/discussion-room.mjs`（`7e55834`）及受控只读 Codex/DS 适配器（`25e8ae8`，Agy 禁用）；`evals/m6` 冻结 M6-Pilot 协议/离线预检/运行器（`d6cc135`，hash `28c7c66d…`）。真实试点入口仍拒绝，需宿主单独授权；真实讨论室适配器认证/权限端到端待验证。
+- **M6-B（离线准备完成，真实试点待宿主签字）**：已完成 `fleet_team_start` 轻量审批（`5f20824`）、只读 `/fleet/api/teams*`、设置页团队视图与单票 `teamId`；独立 `scripts/discussion-room.mjs`（`7e55834`）及受控只读 Codex/DS 适配器（`25e8ae8`，Agy 禁用）；`evals/m6` 冻结 M6-Pilot 协议/离线预检/运行器（`d6cc135`，hash `28c7c66d…`）及宿主批次批准脚本/严格授权校验（`52488d7`）；离线宿主预检通过且 `modelCalls: 0`。真实 M6-Pilot 尚未执行，需宿主单独签字；真实讨论室适配器认证/权限端到端待验证。
 - 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
 ### 插件精简 P3-A / P3-B（已完成 2026-12-18）

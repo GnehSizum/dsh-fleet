@@ -46,7 +46,8 @@
 - **已完成（提交 `7e55834`）**：独立 `scripts/discussion-room.mjs` 原型，默认关闭、离线 mock adapter，仅覆盖确定性三轮主持、追加式脱敏记录、幂等重放、人工插话/终止与轮次/预算/墙钟限制；不接入 Fleet 核心或执行工具，结论仅供建议。
 - **已完成（提交 `d6cc135`）**：独立 `evals/m6/` 冻结 **M6-Pilot** 协议：subject `bc1240ff…`、batchId `M6-pilot-v1`、protocolHash `28c7c66d74d26ad497ff0365b4f8ca31446b98a83ff34575b2bc07b732e69d9e`、夹具基准 `92878d41…`、整批 4,800,000 token / 3 小时、每组 1,200,000 / 45 分钟；覆盖轻量审批首步、只读 `node_modules` 依赖层、三组 single/serial/dual、缺测/预算/重放审计和离线预检（`modelCalls: 0`、`hostApproval: pending`）；runner/host 当前拒绝真实入口，须宿主单独授权并接入批次签字。
 - **已完成（提交 `25e8ae8`）**：讨论室适配器可注入并支持显式 `--adapter codex|ds`（仍默认关闭、mock 默认）：Codex 强制 `-s read-only`、禁用子代理与两代 multi_agent/额外危险能力；DS 仅接受本机已审阅 stock headless 预设摘要、隔离 DSH_HOME 并强制 read-only/never；Agy 无受控只读接线继续禁用；离线假进程测试覆盖参数/环境/解析/取消/进程组清理，不调用真实模型。
-- **剩余（需宿主授权/验证）**：宿主审核并单独签字后为 M6-Pilot 接入批次入口并执行低预算小规模真实试点（不重跑旧 96 题、不改 M5 hash/结论）；真实 Codex/DS 讨论室认证、权限预设和端到端行为待宿主验证；上游 DSH 失败 `assistant/attempt` 遥测仍待跟踪；团队/Agy/fallback 默认关闭仍保持。
+- **已完成（提交 `52488d7`）**：M6-Pilot 宿主批次批准脚本 `scripts/approve-m6-pilot.mjs` 与 `evals/m6/m6-pilot-approval.mjs` 严格文件校验（协议/subject/预算/组顺序/模型/输出路径/有效期/0600/单链接/防篡改），真实 runner `--slot` 必须显式 `--approval` 并在启动前复核，批次防重放；`--preflight`/`--report` 禁止 approval；M6 runner 离线宿主预检通过（`modelCalls: 0`、`hostApproval: pending`），M5/M6 hash 不变。
+- **剩余（需宿主授权/验证）**：宿主为 M6-Pilot 单独签字并逐组执行 low-budget 真实小试点（未调用真实模型）；真实 Codex/DS 讨论室认证、权限预设和端到端行为待宿主验证；上游 DSH 失败 `assistant/attempt` 遥测仍待跟踪；团队/Agy/fallback 默认关闭仍保持。
 
 ### M7｜Gate 3、治理与维护债（M5/M6 指标达标后按需启动）
 
