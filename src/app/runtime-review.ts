@@ -14,6 +14,8 @@ import { evidenceViolations } from './evidence-binding.ts'
 import type { Evidence, EvidenceCollector } from './evidence.ts'
 import type { RuntimeOperations } from './runtime-operations.ts'
 
+const truncatedEvidence = { status: 409, code: 'evidence_truncated', error: '补丁截断或含二进制差异，请拆分或补齐完整证据后重审' } as const
+
 interface ActiveVerifier {
   runId: string
   requestId: string
@@ -57,18 +59,19 @@ export class RuntimeReview {
       startedAt: Date.now(), durationMs: 0, failed: false, replay: true })
   }
 
-  private async reuseReview(ticket: Ticket, requestId: string, stage: 'verifier' | 'review', signal?: AbortSignal) {
+  private async reuseReview(ticket: Ticket, requestId: string, stage: 'verifier' | 'review', passed: boolean, signal?: AbortSignal) {
+    const stale = { status: 409, error: '证据已变化，请重新取证并独立审查' } as const
     const binding = this.store.reviewBinding(ticket.id, requestId)
-    if (!binding) return false
+    if (!binding) return stale
     // A queued rework receipt acknowledges a past side effect. It cannot approve the successor generation.
     if (!(binding.rework && ticket.generation > binding.generation)) {
-      if (!sameRun({ generation: ticket.generation, runId: ticket.currentRunId ?? null }, binding)) return false
+      if (!sameRun({ generation: ticket.generation, runId: ticket.currentRunId ?? null }, binding)) return stale
       // Recompute the digest from fresh HEAD/fingerprint and cached tests only. Never bill a replay again.
       const current = await this.collector.collectEvidence(ticket, signal)
-      if (current.status !== 200 || current.evidenceDigest !== binding.evidenceDigest) return false
+      if (current.status !== 200 || current.evidenceDigest !== binding.evidenceDigest) return stale
+      if (passed && current.truncated) return truncatedEvidence
     }
     this.markReplay(binding.runId, requestId, stage)
-    return true
   }
 
   async verify(input: VerifyRequest, parent: Agent, signal: AbortSignal) {
@@ -84,8 +87,9 @@ export class RuntimeReview {
     const options = JSON.stringify(input.checks?.length ? [rework, timeoutMs, checksHash(input.checks)] : [rework, timeoutMs])
     const replay = this.store.replayVerify(ticketId, requestId, options)
     if (replay) {
-      if (replay.status === 200 && !await this.reuseReview(ticket, requestId, 'verifier', signal)) {
-        return { status: 409, error: '证据已变化，请重新取证并独立审查' }
+      if (replay.status === 200) {
+        const failure = await this.reuseReview(ticket, requestId, 'verifier', replay.review.verdict === 'passed', signal)
+        if (failure) return failure
       }
       return replay
     }
@@ -149,7 +153,10 @@ export class RuntimeReview {
       // The static Foreman consumes the verify options after its own admission checks.
       rework: !team && input.rework && outcome.review.verdict === 'changes_requested',
     }, outcome.reviewer, outcome.verifier, parent.id, signal, options)
-    if (result.status !== 200) team?.reject()
+    if (result.status !== 200) {
+      team?.reject()
+      return result
+    }
     return this.store.replayVerify(ticketId, requestId, options) ?? result
   }
 
@@ -178,8 +185,9 @@ export class RuntimeReview {
     if (!ticket) return { status: 404, error: '工单不存在' }
     const replay = this.store.replayReview(request, reviewer)
     if (replay) {
-      if (replay.status === 200 && !await this.reuseReview(ticket, request.requestId, 'review', signal)) {
-        return { status: 409, error: '证据已变化，请重新取证并独立审查' }
+      if (replay.status === 200) {
+        const failure = await this.reuseReview(ticket, request.requestId, 'review', request.verdict === 'passed', signal)
+        if (failure) return failure
       }
       return this.scheduleContinuation('input', replay)
     }
@@ -214,6 +222,7 @@ export class RuntimeReview {
     if (digest !== evidence.evidenceDigest) return { status: 409, error: '证据已变化，请重新取证并独立审查' }
     const policy: ReviewPolicy = { models: compareModels(evidence.builder, verifier) }
     if (request.verdict === 'passed') {
+      if (evidence.truncated) return truncatedEvidence
       const violations = evidenceViolations(evidence)
       if (violations.antiCheat) {
         return { status: 409, code: 'anti_cheat_blocked', error: '增量反作弊检查未通过', antiCheat: evidence.antiCheat }

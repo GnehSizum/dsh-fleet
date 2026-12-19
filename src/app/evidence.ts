@@ -34,7 +34,7 @@ export class EvidenceCollector {
           // Bind the host's attestation to the digest, outside the frozen audit cut.
           this.store.appendAudit(ticket.id, 'host', 'gate0', JSON.stringify({
             runId: evidence.runId, reportId: evidence.reportId, evidenceDigest: evidence.evidenceDigest,
-            ...evidence.gate0, checksSummary: evidence.checksSummary, cacheHit: metrics.cacheHit,
+            ...evidence.gate0, truncated: evidence.truncated, checksSummary: evidence.checksSummary, cacheHit: metrics.cacheHit,
           }))
         }
         if (requestedChecks) recordTeamEvidence(this.store, ticket, evidence?.evidenceDigest)

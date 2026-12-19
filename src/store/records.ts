@@ -196,6 +196,13 @@ export abstract class TicketRecords {
         WHERE d.ticket_id = ? OR r.ticket_id = ? LIMIT 1`).get(id, id, id)
   }
 
+  hasTruncatedEvidence(ticketId: string, reportId: string, digest: string) {
+    return !!this.db.prepare(`SELECT 1 FROM audit WHERE ticket_id = ? AND actor = 'host' AND action = 'gate0'
+      AND json_valid(detail) AND json_extract(detail, '$.reportId') = ?
+      AND json_extract(detail, '$.evidenceDigest') = ? AND json_type(detail, '$.truncated') = 'true' LIMIT 1`)
+      .get(ticketId, reportId, digest)
+  }
+
   teamDispatches() {
     return this.db.prepare(`SELECT ticket_id AS ticketId, detail FROM audit
       WHERE actor = 'foreman' AND action = 'team_dispatch'`).all() as { ticketId: string; detail: string }[]

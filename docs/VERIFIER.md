@@ -188,6 +188,10 @@ verification:
 
 补丁最多 64 KiB。截断或省略二进制内容时 `truncated` 为真。报告过大时返回带 `report.truncated` 的摘要。最多检查 500 个变更路径，工作树变更文件合计上限 8 MiB。缺失或错绑的工作树、链接、敏感路径和外部 clean/process 过滤器会导致取证失败。先恢复安全的工作树绑定再取证，不要绕过限制。
 
+**顶层 `truncated: true` 表示补丁覆盖不完整。** 完整指纹只能证明证据一致。补丁截断、含二进制差异或因其他原因无法完整审阅时，不得输出 `passed`。用 `insufficient_evidence` 说明未覆盖的部分，发现缺陷或需要拆分时可用 `changes_requested`。顶层标志为真时，手动和自动审阅提交通过均返回 409 `evidence_truncated`，不写入通过记录。请拆分变更或补齐可完整审阅的证据，重新取证并重审。报告、测试输出或反作弊发现的截断标志各自独立。
+
+宿主在已有的 `gate0` 审计中记录补丁截断标志。团队报告按工单、报告 ID 和证据摘要核对该标志，也检查团队快照中的二进制文件数。任一证明覆盖不完整时，即使历史审阅显示 `productionAccepted: true`，团队生产验收也不能通过。旧记录不补写，缺少标志时无法仅凭指纹追溯超长文本补丁，需重新取证确认。
+
 ## 提交结论和原票返工
 
 将示例中的标识和摘要替换为同一次取证的实际值。`expectedReportId` 为字符串。
@@ -240,7 +244,7 @@ verification:
 | 调度 | 团队及所有任务均以 `succeeded` 结束 | `team_pending`、`task_failed` |
 | 审批 | 建队时有效的一次性宿主回执绑定 teamId 和 planDigest，派工绑定一致 | `missing_approval`、`approval_mismatch`、`binding_mismatch` |
 | 策略 | 显式要求 Gate 0 和 Verifier | `missing_verification_policy`、`gate0_not_required`、`verifier_not_required` |
-| 逐票证据 | 最后一次尝试通过 Gate 0，bwrap 隔离记录、当前代次、运行、报告、证据摘要和验收回执一致 | `gate0_unproven`、`isolation_unproven`、`stale_evidence` |
+| 逐票证据 | 补丁无已知截断或二进制差异，最后一次尝试通过 Gate 0，bwrap 隔离记录、当前代次、运行、报告、证据摘要和验收回执一致 | `truncated_evidence`、`gate0_unproven`、`isolation_unproven`、`stale_evidence` |
 | Gate 1 | 逐票 `productionAccepted=true`，独立 Verifier 实际执行、跨已知家族、未降级，审查与补丁匹配 | `missing_verifier`、`review_mismatch`、`cross_family_unproven`、`review_not_accepted` |
 | 集成 | 冻结了非空检查，`integration.status=passed` 且各票快照匹配 | 未配置仍显示 `skipped`，原因 `integration_not_configured`。另有 `integration_unproven`、`integration_tree_mismatch`、`integration_failed` |
 

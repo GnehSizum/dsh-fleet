@@ -40,6 +40,9 @@ function ticketReasons(team: Team, task: Task, store: TicketStore, tree: ReturnT
   if (!evidenceDigest || store.teamAudit(ticketId, 'team_evidence', generation) !== evidenceDigest ||
       store.teamAudit(ticketId, 'team_accepted', generation) !== acceptanceFor(attempt)) reasons.push('stale_evidence')
   if (!attempt.gate0Passed) reasons.push('gate0_unproven')
+  if (tree?.diffstat.binaryFiles || (evidenceDigest && store.hasTruncatedEvidence(ticketId, reportId, evidenceDigest))) {
+    reasons.push('truncated_evidence')
+  }
   const mode = evidenceDigest && store.verificationInfo(ticketId, reportId, evidenceDigest)
   if (!mode || mode.isolation !== 'bwrap' || mode.verificationLevel !== 'isolated') reasons.push('isolation_unproven')
   const review = store.teamReview(ticketId, runId)

@@ -60,6 +60,7 @@ function fixture() {
     getRun: () => ({ ...binding, startedAt: 3, finishedAt: 4, outcome: 'ready', kind: 'codex', model: 'gpt-5' }),
     latestReportView: () => ({ ...binding, reportId: '1', report: { state: 'ready' } }),
     teamReview: () => review, latestReview: () => review,
+    hasTruncatedEvidence: db.hasTruncatedEvidence.bind(db),
     verificationInfo: () => ({ isolation: 'bwrap', verificationLevel: 'isolated' }),
     costSummary: () => ({ events }), knownTokens: (_: string, source: string) => source === 'executor' ? 5 : null,
   }
@@ -70,6 +71,29 @@ it('accepts a fully proven delivery, with approval valid at creation', () => {
   expect(fixture().report()).toMatchObject({ state: 'succeeded', status: 200, knownTokens: 10,
     integration: { status: 'passed' }, metering: { status: 'complete', reasons: [] },
     tasks: [{ productionAccepted: true, productionReasons: [] }], production: { status: 'accepted', reasons: [] } })
+})
+
+it('withholds a legacy pass only for matching truncated evidence or a recorded binary diff', () => {
+  const { report, audit, team, last } = fixture()
+  db.createTicket({ id: 'ticket', title: 'a', brief: 'a', repo: '/repo', cwd: '/work', branch: 'a', kind: 'codex' })
+  const gate = (reportId: string, evidenceDigest: string, truncated?: boolean) =>
+    db.appendAudit('ticket', 'host', 'gate0', JSON.stringify({ reportId, evidenceDigest, truncated }))
+  const digest = last.evidenceDigest!
+  gate('1', digest)
+  gate('2', digest, true)
+  gate('1', 'other', true)
+  expect(report().production.status).toBe('accepted')
+  const tree = JSON.parse(audit.team_tree)
+  const binary = { ...tree.diffstat, binaryFiles: 1 }
+  audit.team_tree = JSON.stringify({ ...tree, diffstat: binary })
+  const integrated = team.integrationResult!.tasks[0]
+  integrated.diffstat = binary
+  const withheld = { status: 'unproven', reasons: ['truncated_evidence'] }
+  expect(report().production).toEqual(withheld)
+  audit.team_tree = JSON.stringify(tree)
+  integrated.diffstat = tree.diffstat
+  gate('1', digest, true)
+  expect(report().production).toEqual(withheld)
 })
 
 it.each([
