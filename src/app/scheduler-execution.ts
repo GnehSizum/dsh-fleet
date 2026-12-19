@@ -137,10 +137,12 @@ export abstract class SchedulerExecution {
       const launch = async (run: (spec: StartSpec) => Promise<RunHandle>, fresh = false): Promise<RunResult> => {
         const { quota, budget } = this.options
         if (quota && budget) {
-          const message = quotaWarning(quota, kind, budget.lowQuotaPercent)
-          if (message) {
+          const warning = quotaWarning(quota, kind, budget.lowQuotaPercent)
+          if (warning) {
+            const pause = budget.pauseOnLowQuota === true
+            const message = warning + (pause ? '，已按配置暂停启动，请在额度恢复后重试。' : '，仅作提醒，不阻止本次启动。')
             this.record(job, { event: 'warning', message })
-            if (budget.pauseOnLowQuota) return failure('low_quota', `${message}，暂停启动，请在额度恢复后重试`)
+            if (pause) return failure('low_quota', message)
           }
         }
         if (runId !== claimed && prepared.baseCommit) {

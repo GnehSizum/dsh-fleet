@@ -7,11 +7,11 @@ export type HostQuota = (kind: AgentKind) =>
 export function quotaWarning(quota: HostQuota, kind: AgentKind, threshold: number): string | undefined {
   try {
     const snapshot = quota(kind)
-    if (snapshot.status === 'exhausted') return `${kind} 额度已用尽`
+    if (snapshot.status === 'exhausted') return `宿主报告 ${kind} 额度已用尽`
     if (snapshot.status !== 'ok') return
     const remaining = snapshot.remainingPercent
     if (Number.isFinite(remaining) && remaining >= 0 && remaining <= 100 && remaining < threshold) {
-      return `${kind} 剩余额度 ${remaining}%，低于 ${threshold}%`
+      return `宿主报告 ${kind} 剩余额度 ${remaining}%，低于提醒阈值 ${threshold}%`
     }
   } catch {
     // A failed adapter is unavailable, never evidence of low quota.

@@ -1252,6 +1252,8 @@ it.each([
   { name: 'absent', quota: undefined },
   { name: 'unavailable', quota: () => ({ status: 'unavailable' as const }) },
   { name: 'invalid', quota: () => ({ status: 'ok' as const, remainingPercent: NaN }) },
+  { name: 'negative', quota: () => ({ status: 'ok' as const, remainingPercent: -1 }) },
+  { name: 'above 100%', quota: () => ({ status: 'ok' as const, remainingPercent: 101 }) },
   { name: 'failed', quota: () => { throw new Error('unavailable') } },
 ])('dispatches without inventing a balance when host quota is $name', async ({ quota }) => {
   const adapter = new FakeAdapter()
@@ -1274,6 +1276,20 @@ it('only stops for a confirmed exhausted host quota when the percentage threshol
   expect(adapter.order).toEqual([])
 })
 
+it('warns without blocking an exhausted snapshot by default', async () => {
+  const adapter = new FakeAdapter()
+  scheduler = schedule(adapter, 1, 5_000, undefined, undefined, {
+    budget: Config({ stateDir: dir }).budget, quota: () => ({ status: 'exhausted' }),
+  })
+  const result = scheduler.enqueue(ticket('spent'))
+  await vi.waitFor(() => expect(adapter.order).toEqual(['spent']))
+  adapter.ready('spent')
+  await expect(result).resolves.toMatchObject({ ok: true })
+  expect(trace.read('spent')).toContainEqual(expect.objectContaining({
+    event: 'warning', message: expect.stringMatching(/codex.*额度已用尽.*仅作提醒.*不阻止/),
+  }))
+})
+
 it.each([false, true])('warns on low quota and only pauses if configured (%s)', async (pause) => {
   const adapter = new FakeAdapter()
   const budget = Config({ stateDir: dir, ...(pause && { budget: { pauseOnLowQuota: true } }) }).budget
@@ -1290,7 +1306,7 @@ it.each([false, true])('warns on low quota and only pauses if configured (%s)', 
     adapter.ready('low')
     expect(await result).toMatchObject({ ok: true })
   }
-  expect(trace.read('low')).toContainEqual(expect.objectContaining({ event: 'warning', message: expect.stringContaining('4%') }))
+  expect(trace.read('low')).toContainEqual(expect.objectContaining({ event: 'warning', message: expect.stringMatching(pause ? /4%.*暂停启动/ : /4%.*不阻止/) }))
 })
 
 it('blocks a handoff even when only the input counter reaches the budget', async () => {

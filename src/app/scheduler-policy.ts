@@ -1,7 +1,6 @@
 import type { AgentKind } from '../contracts.ts'
 import type { RunResult, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
-import { providerHint } from '../executors/errors.ts'
 import type { Ticket, TicketStore } from '../store/db.ts'
 import { resolveExecutionConfig, ticketOverrides, type ExecutionConfig } from './model-settings.ts'
 import type { Job, AdapterDefaults, SchedulerOptions } from './scheduler-job.ts'
@@ -18,7 +17,8 @@ export const circuitMs = 10 * 60_000
 const fallbackExclusions = new Set(['cancelled', 'policy_violation', 'invalid_report', 'unsupported_kind', 'circuit_open'])
 
 export function circuitFailure(kind: AgentKind): RunResult {
-  return failure('circuit_open', `${kind} 暂停派工。${providerHint}如遇供应商限流，请稍后重试。`)
+  return failure('circuit_open', `${kind} 已暂停派工约 10 分钟，可能因认证失败、地区限制、请求限流或额度不足。` +
+    '仅在确认地区受限时才需更换支持地区的出口节点。已保留工作树、已有会话和改动，请等待恢复后重试。不自动切换执行器，也不绕过额度限制。')
 }
 
 export function normalizeLimit(value: number | undefined, current: number): number {
