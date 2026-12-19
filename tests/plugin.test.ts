@@ -1497,8 +1497,9 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     expect(Buffer.byteLength(evidence.patch)).toBeLessThanOrEqual(64 * 1024)
     expect(evidence.patch).toContain('[REDACTED]')
     expect(JSON.stringify(evidence)).not.toContain('fixture-marker')
-    const review = { ticketId, expectedGeneration: 1, expectedRunId: evidence.runId, expectedReportId: evidence.reportId,
+    const reviewBase = { ticketId, expectedGeneration: 1, expectedRunId: evidence.runId, expectedReportId: evidence.reportId,
       requestId: 'review-1', verdict: 'passed', findings: [], summary: 'OK' }
+    let review: typeof reviewBase & { expectedEvidenceDigest?: string } = reviewBase
     const submit = (override: object) => root.call('fleet_review', { ...review, ...override })
     await expect(other.call('fleet_review', review)).rejects.toThrow('不属于当前会话')
     for (const invalid of [{ verdict: 'yes' }, { summary: ' ' }, { summary: 'x'.repeat(1001) }, { rework: true },
@@ -1508,15 +1509,21 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     for (const stale of [{ expectedGeneration: 2 }, { expectedReportId: '2' }, { expectedRunId: 'old' }]) {
       expect(await submit(stale)).toMatchObject({ status: 409 })
     }
+    expect(await submit({})).toMatchObject({ status: 409, code: 'evidence_truncated' })
+    expect(runtime.detail(ticketId)?.review).toBeNull()
     await writeFile(file, content + 'y')
     expect(await submit({})).toMatchObject({ status: 409 })
     expect(runtime.detail(ticketId)?.review).toBeNull()
-    await writeFile(file, content + 'x')
+    await writeFile(file, 'password=fixture-marker\nsmall\n')
+    const cleanEvidence = await root.call('fleet_evidence', { ticketId }) as Extract<Awaited<ReturnType<FleetRuntime['evidence']>>, { status: 200 }>
+    expect(cleanEvidence).toMatchObject({ status: 200, truncated: false })
+    review = { ...review, expectedRunId: cleanEvidence.runId, expectedReportId: cleanEvidence.reportId,
+      expectedEvidenceDigest: cleanEvidence.evidenceDigest }
     expect(await submit({})).toMatchObject({ status: 200 })
     expect(runtime.status({ needs: true }).tickets).toMatchObject([{ state: 'ready', stage: 'readyUnreviewed',
       review: { generation: 1, verdict: 'passed', summary: 'OK', findingsCount: 0 } }])
     expect(await submit({ summary: 'conflict' })).toMatchObject({ status: 409 })
-    const rework = { expectedEvidenceDigest: evidence.evidenceDigest, requestId: 'review-2', verdict: 'changes_requested',
+    const rework = { expectedEvidenceDigest: cleanEvidence.evidenceDigest, requestId: 'review-2', verdict: 'changes_requested',
       findings: [{ severity: 'major', file: 'new.txt', line: 1, message: 'Remove password=fixture-marker', evidence: 'sk-fixture-marker' }],
       summary: 'Fix this', rework: true }
     const saved = await submit(rework)
@@ -1526,7 +1533,7 @@ it('binds root-only evidence and reviews to the exact ready snapshot and queues 
     const detail = runtime.detail(ticketId)!
     expect(detail.ticket).toMatchObject({ state: 'queued', generation: 2, context: ticket.context })
     expect(detail.review).toMatchObject({ verdict: 'changes_requested', findingsCount: 1, generation: 1,
-      reviewer: root.agent.id, evidenceDigest: evidence.evidenceDigest })
+      reviewer: root.agent.id, evidenceDigest: cleanEvidence.evidenceDigest })
     expect(JSON.stringify(detail.review)).not.toContain('fixture-marker')
     const reader = new TicketStore(join(stateDir, 'fleet.sqlite'))
     try {
