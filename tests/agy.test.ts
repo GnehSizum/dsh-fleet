@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { chmod, link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Judge, type ToolJudge } from '../src/app/judge.ts'
@@ -578,15 +578,15 @@ it.runIf(hasAgyCage())('runs fake ACP with only the linked worktree writable acr
   const manager = new WorktreeManager(dir)
   const { dir: cwd } = await manager.create({ repo, ticketId: 'worker', slug: 'worker' })
   const other = await manager.create({ repo, ticketId: 'other', slug: 'other' })
-  const adc = join(dir, '.config/dsh-fleet/agy-verifier-adc.json')
+  const provider = () => Buffer.from('fixture')
   const binary = join(dir, '.local/bin/agy')
-  for (const path of ['.config/dsh-fleet', '.local/bin', '.ssh', '.aws']) await mkdir(join(dir, path), { recursive: true })
+  for (const path of ['.local/bin', '.ssh', '.aws']) await mkdir(join(dir, path), { recursive: true })
   await symlink(repo, join(cwd, 'escape'))
   const blocked = [repo, other.dir, dir, dir + '/.ssh', dir + '/.aws', repo + '/.git', cwd + '/escape']
   await writeFile(binary, `#!/bin/sh
 set -eu
 case "$*" in
-  --version) [ ! -e /adc.json ] && [ ! -e '${cwd}' ] || exit 7; echo fake; exit 0 ;;
+  --version) [ ! -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && [ ! -e '${cwd}' ] || exit 7; echo fake; exit 0 ;;
   'acp --help') echo --stdio >&2; exit 0 ;;
 esac
 [ "$1" = acp ] && [ "$PWD" = '${cwd}' ] || exit 1
@@ -595,6 +595,11 @@ for d in ${blocked.map(path => "'" + path + "'").join(' ')}; do
 done
 [ ! -e '${repo}/README.md' ] && [ ! -e '${other.dir}/README.md' ] || exit 3
 if (echo bad > .git) 2>/dev/null || (echo bad > /adc.json) 2>/dev/null; then exit 4; fi
+[ ! -e /adc.json ] && [ ! -e /tmp/no-bus ] && [ "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/tmp/no-bus ] || exit 8
+token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+read -r value < "$token" || :
+[ "$value" = fixture ] || exit 9
+echo refreshed > "$token"
 echo private > "$HOME/test"
 echo private > "$ANTIGRAVITY_APP_DATA_DIR/test"
 echo private > "$TMPDIR/test"
@@ -616,12 +621,8 @@ printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"mode
   vi.stubEnv('HOME', dir)
   try {
     expect(await worktreeGuard().ensure()).toMatchObject({ ok: true, version: 'fake' })
-    expect(() => spawnWorktreeAgy(cwd)).toThrow(/ENOENT/)
-    await writeFile(adc, '{}', { mode: 0o600 })
-    await chmod(adc, 0o644)
-    expect(() => spawnWorktreeAgy(cwd)).toThrow(/unsafe file/)
-    await chmod(adc, 0o600)
-    const adapter = new AgyAdapter(store, spawnWorktreeAgy)
+    expect(() => spawnWorktreeAgy(cwd, () => Buffer.alloc(0))).toThrow('agy login')
+    const adapter = new AgyAdapter(store, path => spawnWorktreeAgy(path, provider))
     const controller = new AbortController()
     const events: AgentEvent[] = []
     const worker = ticket('worker')
@@ -644,7 +645,7 @@ printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"mode
     controller.abort()
     expect(await cancel.done).toMatchObject({ ok: false, error: { code: 'cancelled' } })
     await link(join(repo, 'README.md'), join(cwd, 'alias'))
-    expect(() => spawnWorktreeAgy(cwd)).toThrow(/Unsafe worktree/)
+    expect(() => spawnWorktreeAgy(cwd, provider)).toThrow(/Unsafe worktree/)
   } finally {
     vi.unstubAllEnvs()
   }

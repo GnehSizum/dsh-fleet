@@ -21,7 +21,9 @@ beforeEach(() => {
   vi.stubEnv('DEEPSEEK_API_KEY', 'fake-fallback')
   vi.stubEnv('GIT_DIR', 'forbidden')
 })
-afterEach(() => {
+afterEach(async () => {
+  const path = join(stateDir, 'frames.home')
+  if (existsSync(path)) await vi.waitFor(() => expect(existsSync(readFileSync(path, 'utf8'))).toBe(false))
   vi.unstubAllEnvs()
   rmSync(stateDir, { recursive: true, force: true })
 })
@@ -220,19 +222,25 @@ setInterval(() => {}, 1000)`)
 function agy(mode, agyModel) {
   const wrapper = join(stateDir, 'wrapper')
   mkdirSync(join(stateDir, '.local/bin'), { recursive: true })
-  mkdirSync(join(stateDir, '.config/dsh-fleet'), { recursive: true })
   writeFileSync(join(stateDir, '.local/bin/agy'), 'fake', { mode: 0o700 })
-  writeFileSync(join(stateDir, '.config/dsh-fleet/agy-verifier-adc.json'), 'fake', { mode: 0o600 })
   writeFileSync(wrapper, `#!${process.execPath}
 const fs = require('node:fs')
 const mode = ${JSON.stringify(mode)}
 const seen = ${JSON.stringify(join(stateDir, 'frames'))}
 const args = process.argv.slice(2)
 require("node:net").Socket({ fd: 3, readable: true, writable: false }).resume()
-if (args.at(-1) !== 'acp' || !args.includes('--share-net') || !args.includes('/adc.json') ||
+if (args.at(-1) !== 'acp' || !args.includes('--share-net') || args.includes('/adc.json') ||
+    !args.join(' ').includes('--bind-fd 5 /tmp/home') ||
     args.includes('--bind') || args.some(x => x.startsWith('/home/')) || process.cwd() !== '/' ||
     process.env.HOME !== '/tmp/home' || process.env.GIT_DIR || process.env.DEEPSEEK_API_KEY ||
-    process.env.GOOGLE_APPLICATION_CREDENTIALS !== '/adc.json') process.exit(2)
+    process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.AGY_ADC_AUTH ||
+    process.env.XDG_RUNTIME_DIR !== '/tmp' || process.env.DBUS_SESSION_BUS_ADDRESS !== 'unix:path=/tmp/no-bus') process.exit(2)
+const home = fs.readlinkSync('/proc/self/fd/5')
+const token = home + '/.gemini/antigravity-cli/antigravity-oauth-token'
+if (!home.startsWith('/tmp/fleet-agy-home-') || (fs.statSync(home).mode & 0o777) !== 0o700 ||
+    (fs.statSync(token).mode & 0o777) !== 0o600 || fs.readFileSync(token, 'utf8') !== 'fake-oauth') process.exit(3)
+fs.writeFileSync(seen + '.home', home)
+fs.writeFileSync(token, 'refreshed')
 const send = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }))
 const currentModelId = mode === 'alternate' ? 'models/gemini-3.1-pro' : 'google/gemini-4-neon-high'
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
@@ -255,7 +263,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (mode === 'trailing') process.stdout.write('{')
 })
 `, { mode: 0o700 })
-  return roomAdapter('agy', undefined, { cage: { home: stateDir, wrapper }, agyModel })
+  return roomAdapter('agy', undefined, { cage: { home: stateDir, wrapper, provider: () => Buffer.from('fake-oauth\n') }, agyModel })
 }
 
 it.each([['normal', 'gemini-4-neon-high'], ['alternate', 'gemini-3.1-pro']])('confirms %s Agy before prompting', async (mode, model) => {

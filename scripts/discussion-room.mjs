@@ -9,7 +9,7 @@ const help = `dsh-discussion-room (disabled by default)
   --adapter mock (default, offline) | codex | ds (verified stock headless only) | agy
   Real adapters require --enable, send history to a provider and run read-only
   without approvals in the private room. Agy requires --enable --adapter agy
-  [--agy-model gemini-4-neon-high] and a dedicated ADC.
+  [--agy-model gemini-4-neon-high] and personal Google OAuth (agy login, secret-tool).
 node scripts/discussion-room.mjs --enable --state-dir DIR --room ID --topic TEXT
   [--parallel] [--interject TEXT] [--rounds 1..6] [--round-bytes 16384]
   [--tokens 0] [--timeout-ms 120000] [--wall-ms 600000]

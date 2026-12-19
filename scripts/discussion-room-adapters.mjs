@@ -285,7 +285,7 @@ async function agyReply(child, text, model, signal) {
     if (signal.aborted) stop()
     else send({ id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } })
     if (!await child.closed || failed || signal.aborted || pending || decoder.decode() || phase !== 4) throw Error()
-    // ADC is never read by the host. Discard recognizable Google credential material.
+    // Discard recognizable Google credential material.
     if (/private_key|client_secret|refresh_token|access_token|-----BEGIN .*PRIVATE KEY|ya29\.|1\/\/|AIza[\w-]{30}/i.test(content)) {
       return { usage }
     }

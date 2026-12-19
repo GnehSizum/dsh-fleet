@@ -11,13 +11,13 @@ review:
   backend: auto
   codex:
     model: gpt-5.3-codex # 示例：替换成实际 CLI 可用且已登录的 GPT 家族模型
-# Agy 审阅需显式启用并使用专用只读 ADC 文件：
+# Agy 审阅需显式启用并先在宿主执行 agy login
 # agy:
 #   enabled: true
 #   model: gemini-4-neon-high
 ```
 
-启用 Agy 写执行器还需在静态团队/审批中使用 `agy.isolation: bwrap`，并由宿主批准模板；缺少专用 ADC 或 bwrap 时 fail-closed。Agy 真实认证、网络与模型调用尚未在本机验证，默认仍禁用。详细契约见 [VERIFIER.md](VERIFIER.md) 与 [OPERATOR.md](OPERATOR.md)。
+启用 Agy 写执行器还需在静态团队/审批中使用 `agy.isolation: bwrap`，并由宿主批准模板；缺少个人 Google OAuth 或 bwrap 时拒绝运行。宿主通过 `secret-tool` 只读查询，仅绑定私有临时 HOME，不暴露宿主密钥环或 DBus。退出删除令牌，刷新不回写。个人订阅不使用 ADC。Agy 默认禁用，真实认证和模型调用需宿主授权验证。详细契约见 [VERIFIER.md](VERIFIER.md) 与 [OPERATOR.md](OPERATOR.md)。
 
 ### 根会话协调提示词模板（可选）
 

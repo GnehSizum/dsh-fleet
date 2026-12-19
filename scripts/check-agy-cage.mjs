@@ -3,40 +3,40 @@ import { spawn } from 'node:child_process'
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
+import { cageEnv, privateHome, readOAuth, secretTool } from '../src/app/agy-oauth.ts'
 
 const bwrap = '/usr/bin/bwrap'
 export const cageCwd = '/tmp/review'
-const adc = '.config/dsh-fleet/agy-verifier-adc.json'
 const guidance = {
   platform: '需要 Linux x86_64。',
   bwrap: '请安装支持 --ro-bind-fd 和 seccomp 的 /usr/bin/bwrap。',
   binary: '请检查 ~/.local/bin/agy 为本人所有、可执行、无链接且仅本人可写的非空文件。',
-  adc: '请管理员提供专用 ~/' + adc + '，本人所有、无链接、0400 或 0600、1 字节至 1 MiB。',
+  secretTool: '请安装 /usr/bin/secret-tool，并先 agy login。',
+  oauth: '个人 Google OAuth 不可用，请先 agy login。',
   probe: '空笼帮助命令失败，请检查用户命名空间、bwrap、系统库和 Agy ACP 支持。',
 }
 
-function validate(path, stat, binary) {
+function validate(path, stat) {
   if (realpathSync(path) !== path || !stat.isFile() || stat.uid !== process.getuid() ||
-      stat.nlink !== 1 || !stat.size || (binary ? (stat.mode & 0o7122) !== 0o100 :
-        ![0o400, 0o600].includes(stat.mode & 0o7777) || stat.size > 1024 * 1024)) throw Error()
+      stat.nlink !== 1 || !stat.size || (stat.mode & 0o7122) !== 0o100) throw Error()
 }
 
-// Only tests inject paths. Probes inspect ADC metadata without opening the file.
-function inspect({ home = userInfo().homedir, wrapper = bwrap } = {}) {
-  const paths = { binary: join(home, '.local/bin/agy'), adc: join(home, adc) }
+function inspect({ home = userInfo().homedir, wrapper = bwrap, provider } = {}) {
+  const binary = join(home, '.local/bin/agy')
   const issues = []
   if (process.platform !== 'linux' || process.arch !== 'x64') issues.push('platform')
   try {
     if (!lstatSync(wrapper).isFile()) throw Error()
     accessSync(wrapper, constants.X_OK)
   } catch { issues.push('bwrap') }
-  for (const [key, path] of Object.entries(paths)) {
-    try {
-      validate(path, lstatSync(path), key === 'binary')
-      accessSync(path, key === 'binary' ? constants.R_OK | constants.X_OK : constants.R_OK)
-    } catch { issues.push(key) }
+  try {
+    validate(binary, lstatSync(binary))
+    accessSync(binary, constants.R_OK | constants.X_OK)
+  } catch { issues.push('binary') }
+  if (!provider) {
+    try { accessSync(secretTool, constants.X_OK) } catch { issues.push('secretTool') }
   }
-  return { paths, issues, wrapper }
+  return { binary, issues, wrapper, provider }
 }
 
 export function requireCage(options) {
@@ -53,7 +53,7 @@ function cageArgs(probe) {
     '--proc', '/proc', '--dev', '/dev', '--perms', '0700', '--tmpfs', '/tmp',
     ...['/tmp/home', '/tmp/home/.gemini', '/tmp/data', cageCwd].flatMap(dir => ['--perms', '0700', '--dir', dir]),
     ...runtime.flatMap(path => ['--ro-bind', path, path]),
-    '--ro-bind-fd', '4', '/agy', ...(probe ? [] : ['--ro-bind-fd', '5', '/adc.json']),
+    '--ro-bind-fd', '4', '/agy', ...(probe ? [] : ['--bind-fd', '5', '/tmp/home']),
     '--remount-ro', '/', '--seccomp', '3', '--chdir', cageCwd, '--', '/agy', ...(probe ?? ['acp'])]
 }
 
@@ -84,19 +84,20 @@ function socketFilter() {
   return filter
 }
 
-function launch({ paths, wrapper }, probe) {
+function launch({ binary, wrapper, provider }, probe) {
   const files = []
+  let auth
   try {
-    for (const path of probe ? [paths.binary] : [paths.binary, paths.adc]) {
-      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-      files.push(fd)
-      validate(path, fstatSync(fd), path === paths.binary)
+    const fd = openSync(binary, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    files.push(fd)
+    validate(binary, fstatSync(fd))
+    if (!probe) {
+      auth = privateHome(provider)
+      files.push(auth.fd)
     }
     const child = spawn(wrapper, cageArgs(probe), {
       cwd: '/', detached: true, stdio: ['pipe', 'pipe', probe ? 'pipe' : 'ignore', 'pipe', ...files],
-      env: { HOME: '/tmp/home', TMPDIR: '/tmp', ANTIGRAVITY_APP_DATA_DIR: '/tmp/data',
-        AGY_CLI_DISABLE_AUTO_UPDATE: '1',
-        ...(!probe && { AGY_ADC_AUTH: '1', GOOGLE_APPLICATION_CREDENTIALS: '/adc.json' }) },
+      env: cageEnv,
     })
     const kill = () => {
       if (!child.pid) return
@@ -108,10 +109,13 @@ function launch({ paths, wrapper }, probe) {
       for (const stream of [child, child.stdin, child.stdout, child.stdio[3]]) stream.on('error', fail)
       child.stderr?.on('error', fail)
       child.once('exit', kill)
-      child.once('close', code => resolve(!failed && code === 0))
+      child.once('close', code => resolve((!auth || auth.cleanup()) && !failed && code === 0))
     })
     child.stdio[3].end(socketFilter())
     return { stderr: child.stderr, input: child.stdin, output: child.stdout, kill, closed }
+  } catch (error) {
+    auth?.cleanup()
+    throw error
   } finally {
     for (const fd of files) closeSync(fd)
   }
@@ -137,7 +141,14 @@ export async function checkCage(options) {
   const status = inspect(options)
   const { issues } = status
   const probes = []
-  if (issues.every(issue => issue === 'adc')) {
+  let present = false
+  if (!issues.includes('secretTool') && !issues.includes('platform')) {
+    try {
+      readOAuth(status.provider).fill(0)
+      present = true
+    } catch { issues.push('oauth') }
+  }
+  if (issues.every(issue => issue === 'oauth' || issue === 'secretTool')) {
     for (const args of [['--help'], ['acp', '--help']]) {
       let ok = false
       try { ok = await help(status, args) } catch { /* Never print spawn diagnostics. */ }
@@ -145,7 +156,7 @@ export async function checkCage(options) {
     }
     if (probes.some(p => !p.ok)) issues.push('probe')
   }
-  return { ready: !issues.length, issues, guidance: issues.map(key => guidance[key]), probes }
+  return { ready: !issues.length, present, issues, guidance: issues.map(key => guidance[key]), probes }
 }
 
 if (import.meta.main) {

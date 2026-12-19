@@ -6,6 +6,7 @@ import type { Writable } from 'node:stream'
 import type { AcpTransport } from '../executors/acp.ts'
 import { AgyCapabilityGuard, probeAgyGuard } from '../executors/guard.ts'
 import { processIdentity, signalProcessGroup } from '../executors/process.ts'
+import { cageEnv, privateHome, type TokenProvider } from './agy-oauth.ts'
 
 const bwrap = '/usr/bin/bwrap'
 export const cageCwd = '/tmp/review'
@@ -60,7 +61,7 @@ export function cageArgs(worktree?: string, probe?: string[]) {
     '--proc', '/proc', '--dev', '/dev', '--perms', '0700', '--tmpfs', '/tmp',
     ...['/tmp/home', '/tmp/home/.gemini', '/tmp/data', cageCwd].flatMap(dir => ['--perms', '0700', '--dir', dir]),
     ...runtime.flatMap(path => ['--ro-bind', path, path]),
-    '--ro-bind-fd', '4', '/agy', ...(probe ? [] : ['--ro-bind-fd', '5', '/adc.json']),
+    '--ro-bind-fd', '4', '/agy', ...(probe ? [] : ['--bind-fd', '5', '/tmp/home']),
     ...(worktree || probe ? ['--ro-bind', '/bin/sh', '/bin/sh'] : []),
     ...(worktree ? [
       '--bind-fd', '6', worktree,
@@ -98,16 +99,16 @@ function socketFilter() {
   return filter
 }
 
-export function spawnCagedAgy(): AcpTransport {
-  return spawnCage()
+export function spawnCagedAgy(provider?: TokenProvider): AcpTransport {
+  return spawnCage(undefined, undefined, provider)
 }
 
-export function spawnWorktreeAgy(cwd: string): AcpTransport {
+export function spawnWorktreeAgy(cwd: string, provider?: TokenProvider): AcpTransport {
   checkWorktree(cwd)
-  return spawnCage(cwd)
+  return spawnCage(cwd, undefined, provider)
 }
 
-// Probe the same pinned installation without host HOME, network, ADC or worker files.
+// Probe the same pinned installation without host HOME, network, credentials or worker files.
 export function worktreeGuard() {
   return new AgyCapabilityGuard({ PATH: join(homedir(), '.local/bin') }, env =>
     probeAgyGuard(env, async (_, args, options) => {
@@ -125,21 +126,22 @@ export function worktreeGuard() {
     }))
 }
 
-function spawnCage(cwd?: string, probe?: string[]): AcpTransport {
+function spawnCage(cwd?: string, probe?: string[], provider?: TokenProvider): AcpTransport {
   if (!hasAgyCage()) throw new Error('bwrap unavailable')
   const home = homedir()
   const binary = openPrivateFile(join(home, '.local/bin/agy'), true)
   const files = [binary]
+  let auth: ReturnType<typeof privateHome> | undefined
   try {
-    if (!probe) files.push(openPrivateFile(join(home, '.config/dsh-fleet/agy-verifier-adc.json')))
+    auth = probe ? undefined : privateHome(provider)
+    if (auth) files.push(auth.fd)
     if (cwd) {
       files.push(openSync(cwd, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW))
       files.push(openSync(join(cwd, '.git'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK))
     }
     const child = spawn(bwrap, cageArgs(cwd, probe), {
       cwd: '/', detached: true, stdio: ['pipe', 'pipe', probe ? 'pipe' : 'ignore', 'pipe', ...files],
-      env: { ...(cwd && { PATH: '/bin' }), HOME: '/tmp/home', TMPDIR: '/tmp', ANTIGRAVITY_APP_DATA_DIR: '/tmp/data',
-        AGY_CLI_DISABLE_AUTO_UPDATE: '1', AGY_ADC_AUTH: '1', GOOGLE_APPLICATION_CREDENTIALS: '/adc.json' },
+      env: { ...(cwd && { PATH: '/bin' }), ...cageEnv },
     })
     let stderr = ''
     child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-65536) })
@@ -151,10 +153,16 @@ function spawnCage(cwd?: string, probe?: string[]): AcpTransport {
     filter.on('error', cause => { error = cause })
     filter.end(socketFilter())
     const closed = new Promise<Awaited<AcpTransport['closed']>>(resolve => {
-      child.once('close', code => resolve({ code, stderr, error }))
+      child.once('close', code => {
+        if (auth && !auth.cleanup()) error = Error('Agy 临时 HOME 清理失败')
+        resolve({ code, stderr, error })
+      })
     })
     return { isolation: cwd ? 'bwrap-worktree' : undefined, identity, input: child.stdin!, output: child.stdout!,
       closed, signal: signal => signalProcessGroup(child, signal) }
+  } catch (error) {
+    auth?.cleanup()
+    throw error
   } finally {
     for (const fd of files) closeSync(fd)
   }

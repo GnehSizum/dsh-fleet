@@ -154,11 +154,11 @@ node scripts/discussion-room.mjs --enable --state-dir /private/room-state --room
 # 显式启用受控只读真实适配器（会调用外部 CLI/模型，需宿主确认）：
 node scripts/discussion-room.mjs --enable --adapter codex --state-dir /private/room-state --room demo --topic "议题"
 node scripts/discussion-room.mjs --enable --adapter ds --state-dir /private/room-state --room demo --topic "议题"
-# Agy 需先运行 node scripts/check-agy-cage.mjs --json 确认专用 ADC 与 bwrap 可用：
+# Agy 需先运行 node scripts/check-agy-cage.mjs --json 确认个人 OAuth 与 bwrap 可用：
 node scripts/discussion-room.mjs --enable --adapter agy --agy-model gemini-4-neon-high --state-dir /private/room-state --room demo --topic "议题"
 ```
 
-默认 `--adapter mock`（离线、不调用模型）。默认不限 token（`--tokens 0`），缺测 usage 记为 `null` 并继续；显式正安全整数才启用全房间上限并在缺测时保守停止 `unknown_usage`。默认 3 轮（1–6），单轮输出默认 16384 字节（最大 65536），单次 timeout 默认 120000 ms（最大 600000），总墙钟默认 600000 ms（最大 1800000）。支持确定性多轮主持、并行生成顺序写入、人工插话与终止、追加式脱敏 `messages.jsonl`、幂等重放；保留只读隔离、脱敏和越权输出拒绝。`--adapter codex` 强制只读沙箱、禁用子代理及两代 multi-agent 等危险能力、使用私有房间目录，透传安全代理/locale；`--adapter ds` 仅接受本机已审阅版本/预设摘要、使用隔离临时 DSH_HOME 并强制 read-only/never，可安全读取宿主 DSH 登录凭据用于认证（不记录凭据），也支持 `DEEPSEEK_API_KEY` 回退；未知版本/不安全凭据 fail-closed；`--adapter agy` 仅在显式启用时使用独立 bwrap 空笼和专用 ADC 单文件（`~/.config/dsh-fleet/agy-verifier-adc.json`，缺失/不安全 fail-closed），ACP 零工具/权限全拒并校验 Gemini 模型身份；运行 `node scripts/check-agy-cage.mjs --json` 预检（不调用模型）。真实认证/权限/端到端行为尚未验证；讨论结论仅作建议，不能用于审批、验收或派工。
+默认 `--adapter mock`（离线、不调用模型）。默认不限 token（`--tokens 0`），缺测 usage 记为 `null` 并继续；显式正安全整数才启用全房间上限并在缺测时保守停止 `unknown_usage`。默认 3 轮（1–6），单轮输出默认 16384 字节（最大 65536），单次 timeout 默认 120000 ms（最大 600000），总墙钟默认 600000 ms（最大 1800000）。支持确定性多轮主持、并行生成顺序写入、人工插话与终止、追加式脱敏 `messages.jsonl`、幂等重放；保留只读隔离、脱敏和越权输出拒绝。`--adapter codex` 强制只读沙箱、禁用子代理及两代 multi-agent 等危险能力、使用私有房间目录，透传安全代理/locale；`--adapter ds` 仅接受本机已审阅版本/预设摘要、使用隔离临时 DSH_HOME 并强制 read-only/never，可安全读取宿主 DSH 登录凭据用于认证（不记录凭据），也支持 `DEEPSEEK_API_KEY` 回退；未知版本/不安全凭据 fail-closed；`--adapter agy` 仅在显式启用时使用独立 bwrap 空笼和个人 Google OAuth（先 `agy login`，缺失即拒绝），ACP 零工具/权限全拒并校验 Gemini 模型身份；运行 `node scripts/check-agy-cage.mjs --json` 预检（不调用模型）。真实认证/权限/端到端行为尚未验证；讨论结论仅作建议，不能用于审批、验收或派工。
 
 订阅限流与额度：真实执行返回 429/限流/额度/余额不足时，Fleet 给出中文提示并保留工作树、会话与已有改动，提示稍后重试或自行选择其他已授权执行器；默认不自动切换、不绕过额度。单执行器熔断约 10 分钟后恢复。可选 HostQuota 快照默认仅记录 warning，不阻断派工；仅显式 `pauseOnLowQuota: true` 才以 `low_quota` 拒绝启动。
 
@@ -243,9 +243,9 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 按 `deny` 处理。 |
 | `prompt` | 可选静态字符串 `boundary`、`verification`、`teamNotes`，详见[工单提示词](#工单提示词)。 |
 
-Agy 写笼适用于 Linux x86-64，使用 `/usr/bin/bwrap`、当前用户的 `~/.local/bin/agy` 和专用单文件 ADC `~/.config/dsh-fleet/agy-verifier-adc.json`（建议 0600）。缺失或不安全时拒绝启动。每次调用使用临时 HOME、TMPDIR 和应用数据目录，退出即丢弃，本地会话续跑不保证可用。仅当前工单目录同路径可写，拒绝嵌套挂载、硬链接文件和特殊文件。`.git` 指针只读，不挂载共享 Git 目录。笼内提供 `/bin/sh`，不提供 Git 或完整构建环境。由宿主提取补丁并核对范围，`ownedPaths` 不构成文件系统写权限。
+Agy 写笼适用于 Linux x86-64，使用 `/usr/bin/bwrap`、当前用户的 `~/.local/bin/agy` 和个人 Google OAuth。先执行 `agy login`，宿主通过 `/usr/bin/secret-tool` 只读查询 `service=gemini username=antigravity`，个人订阅不使用 ADC。缺失或不安全时拒绝启动。每次调用仅绑定私有临时 HOME（0700，令牌文件 0600），不挂载宿主密钥环或 DBus。刷新不回写宿主，临时 HOME、TMPDIR 和应用数据目录，退出即丢弃，本地会话续跑不保证可用。仅当前工单目录同路径可写，拒绝嵌套挂载、硬链接文件和特殊文件。`.git` 指针只读，不挂载共享 Git 目录。笼内提供 `/bin/sh`，不提供 Git 或完整构建环境。由宿主提取补丁并核对范围，`ownedPaths` 不构成文件系统写权限。
 
-写笼沿用验收器的 IP 联网和 seccomp 限制，未按目标域名过滤。笼内进程可读专用 ADC，须使用最小权限凭据。团队生产报告核对本轮 ACP 初始化后的 `bwrap-worktree` 审计记录，最近 1000 条内缺少匹配记录时标为 `agy_isolation_unproven`。
+写笼沿用验收器的 IP 联网和 seccomp 限制，未按目标域名过滤。笼内进程可读个人令牌副本，仅运行可信程序。真实认证和模型调用需宿主另行授权验证。团队生产报告核对本轮 ACP 初始化后的 `bwrap-worktree` 审计记录，最近 1000 条内缺少匹配记录时标为 `agy_isolation_unproven`。
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
 

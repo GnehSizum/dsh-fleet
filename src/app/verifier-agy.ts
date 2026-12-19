@@ -7,7 +7,7 @@ import { verdictSchema } from './review.ts'
 import { verifierPrefix, verifierPrompt } from './verifier.ts'
 
 const unknown = { status: 409, code: 'model_identity_unknown', error: '无法确认 Agy 验收模型身份' } as const
-const unavailable = { status: 503, code: 'verifier_unavailable', error: 'Agy 空笼、二进制或专用 ADC 不可用，不能回退' } as const
+const unavailable = { status: 503, code: 'verifier_unavailable', error: 'Agy 空笼、二进制或个人 OAuth 不可用，请先 agy login，不能回退' } as const
 const failed = { status: 502, code: 'verifier_failed', error: 'Agy 未正常完成只读验收' } as const
 const invalid = { status: 502, code: 'verifier_invalid_json', error: 'Agy 输出不符合验收 JSON 契约' } as const
 

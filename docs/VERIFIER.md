@@ -56,8 +56,8 @@ review:
 
 部署设置 `review.backend: agy` 或 `auto`。注意 `agy.enabled` 同时控制已有 Agy 执行器的注册。此处仅描述独立验收，未增加团队或讨论室适配。
 
-- 支持 Linux x86_64、Debian 系统库布局和支持 `--ro-bind-fd`、seccomp 的 `/usr/bin/bwrap`。固定使用当前用户的 `~/.local/bin/agy`，只读挂载二进制、动态加载器及所需库、DNS 配置与 CA 证书。私有 PID、设备和 0700 tmpfs 内的 HOME、Gemini、应用数据及工作目录随进程退出销毁。无仓库、宿主 HOME 目录、代理环境或密钥环挂载。共享 IP 网络用于认证和模型 API，seccomp 限制新建 socket 为 IPv4/IPv6。目的地址未过滤，需要限制出站时由部署环境实施。
-- 管理员须单独提供最小权限 Google ADC 文件 `~/.config/dsh-fleet/agy-verifier-adc.json`（当前用户所有、0400 或 0600）。两文件均须为非空普通文件，不接受链接或他人可写文件。仅向笼内只读映射该认证文件为 `/adc.json`，通过 `AGY_ADC_AUTH` 和 `GOOGLE_APPLICATION_CREDENTIALS` 指定。缺失即拒绝，不借用现有 Gemini 会话、插件或 gcloud 目录。认证有效性由 Agy 检查。
+- 支持 Linux x86_64、Debian 系统库布局和支持 `--ro-bind-fd`、seccomp 的 `/usr/bin/bwrap`。固定使用当前用户的 `~/.local/bin/agy`，只读挂载二进制、动态加载器及所需库、DNS 配置与 CA 证书。私有 PID、设备和 0700 tmpfs 内的应用数据及工作目录随进程退出销毁。无仓库、宿主 HOME 目录、代理环境或密钥环挂载。共享 IP 网络用于认证和模型 API，seccomp 限制新建 socket 为 IPv4/IPv6。目的地址未过滤，需要限制出站时由部署环境实施。
+- 个人 Google OAuth 需先在宿主执行 `agy login`。每次启动由宿主 `/usr/bin/secret-tool` 只读查询 Secret Service（`service=gemini username=antigravity`），失败、为空、超过 64 KiB 或超时即拒绝。只绑定本次私有 HOME（0700）到 `/tmp/home`，凭据写入其中的 `.gemini/antigravity-cli/antigravity-oauth-token`（0600）。笼内 DBus 指向不存在的 `unix:path=/tmp/no-bus`，刷新仅写临时副本，退出时删除，不回写宿主密钥环。个人订阅不使用 ADC。真实认证和模型调用需宿主另行授权验证。
 - `agy.model` 缺省取 `gemini-4-neon-high`。必须在 ACP 新会话的 `models.currentModelId` 确认同一 Gemini ID（忽略大小写及 google/、models/ 前缀）。不尝试切模，未知、不同或漂移即拒绝。超时取本次审阅时限和 `agy.timeoutMs` 中较小值。
 - `agy acp` 在 `/tmp/review` 新建空 MCP 列表的单轮会话，仅接收文本消息块、正常结束和零退出码。权限请求直接取消并中止，不经过 Judge。工具、其他事件和无效结论均失败。审计 `verifier_backend` 记录 `fleet-verifier-agy-` 身份、`agy-bwrap-empty-ro`、请求与观测模型、后端状态和错误码。通过后端校验后仍需统一 Gate 1 决策。
 

@@ -28,11 +28,11 @@
 
 ### Agy 空笼与离线自检
 
-先运行 `node scripts/check-agy-cage.mjs --json`。检查 Linux x86_64、`/usr/bin/bwrap`、二进制和专用 ADC 的文件属性。在平台和程序可用时，即使 ADC 缺失也会分别在断网、无 ADC 的空笼运行 `agy --help` 和 `agy acp --help`，不启动会话。任一检查失败返回非零，按 `issues` 和 `guidance` 排查。`ready: true` 只说明本地前置检查通过，不验证凭据内容、实际认证、模型可用性或运行时工具行为。
+先在宿主执行 `agy login`，再运行 `node scripts/check-agy-cage.mjs --json`。检查 Linux x86_64、bwrap、Agy 和 `/usr/bin/secret-tool`，只读查询个人 Google OAuth（`service=gemini username=antigravity`），仅用 `present` 表示凭据是否可取。平台和程序可用时，即使凭据缺失也会在断网、无凭据的空笼运行 `agy --help` 和 `agy acp --help`。失败返回非零，按 `issues` 和 `guidance` 排查。真实认证和模型调用仍需宿主另行授权验证。
 
-- 固定使用当前用户的 `~/.local/bin/agy` 和管理员提供的最小权限 Google ADC `~/.config/dsh-fleet/agy-verifier-adc.json`。两者必须是本人所有、非空、单硬链接、路径无符号链接的普通文件。程序须可执行且组和其他用户不可写。ADC 须为 0400 或 0600，最多 1 MiB。缺失或不安全时拒绝，不回退到裸进程、其他凭据或模型。
+- 固定使用当前用户的 `~/.local/bin/agy`，须为本人所有、非空、单硬链接、路径无符号链接的可执行普通文件，组和其他用户不可写。个人订阅不使用 ADC。缺少凭据时拒绝，不回退到裸进程、其他凭据或模型。
 - 经宿主授权后，在原讨论命令显式指定 `--enable --adapter agy`。可用 `--agy-model` 指定预期 ID，默认 `gemini-4-neon-high`，另接受 `gemini-4-neon`、`gemini-3.5-flash`、`gemini-3.1-pro`。只核对新会话 `models.currentModelId`，不请求切模。忽略大小写和 `google/`、`models/` 前缀，未知、不匹配或后续漂移即停止。有效发言记录 provider 和核实的模型。
-- 每次调用独立 PID、设备、0700 tmpfs 内的 HOME、Gemini、应用数据与空工作目录。只读挂载程序、专用 ADC、Debian 布局的必要库、加载器、DNS 与 CA。无宿主 HOME、仓库、工单树、密钥环或代理环境，退出销毁。仅认证及模型 API 需要共享 IP 网络，seccomp 限制新建套接字为 IPv4/IPv6 并拒绝 io_uring。目的地址未过滤，出站白名单须由宿主实施。
+- 每次调用独立 PID、设备、0700 tmpfs 内的应用数据与空工作目录。只读挂载程序、Debian 布局的必要库、加载器、DNS 与 CA。无宿主 HOME、仓库、工单树、密钥环、DBus 或代理环境。仅绑定本次私有临时 HOME（0700），令牌文件权限为 0600，退出即删除，刷新不回写宿主密钥环。仅认证及模型 API 需要共享 IP 网络，seccomp 限制新建套接字为 IPv4/IPv6 并拒绝 io_uring。目的地址未过滤，出站白名单须由宿主实施。
 - ACP 只建空 MCP 列表的单轮会话，仅接受文本消息块、正常 `end_turn` 和零退出码。权限请求直接取消并中止，工具、其他事件或异常退出均失败。沿用讨论室的脱敏、越权检查、预算、超时、取消和重放。未接入 Fleet 调度或审批。真实认证与模型调用仍待宿主授权验证。
 
 ### 新增受审 DSH 版本
