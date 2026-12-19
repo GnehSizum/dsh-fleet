@@ -41,10 +41,10 @@
 - 生产验收：`fleet_team_report` 新增只读 `production` 三阶段判定（accepted/rejected/unproven）与原因，逐票原因见 `productionReasons`；旧计划不补推证明，详见[判定矩阵](VERIFIER.md#团队生产验收矩阵)。
 - 清理已删除 UI 的死依赖、补全 `agy.enabled:false` 示例并同步路由/验收/预设/评测文档；`cluster` 参数因兼容测试保留并标记弃用。
 
-**M6-B（下一步）**：
-- `fleet_team_start` 支持审批文件轻量引用、同步上游失败尝试 usage 遥测，冻结新版低预算小规模试点；不重跑旧 96 题，不改变 M5 历史 hash/结论。
-- 团队只读 HTTP API/极简只读视图（状态、DAG、预算、冻结、集成、取消），单票详情显示 teamId；仅在团队启用时生效。
-- **多模型讨论室（`dsh-discussion-room`，独立插件/脚本，默认关闭，不进入 dsh-fleet 核心）**：按 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md) 先做轻量脚本原型验证；宿主确定性主持人、共享只读 transcript、轮次/预算/墙钟硬上限、模型/身份/费用审计；Agy 保持单次受控 ACP 且默认禁用；无仓库写权限、无 Fleet 派工/审批/合并权限，结论仅作建议。
+**M6-B（进行中，2026-12-19）**：
+- **已完成（提交 `5f20824`）**：`fleet_team_start` 支持轻量 `{approvalId, expectedPlanDigest}` 并保留旧完整计划入参；`approve-team.ts` 输出 `lightweight`；新增受 loopback/同源请求保护的 `GET /fleet/api/teams`、`GET /fleet/api/teams/:id`、`POST /fleet/api/teams/:id/cancel`（仅团队启用时）；设置页提供极简只读团队列表/详情/取消视图，单票详情显示只读 `teamId`，禁用时无入口/请求。
+- **已完成（提交 `7e55834`）**：独立 `scripts/discussion-room.mjs` 原型，默认关闭、离线 mock adapter，仅覆盖确定性三轮主持、追加式脱敏记录、幂等重放、人工插话/终止与轮次/预算/墙钟限制；不接入 Fleet 核心或执行工具，结论仅供建议。
+- **剩余（需宿主授权）**：冻结并实现 M6-Pilot 新协议/离线预检与运行器，在明确授权和预算冻结后做低预算小规模真实试点（不重跑旧 96 题、不改 M5 hash/结论）；讨论室真实 DS/受控只读 Codex/Agy 适配器尚未接线，Agy 继续默认禁用；团队/Agy/fallback 默认关闭仍保持。
 
 ### M7｜Gate 3、治理与维护债（M5/M6 指标达标后按需启动）
 

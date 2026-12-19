@@ -108,6 +108,7 @@ prompt:
 - 三页顶部均显示负载和健康，正常时只显示绿点。通知投递终止、仍待补发且已失败至少三次、执行器不可用、熔断或排队超过 5 分钟均会触发告警。最多显示三条，投递告警优先。可点击执行器、熔断、排队和近期失败告警跳到「工单」并应用对应筛选。
 - 会话顶栏的「派工」按钮显示本会话工单总数，悬停可查看运行数。每 15 秒按 `session` 和 `limit=1` 读取统计。点击后在同一面板查看该会话全部工单。「待处理」计数、搜索、筛选和分页沿用会话范围。点击「查看全部会话」解除限制。健康告警跳转使用全局范围。
 - 面板每 3 秒刷新控制、列表与所选详情，每 30 秒刷新健康。页面隐藏时暂停轮询。主客户端不查询额度、模型目录或高级设置，不修改宿主标签栏。
+- 团队启用时，设置页显示极简只读团队列表/详情：状态、任务 DAG、已知/预算上限、冻结、集成与生产验收、取消团队；单票详情显示只读 `teamId`。团队禁用时不显示入口、不发起团队请求。
 
 Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/health` 提供 `status`、`checkedAt`、`executors`、`circuit`、`queue`、`pendingDeliveries`、`stuckDeliveries`、`droppedDeliveries` 及可选的 `lastFailure`。工单操作位于 `POST /fleet/api/tickets/:id/` 下，`answer` 接收 `{ attentionId, requestId, answer }`，`retry` 接收 `{ requestId }`，`input` 接收 `{ requestId, text }`，说明最多 4000 字符且须含非空白字符。重复提交相同请求返回首次接受的代次，重启后仍然有效。请求 ID 冲突或当前状态不允许返回 409，未知工单或问题返回 404，非法请求体返回 400。
 
@@ -118,6 +119,24 @@ Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/hea
 启动恢复期间，`POST /fleet/api/tickets/:id/cancel` 也可取消已保存到 SQLite 且尚未绑定执行轮次的 `queued` 工单，返回 `{ cancelled: true }`。启动装载队列时会跳过已取消的工单。
 
 HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下文时 `ticketId` 为 `null`。可用工单 ID 查看 trace，错误事件会记录错误码、运行 ID 和代次。
+
+### 团队只读接口（M6-B）
+
+仅当 `team.enabled` 且运行时团队可用时提供以下宿主接口；沿用既有 loopback、同源和 `x-fleet-request: 1` 校验，不新增核心工具：
+
+- `GET /fleet/api/teams`：团队摘要列表；`GET /fleet/api/teams/:id`：完整只读团队报告（含 `production` 三态矩阵）；未知团队 404，团队不可用/隔离 409；
+- `POST /fleet/api/teams/:id/cancel`：请求体 `{ reason? }`，宿主受信入口取消团队并记录审计；工具侧 `fleet_cancel` 的会话作用域校验保持不变；
+- 团队禁用时上述路径返回 404。`fleet_team_start` 接受轻量 `{ approvalId, expectedPlanDigest }`（来自 `scripts/approve-team.ts` 的 `lightweight` 输出）或旧完整审批计划；轻量路径仍校验审批文件哈希白名单、权限、有效期、会话绑定、基线、模板与计划摘要。
+
+### 讨论室脚本原型（M6-B，可选独立脚本）
+
+`scripts/discussion-room.mjs` 是默认关闭、离线 mock-only 的独立原型，不接入 `dsh-fleet` 核心、工具、调度、租约或审批：
+
+```sh
+node scripts/discussion-room.mjs --enable --state-dir /private/room-state --room demo --topic "议题"
+```
+
+支持确定性三轮主持（独立发言/交叉回应/收敛）、并行生成顺序写入、人工插话与终止、追加式脱敏 `messages.jsonl`、幂等重放和轮次/预算/墙钟上限。真实 DS/受控只读 Codex/Agy 适配器尚未接线，讨论结论仅作建议，不能用于审批、验收或派工。
 
 ### 升级到 P2-B
 

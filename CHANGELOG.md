@@ -6,6 +6,9 @@
 
 ### Added
 
+- M6-B `fleet_team_start` 支持轻量 `{approvalId, expectedPlanDigest}` 审批引用，`scripts/approve-team.ts` 输出 `lightweight`；旧完整计划入参保持兼容。
+- M6-B 新增受保护的只读团队 HTTP API（`GET /fleet/api/teams`、`GET /fleet/api/teams/:id`、`POST /fleet/api/teams/:id/cancel`，仅团队启用时）、设置页极简只读团队视图与单票只读 `teamId`。
+- M6-B 新增独立离线 mock 讨论室原型 `scripts/discussion-room.mjs`（默认关闭，不接入核心工具/调度/审批；真实适配器未接线）。
 - M6-A 新增 `fleet-ops` 运维入口：只读诊断/冻结与隔离检查、需 operator+reason 的审计化解冻、默认 dry-run 且保护活跃/冻结/未终态团队的终态 worktree/分支 GC。
 - M6-A `fleet_team_report` 新增只读 `production` 三态判定与原因，逐票提供 `productionReasons`，区分调度成功、逐票验收、集成结果和计量完整性。
 - P3-A 将评测测试移至 `evals/tests/`，按需运行 [`pnpm check:eval`](evals/README.md)。`pnpm check` 保留核心检查与构建。[文档路线](docs/ROADMAP.md)汇总新入口与历史归档。
@@ -30,6 +33,7 @@
 
 ### Changed
 
+- M6-B 轻量审批路径复用审批文件白名单/权限/有效期/会话/基线/模板/摘要校验；团队设置页视图仅在启用时请求接口；独立讨论室原型默认 mock-only 且结论仅供建议。
 - M6-A 修复 DS/PTC 嵌套编排 L0 绕过并中断违规轮次；DS worker/通知/Verifier 统一计入缓存 token，无 usage 尝试显式标记缺测；Judge L2/L3 用量可归属时入账，否则写排除审计；移除两项失效 UI 依赖，修正配置/验收/路线/预设/评测文档漂移；`cluster` 参数因兼容测试保留并标记弃用。
 - P2-B 下线 `/fleet/api/` 下的 `quota`、`models`、`session/models`、`prompt`、`judge` 及重置接口。移除额度凭据访问、网络探测和 CLI 目录探测。DSH 0.3.0-rc.3 有 provider 目录和 DeepSeek 账户余额查询，未发现统一的执行器额度服务。无额度适配器时继续派工，启用暂停或调整阈值会告警。
 - 普通票按工单显式参数和部署默认值选模，团队保留审批冻结值。请把仍需使用的设置移至 profile 的 `codex`、`agy`、`ds`、`prompt` 和 `judge`。旧 SQLite 覆盖保留并忽略，旧 `judge.onUnavailable: allow` 按拒绝处理。L2/L3 使用部署策略指纹拒绝过期裁决。无 Web 宿主仍支持核心工具。高级管理后续可拆为可选 `fleet-console`，详见 [升级说明](README.md#升级到-p2-b)。
