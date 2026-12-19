@@ -6,9 +6,10 @@ import { parseArgs } from 'node:util'
 import { roomAdapter } from './discussion-room-adapters.mjs'
 
 const help = `dsh-discussion-room (disabled by default)
-  --adapter mock (default, offline) | codex | ds (verified stock headless only)
+  --adapter mock (default, offline) | codex | ds (verified stock headless only) | agy
   Real adapters require --enable, send history to a provider and run read-only
-  without approvals in the private room. Agy disabled.
+  without approvals in the private room. Agy requires --enable --adapter agy
+  [--agy-model gemini-4-neon-high] and a dedicated ADC.
 node scripts/discussion-room.mjs --enable --state-dir DIR --room ID --topic TEXT
   [--parallel] [--interject TEXT] [--rounds 1..6] [--round-bytes 16384]
   [--tokens 0] [--timeout-ms 120000] [--wall-ms 600000]
@@ -156,10 +157,10 @@ async function invoke(adapter, request, control, timeoutMs, deadline) {
   }
 }
 
-export async function runRoom({ enable, stateDir, roomId, topic, adapter = mockAdapter,
+export async function runRoom({ enable, stateDir, roomId, topic, adapter = mockAdapter, agyModel,
   parallel = false, interject, signal, limits = {} }) {
   if (enable !== true) throw Error('disabled')
-  if (typeof adapter === 'string') adapter = adapter === 'mock' ? mockAdapter : roomAdapter(adapter)
+  if (typeof adapter === 'string') adapter = adapter === 'mock' ? mockAdapter : roomAdapter(adapter, undefined, { agyModel })
   const config = { ...defaults, ...limits }
   for (const [key, n] of Object.entries(config)) {
     if (!Object.hasOwn(defaults, key) || !Number.isSafeInteger(n) ||
@@ -187,7 +188,9 @@ export async function runRoom({ enable, stateDir, roomId, topic, adapter = mockA
   function append(kind, author, content, extra = {}) {
     const model = !adapter.provider && authors.includes(author) ? 'mock-' + author : null
     const row = { id: 'm' + rows.length, ts: new Date().toISOString(), round, kind, author,
-      provider: authors.includes(author) ? adapter.provider ?? 'offline' : null, model, effort: model ? 'none' : null,
+      provider: authors.includes(author) ? adapter.provider ?? 'offline' : null,
+      model: kind === 'speech' && adapter.provider === 'agy' ? adapter.model : model,
+      effort: model ? 'none' : null,
       replyTo: null, content, usage: null, replay: false, ...extra }
     appendFileSync(fd, JSON.stringify(row) + '\n')
     rows.push(row)
@@ -247,7 +250,7 @@ if (import.meta.main) {
   try {
     const { values } = parseArgs({ options: {
       enable: { type: 'boolean' }, help: { type: 'boolean' }, parallel: { type: 'boolean' },
-      ...Object.fromEntries(['adapter', 'state-dir', 'room', 'topic', 'interject', 'rounds', 'round-bytes',
+      ...Object.fromEntries(['adapter', 'agy-model', 'state-dir', 'room', 'topic', 'interject', 'rounds', 'round-bytes',
         'tokens', 'timeout-ms', 'wall-ms'].map(key => [key, { type: 'string' }])),
     } })
     if (values.help) console.log(help)
@@ -259,13 +262,14 @@ if (import.meta.main) {
         if (!/^\d+$/.test(value)) throw Error('invalid limit')
         limits[key] = Number(value)
       }
-      const rows = await runRoom({ enable: values.enable, adapter: values.adapter, stateDir: values['state-dir'], roomId: values.room,
+      const rows = await runRoom({ enable: values.enable, adapter: values.adapter, agyModel: values['agy-model'],
+        stateDir: values['state-dir'], roomId: values.room,
         topic: values.topic, interject: values.interject, parallel: values.parallel, signal: stop.signal, limits })
       console.log(JSON.stringify(rows.at(-1)))
       if (rows.at(-1).reason !== 'complete') process.exitCode = 1
     }
   } catch (error) {
-    if (['Agy disabled: no isolated read-only adapter', 'DS refused: unverified headless read-only preset'].includes(error.message)) console.error(error.message)
+    if (error.message.startsWith('Agy unavailable:') || error.message === 'DS refused: unverified headless read-only preset') console.error(error.message)
     else console.error('Room disabled or unavailable. Check --enable, arguments and room ID with --help.')
     process.exitCode = 2
   }

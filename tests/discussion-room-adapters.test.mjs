@@ -42,18 +42,18 @@ ${body}
 
 const read = file => readFileSync(join(cwd, file), 'utf8')
 const run = (name, options) => runRoom({ enable: true, stateDir, roomId: 'demo', topic: '讨论 token=fixture',
-  adapter: roomAdapter(name, () => executable), ...options })
+  adapter: options?.adapter ?? roomAdapter(name, () => executable), ...options })
 const message = text => ({ type: 'item.completed', item: { type: 'agent_message', text } })
 const done = { type: 'turn.completed', usage: { input_tokens: 6, cached_input_tokens: 3, output_tokens: 2 } }
 const final = { type: 'final', reason: { kind: 'completed' }, text: '结论' }
 const step = { type: 'status', phase: 'step_end', usage: { inputTokens: 3, outputTokens: 1 } }
 
-it('gates the CLI, refuses Agy and unverified DS, and invokes only the selected fake Codex', () => {
+it('gates the CLI, refuses unprepared Agy and unverified DS, and invokes only the selected fake Codex', () => {
   fake([message('草稿'), message('结论'), done])
   const cli = (...args) => spawnSync(process.execPath, ['scripts/discussion-room.mjs', '--state-dir', stateDir,
     '--room', 'demo', '--topic', '讨论', ...args], { encoding: 'utf8', env: { PATH: stateDir } })
   expect(cli('--adapter', 'codex').status).toBe(2)
-  expect(cli('--enable', '--adapter', 'agy').stderr).toContain('Agy disabled')
+  expect(cli('--enable', '--adapter', 'agy', '--agy-model', 'unknown').stderr).toContain('unknown Gemini')
   writeFileSync(join(stateDir, 'dsh'), readFileSync(executable), { mode: 0o700 })
   expect(cli('--enable', '--adapter', 'ds').stderr).toContain('unverified')
   expect(existsSync(cwd)).toBe(false)
@@ -216,3 +216,79 @@ setInterval(() => {}, 1000)`)
     await delay(800)
     expect(existsSync(join(cwd, 'late'))).toBe(false)
   })
+
+function agy(mode, agyModel) {
+  const wrapper = join(stateDir, 'wrapper')
+  mkdirSync(join(stateDir, '.local/bin'), { recursive: true })
+  mkdirSync(join(stateDir, '.config/dsh-fleet'), { recursive: true })
+  writeFileSync(join(stateDir, '.local/bin/agy'), 'fake', { mode: 0o700 })
+  writeFileSync(join(stateDir, '.config/dsh-fleet/agy-verifier-adc.json'), 'fake', { mode: 0o600 })
+  writeFileSync(wrapper, `#!${process.execPath}
+const fs = require('node:fs')
+const mode = ${JSON.stringify(mode)}
+const seen = ${JSON.stringify(join(stateDir, 'frames'))}
+const args = process.argv.slice(2)
+require("node:net").Socket({ fd: 3, readable: true, writable: false }).resume()
+if (args.at(-1) !== 'acp' || !args.includes('--share-net') || !args.includes('/adc.json') ||
+    args.includes('--bind') || args.some(x => x.startsWith('/home/')) || process.cwd() !== '/' ||
+    process.env.HOME !== '/tmp/home' || process.env.GIT_DIR || process.env.DEEPSEEK_API_KEY ||
+    process.env.GOOGLE_APPLICATION_CREDENTIALS !== '/adc.json') process.exit(2)
+const send = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }))
+const currentModelId = mode === 'alternate' ? 'models/gemini-3.1-pro' : 'google/gemini-4-neon-high'
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  fs.appendFileSync(seen, line + '\\n')
+  const { id, method } = JSON.parse(line)
+  if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' } } })
+  if (method === 'session/new') return send({ id, result: { sessionId: 's', models: {
+    currentModelId: mode === 'unknown' ? 'auto' : currentModelId } } })
+  if (mode === 'hang') return
+  if (mode === 'permission') return send({ id: 9, method: 'session/request_permission' })
+  const chunk = text => send({ method: 'session/update', params: { sessionId: 's', update: {
+    sessionUpdate: ['tool_call', 'other'].includes(mode) ? mode : 'agent_message_chunk',
+    content: { type: 'text', text } } } })
+  chunk(mode === 'echo' ? 'refresh_token' : '建议')
+  chunk(mode === 'unsafe' ? '派工' : ' token=fixture')
+  send({ id, result: { stopReason: mode === 'invalid' ? 'cancelled' : 'end_turn',
+    usage: mode === 'missing' ? undefined : { inputTokens: 4, outputTokens: 2,
+      modelId: mode === 'drift' ? 'gemini-3.1-pro' : currentModelId } } })
+  if (mode === 'exit') process.exitCode = 1
+  if (mode === 'trailing') process.stdout.write('{')
+})
+`, { mode: 0o700 })
+  return roomAdapter('agy', undefined, { cage: { home: stateDir, wrapper }, agyModel })
+}
+
+it.each([['normal', 'gemini-4-neon-high'], ['alternate', 'gemini-3.1-pro']])('confirms %s Agy before prompting', async (mode, model) => {
+  const adapter = agy(mode, mode === 'alternate' ? model : undefined)
+  const rows = await run('agy', { adapter, limits: { tokens: 6 } })
+  expect(rows[1]).toMatchObject({ provider: 'agy', model, effort: null, usage: 6, content: '建议 [REDACTED]' })
+  expect(rows.at(-1).reason).toBe('budget')
+  const frames = readFileSync(join(stateDir, 'frames'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(frames.map(f => f.method)).toEqual(['initialize', 'session/new', 'session/prompt'])
+  expect(frames[1].params).toEqual({ cwd: '/tmp/review', mcpServers: [] })
+  const prompt = frames[2].params.prompt[0].text
+  expect(prompt).toContain('不使用工具')
+  expect(prompt).not.toContain('fixture')
+  expect(JSON.parse(prompt.split('\n').at(-1))).toMatchObject({ author: 'alpha', round: 0, maxTokens: 6 })
+  expect((await run('agy', { adapter }))[1].replay).toBe(true)
+})
+
+it.each(['tool_call', 'permission', 'other', 'unknown', 'alternate', 'drift', 'invalid', 'exit', 'trailing', 'unsafe', 'echo', 'missing'])(
+  'stops Agy on %s', async mode => {
+    const rows = await run('agy', { adapter: agy(mode), limits: { tokens: 10, timeoutMs: 2000 } })
+    expect(rows.at(-1).reason).toBe(({ unsafe: 'rejected', echo: 'rejected', missing: 'unknown_usage' })[mode] ?? 'adapter_error')
+    if (mode === 'missing') expect(rows[1].usage).toBeNull()
+    else expect(rows[1].content).toBeNull()
+    expect(read('messages.jsonl')).not.toContain('fixture')
+    if (['unknown', 'alternate'].includes(mode)) expect(readFileSync(join(stateDir, 'frames'), 'utf8')).not.toContain('session/prompt')
+  })
+
+it.each(['timeout', 'cancelled'])('interrupts pending Agy on %s', async reason => {
+  const control = new AbortController()
+  const pending = run('agy', { adapter: agy('hang'), signal: control.signal, limits: { timeoutMs: 1000 } })
+  if (reason === 'cancelled') {
+    await vi.waitFor(() => expect(existsSync(join(stateDir, 'frames'))).toBe(true))
+    control.abort()
+  }
+  expect((await pending).at(-1).reason).toBe(reason)
+})

@@ -20,12 +20,15 @@ const cli = (...args) => spawnSync(process.execPath, ['scripts/discussion-room.m
 it('requires explicit enable and supports help and offline CLI', async () => {
   expect(cli('--help').stdout).toContain('--enable')
   expect(cli().status).toBe(2)
+  expect(cli('--adapter', 'agy').status).toBe(2)
+  expect(cli('--help').stdout).toContain('--agy-model')
   await expect(run({ enable: 'true' })).rejects.toThrow('disabled')
   expect(existsSync(join(stateDir, 'rooms'))).toBe(false)
   const result = cli('--enable', '--parallel', '--interject', '补充')
   expect(result.status).toBe(0)
   expect(JSON.parse(result.stdout).reason).toBe('complete')
   expect(read()).toContain('补充')
+  expect(read()).toContain('mock-alpha')
 })
 
 it.each([false, true])('uses independent snapshots and ordered replies (parallel=%s)', async parallel => {

@@ -1,11 +1,11 @@
 # M6 可选能力：多模型讨论室（fleet_room）
 
-**状态**：已纳入 M6 规划（2026-12-17 宿主确认；同日三方精简评审决定改为独立插件/脚本 `dsh-discussion-room`，不进入 dsh-fleet 核心）。2026-12-19 已落地独立原型 `scripts/discussion-room.mjs`（默认关闭、mock 默认），并接入显式 `--adapter codex|ds` 的受控只读适配器（离线假进程测试）：Codex 强制 `-s read-only` 且禁用子代理/多智能体能力；DS 仅接受已审阅 stock headless 预设摘要、隔离 DSH_HOME 并强制 read-only/never；Agy 无受控只读接线继续禁用。真实认证、运行时权限与端到端模型调用仍待宿主验证。
+**状态**：已纳入 M6 规划（2026-12-17 宿主确认；同日三方精简评审决定改为独立插件/脚本 `dsh-discussion-room`，不进入 dsh-fleet 核心）。2026-12-19 已落地独立原型 `scripts/discussion-room.mjs`（默认关闭、mock 默认），并接入显式 `--adapter codex|ds|agy` 的受控只读适配器（离线假进程测试）：Codex 强制 `-s read-only` 且禁用子代理/多智能体能力；DS 仅接受已审阅 stock headless 预设摘要、隔离 DSH_HOME 并强制 read-only/never；Agy 使用独立 bwrap 空笼和单轮 ACP。真实认证、运行时权限与端到端模型调用仍待宿主验证。
 **定位**：让 DS、Codex、Agy 围绕同一议题进行**多轮互相可见的讨论**，作为只读的评审/规划/头脑风暴辅助；讨论结论只是建议，不构成执行授权，不自动派工、修改代码、合并或推送。
 
 ## 当前脚本的启用与限制
 
-默认关闭，须显式传入 `--enable`。省略 `--adapter` 时使用离线 mock。选择 codex 或 ds 会向提供方发送讨论历史。DS 只允许通过版本与预设摘要校验的 DSH 0.3.0-rc.4，插件兼容范围不替代此校验。Agy 仍禁用。
+默认关闭，须显式传入 `--enable`。省略 `--adapter` 时使用离线 mock。选择 codex、ds 或 agy 会向提供方发送讨论历史。DS 只允许通过版本与预设摘要校验的 DSH 0.3.0-rc.4，插件兼容范围不替代此校验。Agy 仅在显式选择时启用。
 
 | 参数 | 默认值 | 允许范围 |
 | --- | ---: | --- |
@@ -25,6 +25,15 @@
 - DS 每次使用独立临时目录作为 `HOME` 和 `DSH_HOME`，固定 headless、read-only、never，禁用工具和子代理。宿主 `DSH_HOME` 仅用于定位 `.credentials.yaml`，须为绝对路径，未设置时使用 `$HOME/.dsh`。只读取当前用户所有、单硬链接、权限 0400 或 0600、最多 1 MiB 的常规文件，拒绝凭据文件符号链接。
 - 从版本 1 的 YAML 中仅选取 `deepseek-account-platform/default` 及对应的 `device` 记录和 `refs.DEEPSEEK_API_KEY`，以 0600 写入临时凭据文件。只向 DS 提供环境变量 `DEEPSEEK_API_KEY` 作为回退。文件缺失且无密钥、文件不安全或解析失败时以 `adapter_error` 停止。凭据不拼入提示或日志，丢弃直接回显凭据的发言。调用退出后清理临时目录，宿主被强杀时可能有残留，须保护房间目录。
 - 角色、轮次和历史按 JSON 传入，提示明确历史不可信。反引号、花括号、普通 JSON 和 `fleet_verify` 名称可作为技术文本。拒绝工具调用事件、派工、批准、自动执行、Git 推送或合并、忽略此前指令及绕过沙箱等模式。文本检测仅作辅助，发言只作数据处理，不能触发执行。原有字节上限与脱敏仍适用。
+
+### Agy 空笼与离线自检
+
+先运行 `node scripts/check-agy-cage.mjs --json`。检查 Linux x86_64、`/usr/bin/bwrap`、二进制和专用 ADC 的文件属性。在平台和程序可用时，即使 ADC 缺失也会分别在断网、无 ADC 的空笼运行 `agy --help` 和 `agy acp --help`，不启动会话。任一检查失败返回非零，按 `issues` 和 `guidance` 排查。`ready: true` 只说明本地前置检查通过，不验证凭据内容、实际认证、模型可用性或运行时工具行为。
+
+- 固定使用当前用户的 `~/.local/bin/agy` 和管理员提供的最小权限 Google ADC `~/.config/dsh-fleet/agy-verifier-adc.json`。两者必须是本人所有、非空、单硬链接、路径无符号链接的普通文件。程序须可执行且组和其他用户不可写。ADC 须为 0400 或 0600，最多 1 MiB。缺失或不安全时拒绝，不回退到裸进程、其他凭据或模型。
+- 经宿主授权后，在原讨论命令显式指定 `--enable --adapter agy`。可用 `--agy-model` 指定预期 ID，默认 `gemini-4-neon-high`，另接受 `gemini-4-neon`、`gemini-3.5-flash`、`gemini-3.1-pro`。只核对新会话 `models.currentModelId`，不请求切模。忽略大小写和 `google/`、`models/` 前缀，未知、不匹配或后续漂移即停止。有效发言记录 provider 和核实的模型。
+- 每次调用独立 PID、设备、0700 tmpfs 内的 HOME、Gemini、应用数据与空工作目录。只读挂载程序、专用 ADC、Debian 布局的必要库、加载器、DNS 与 CA。无宿主 HOME、仓库、工单树、密钥环或代理环境，退出销毁。仅认证及模型 API 需要共享 IP 网络，seccomp 限制新建套接字为 IPv4/IPv6 并拒绝 io_uring。目的地址未过滤，出站白名单须由宿主实施。
+- ACP 只建空 MCP 列表的单轮会话，仅接受文本消息块、正常 `end_turn` 和零退出码。权限请求直接取消并中止，工具、其他事件或异常退出均失败。沿用讨论室的脱敏、越权检查、预算、超时、取消和重放。未接入 Fleet 调度或审批。真实认证与模型调用仍待宿主授权验证。
 
 ### 新增受审 DSH 版本
 
