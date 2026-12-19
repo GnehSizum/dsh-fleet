@@ -3,14 +3,14 @@ import { copyFileSync, existsSync, readFileSync, realpathSync, symlinkSync, writ
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { parse, stringify } from 'yaml'
 import { approve } from '../../scripts/approve-team.ts'
 import { approvedPlan } from '../../src/team/approval.ts'
 import { WorktreeManager } from '../../src/worktree/manager.ts'
 import { command, directory, environment, git, readJson, repo, selection, sha } from '../stage1/formal/m25-environment.mjs'
 import { deployment, materialize, pilot, plan, protocolHash } from './m6-pilot.mjs'
-import { singleWait } from './m6-pilot-protocol.mjs'
+import { validateApproval } from './m6-pilot-approval.mjs'
+import { reserve } from './m6-pilot-runner.mjs'
 
 const bin = dirname(process.execPath)
 const profile = 'm6-pilot'
@@ -141,8 +141,12 @@ function versions(execute) {
     machine: sha(readFileSync('/etc/machine-id')), cpus: readFileSync('/proc/self/status', 'utf8').match(/^Cpus_allowed_list:.+$/m)[0] }
 }
 
-export async function prepare(dir, group, deadline = Date.now() + pilot.batch.elapsedMs, preflight = false) {
-  assert.equal(pilot.approval, 'approved', 'M6 host approval pending')
+export async function prepare(out, group, path) {
+  assert.ok(typeof path === 'string' && path)
+  const { dir, slot, approval, versions: previous } = reserve(out, group, path)
+  const recheck = () => assert.deepEqual(validateApproval(path, out, false), approval)
+  recheck()
+  const deadline = slot.batchStartedAt + pilot.batch.elapsedMs
   for (const root of system) {
     assert.ok(root !== '/' && ![homedir(), repo, dir].some(path => path === root || path.startsWith(root + '/')))
   }
@@ -181,11 +185,11 @@ export async function prepare(dir, group, deadline = Date.now() + pilot.batch.el
   const offline = (args, phase = 'probe') => command('bwrap',
     ['--unshare-net', ...outer, ...mounts(placeholder, placeholder), ...args], cwd, { ...env, M6_PHASE: phase }).stdout
   host.versions = versions(offline)
+  if (previous) assert.deepEqual(host.versions, previous)
   const probe = (phase, ...args) => {
     host.profileHash = patch(host)
     validate(host, offline([...dsh, '--dump-config']))
-    const task = phase === 'wait' ? JSON.stringify(singleWait('m6-offline')) : 'offline'
-    const result = JSON.parse(offline([...dsh, '--json', ...args, task], phase))
+    const result = JSON.parse(offline([...dsh, '--json', ...args, 'offline'], phase))
     assert.match(result.sessionId, /^session-[\da-f-]{36}$/)
     assert.deepEqual(result, { phase, sessionId: result.sessionId, guard: true, modelCalls: 0 })
     return result.sessionId
@@ -194,16 +198,7 @@ export async function prepare(dir, group, deadline = Date.now() + pilot.batch.el
   if (group !== 'single') Object.assign(host, await bindApproval(host, deadline))
   else host.input = plan(group, project)
   const resume = ['--session-id', host.sessionId, '--permission-mode', 'read-only', '--approval-policy', 'never']
-  const probeWait = preflight && group === 'single'
-  if (probeWait) {
-    // Only seed the disposable preflight DB, never a slot or a runnable task.
-    const db = new DatabaseSync(join(stateDir, 'fleet.sqlite'))
-    try {
-      db.exec(`INSERT INTO tickets(id,title,brief,kind,repo,cwd,branch,state,attempts,created_at,updated_at,generation)
-        VALUES ('m6-offline','','','codex','','','','cancelled',1,1,2,1)`)
-    } finally { db.close() }
-  }
-  assert.equal(probe(probeWait ? 'wait' : 'resume', ...resume), host.sessionId)
+  assert.equal(probe('resume', ...resume), host.sessionId)
   offline(['sh', '-ec', 'for file do test -e "$file" && test ! -w "$file" || exit 1; done; test -w "$DSH_FLEET_STATE_DIR"', 'probe',
     '/m6-auth', join(env.DSH_HOME, '.credentials.yaml'), profileDir, approvals, repo + '/lib', '/m6-permits'])
   // Probe both nested views with inert files and no provider process.
@@ -217,8 +212,11 @@ export async function prepare(dir, group, deadline = Date.now() + pilot.batch.el
   const last = join(directory(join(stateDir, 'tmp/probe')), 'last.json')
   offline(['sh', '-ec', 'cd "$1"; node combined.js; shift; probe-worker "$@"', 'probe', probeDir,
     'exec', '--model', pilot.worker.model, '-c', 'model_reasoning_effort=' + pilot.worker.effort, '-o', last])
-  host.launch = prompt => ({ file: 'bwrap', cwd, env: { ...env, M6_PHASE: 'run' }, args: [...outer,
-    ...mounts(join(homedir(), '.dsh/.credentials.yaml'), join(homedir(), '.codex/auth.json')),
-    ...dsh, '--json', ...resume, prompt] })
-  return host
+  host.launch = prompt => {
+    recheck()
+    return { file: 'bwrap', cwd, env: { ...env, M6_PHASE: 'run' }, args: [...outer,
+      ...mounts(join(homedir(), '.dsh/.credentials.yaml'), join(homedir(), '.codex/auth.json')),
+      ...dsh, '--json', ...resume, prompt] }
+  }
+  return { host, slot }
 }

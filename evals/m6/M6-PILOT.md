@@ -1,6 +1,6 @@
 # M6-Pilot 冻结协议
 
-本轮只冻结协议并做离线验证。宿主批准状态为 `pending`，三组均未实测。
+本轮仅做离线验证，三组均未实测。冻结协议中的批准状态始终为 `pending`，真实批次需宿主单独签字。
 
 | 项目 | 冻结值 |
 | --- | --- |
@@ -31,4 +31,25 @@
 - 每个事件及每 200 ms 对账，另设墙钟定时器。单组或批次的时间、已知用量任一触线即停。时钟回退、身份或委托不符、非法工具顺序、审核失败导致证据不足、遥测无法对账或人工中断均暂停。保留迟到用量和超额值。位置一经预留不得覆盖，中断或未封存不得续跑。
 - root 和 Verifier 按会话、轮次、步骤和事件序号去重，Fleet 排除重放，通知与根计量交叉核对。只有未提交的 assistant/attempt 完全缺 usage 且其他证据齐全，才可保留质量判定。逐位记录 `unmeteredAttempts`、`meteringComplete=false`、`tokens=null` 和 `knownTokens` 下限。已提交消息缺测、部分样本或投影冲突仍停。完整成本和涉及缺测的 token 比不可判定。
 - 完整计量按实扣费，缺测按单组上限与已知下限的较大值预留。预留不计入用量。仅质量成功且唯一缺口为上述失败尝试的缺测行可继续。每组保存私有记录、封印与审计证据，报告列出质量、成本下限、重试返工、峰值、回退、集成、停止及余额。
-- 当前 [runner](m6-pilot-runner.mjs) 和 [host](m6-pilot-host.mjs) 均拒绝真实入口。后续须宿主单独授权并接入批次签字校验，绑定协议、构建、预算、账户与全新输出目录，再逐位执行和复核。离线替身未验证真实宿主、凭据隔离、模型可用性、实际用量或并发收益。
+
+## 宿主批次批准
+
+从仓库根目录执行 `node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs --preflight`。预检不读取批次批准，成功应返回上表摘要、`modelCalls: 0` 和 `hostApproval: "pending"`。宿主仍须独立核对构建、账户、预算和隔离。离线测试未验证真实凭据隔离、模型可用性、用量或并发收益。
+
+仅在决定批准真实批次后，由宿主执行以下签字命令。将 OUT 设为仓库外的规范绝对路径，父目录须已存在、归当前用户或 root，禁止组或其他用户写入（带 sticky bit 的目录除外）。输出须不存在或是当前用户所有的 0700 空目录。禁止复用 M5 或历史批次。
+
+```sh
+node --import ./tests/support/register-ts.mjs scripts/approve-m6-pilot.mjs \
+  --out "$OUT" --approved-by "$NAME" --reason "$REASON" --ttl-ms 10800000
+```
+
+签字仅生成文件，默认有效期 3 小时。保存返回的绝对路径 `path` 和 SHA-256 `fileHash`。脚本独占创建 `<OUT>.approval/<fileHash>.json`，不得覆盖。批准绑定协议、subject、两级预算、组顺序、三种模型身份及输出路径。文件须为当前 euid 所有、单链接、0600、至多 64 KiB 的规范 JSON，拒绝符号链接。签字依赖宿主账户与私有目录权限，摘要用于检测内容变化，不能鉴别同一账户下的伪造者。
+
+**真实执行会调用模型。** 每次只运行一组，按 single、serial、dual 顺序逐组复核。APPROVAL 使用上一步返回的原路径。
+
+```sh
+node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs \
+  --slot "$GROUP" --out "$OUT" --approval "$APPROVAL"
+```
+
+首组独占写入批准目录的 `claim.json` 和输出目录的 `batch.json`，记录摘要、批准人和时间。后续组核对同一批准、预留、顺序、封印和预算。每组启动宿主前和模型启动前均复核有效期。禁止删除预留、重签续跑或补跑。批次签字不替代团队计划审批。`--report --out "$OUT"` 离线读取已有批次，兼容旧记录。报告与预检均禁止传入 `--approval`。

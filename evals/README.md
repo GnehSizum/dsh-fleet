@@ -35,7 +35,7 @@ node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs --pre
 
 两条命令及空参数均只做离线预检。成功时退出 0，输出 `modelCalls: 0`、`hostApproval: "pending"` 和[冻结协议](m6/M6-PILOT.md)的摘要。临时仓库验证轻量审批、只读依赖、缺陷及参考修复，合成记录只在内存中汇总。
 
-runner 的 `--slot` 保持关闭，须另经宿主授权并接入签字校验。后续可用 `node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs --report --out <M6私有批次目录>` 校验已有记录并在该目录新建报告。禁止复用 M5 目录。
+宿主按[批次批准流程](m6/M6-PILOT.md#宿主批次批准)运行 `scripts/approve-m6-pilot.mjs --out DIR --approved-by NAME --reason TEXT [--ttl-ms N]`，只签字、不执行模型。真实 runner 每组都须显式提供 `--slot GROUP --out DIR --approval PATH`，启动前检查签字、时效、私有目录与批次顺序。预检和报告禁止传入 `--approval`。可用 `node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs --report --out <M6私有批次目录>` 校验已有记录并在该目录新建报告。禁止复用 M5 目录。
 
 ## M5 试点宿主执行器
 

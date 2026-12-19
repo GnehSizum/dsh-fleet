@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { protocolHash as m5Hash } from '../stage1/formal/m5-pilot.mjs'
 import { metrics } from '../m6/m6-metrics.mjs'
-import { contractProbe, deployment, pilot, plan, preflight, protocolHash, recordSchema } from '../m6/m6-pilot.mjs'
+import { main } from '../m6/m6-pilot-runner.mjs'
+import { contractProbe, deployment, pilot, plan, protocolHash, recordSchema } from '../m6/m6-pilot.mjs'
 
 it('pins an unapproved three-slot protocol with a common DAG, independent files and no Agy fallback', () => {
   expect(m5Hash()).toBe('48ebb050e9031e5a352b9aa823a3fc1e13106a04ec6930016a97f7d5b2533629')
@@ -57,7 +58,7 @@ it('requires runner, team and metering fields, and cannot promote missing or den
 })
 
 it.skipIf(!existsSync('/usr/bin/bwrap'))('uses ephemeral pinned approvals and checks the broken and fixed fixture offline', async () => {
-  expect(await preflight()).toMatchObject({ preflight: 'passed', modelCalls: 0, hostApproval: 'pending',
+  expect(await main(['--preflight'])).toMatchObject({ preflight: 'passed', modelCalls: 0, hostApproval: 'pending',
     slots: pilot.order, negativeChecks: 3, positiveChecks: 3, syntheticApprovals: 2 })
 }, 30_000)
 

@@ -6,10 +6,11 @@ import { createInterface } from 'node:readline'
 import { setImmediate, setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { redactedJson } from '../../src/app/redact.ts'
-import { directory, readJson, repo, sha } from '../stage1/formal/m25-environment.mjs'
+import { directory, readJson, sha } from '../stage1/formal/m25-environment.mjs'
 import { metrics, summary } from './m6-metrics.mjs'
 import { pilot, preflight, protocolHash, recordSchema } from './m6-pilot.mjs'
 import { prepare } from './m6-pilot-host.mjs'
+import { validateApproval } from './m6-pilot-approval.mjs'
 import { Protocol, prompt } from './m6-pilot-protocol.mjs'
 import { Audit, normalizeTeam } from './m6-pilot-audit.mjs'
 import { budget, Meter } from './m6-pilot-meter.mjs'
@@ -68,16 +69,26 @@ function readBatch(out) {
 
 // Immutable per-slot claim is also the concurrency lock. A torn or missing
 // result never authorizes a replacement execution, even after a hard crash.
-export function reserve(out, group) {
+export function reserve(out, group, path) {
   const seq = pilot.order.indexOf(group) + 1
   assert.ok(seq)
+  const approval = path === undefined ? undefined : validateApproval(path, out, seq === 1)
+  const claim = join(out + '.approval', 'claim.json')
   if (seq === 1) {
+    const batchStartedAt = Date.now()
+    if (approval) save(claim, { approval, batchStartedAt })
     if (!existsSync(out)) directory(out)
     assert.equal(readdirSync(secure(out)).length, 0)
-    save(join(out, 'batch.json'), { out, batchId: pilot.batchId, batchStartedAt: Date.now(), protocolHash: protocolHash() })
+    save(join(out, 'batch.json'), { out, batchId: pilot.batchId, batchStartedAt, protocolHash: protocolHash(), approval })
     directory(join(out, 'results'))
   }
-  const { previousTokens, batchStartedAt, rows } = readBatch(out)
+  const batch = readBatch(out)
+  const { previousTokens, batchStartedAt, rows } = batch
+  assert.deepEqual(batch.approval, approval)
+  if (approval) {
+    assert.deepEqual(readJson(secure(claim, true)), { approval, batchStartedAt })
+    assert.ok(batchStartedAt >= approval.approvedAt && batchStartedAt <= Date.now())
+  }
   assert.equal(rows.length + 1, seq)
   assert.ok(rows.every(canContinue))
   const slot = { seq, group, batchId: pilot.batchId, batchStartedAt, previousTokens, task: 'fixture', rep: 'r1',
@@ -85,7 +96,7 @@ export function reserve(out, group) {
   assert.equal(budget(slot), null)
   const dir = join(out, name(seq))
   mkdirSync(dir, { mode: 0o700 })
-  return { slot, dir, versions: rows[0]?.versions }
+  return { slot, dir, versions: rows[0]?.versions, approval }
 }
 
 export function publish(out, row) {
@@ -348,23 +359,26 @@ export async function sample(slot, host) {
 
 export async function main(args) {
   const { values, tokens } = parseArgs({ args, tokens: true, options: {
-    slot: { type: 'string' }, out: { type: 'string' }, report: { type: 'boolean' }, preflight: { type: 'boolean' },
+    approval: { type: 'string' }, slot: { type: 'string' }, out: { type: 'string' },
+    report: { type: 'boolean' }, preflight: { type: 'boolean' },
   } })
   assert.equal(tokens.length, Object.keys(values).length)
   if (!tokens.length || values.preflight && tokens.length === 1) return preflight()
-  assert.equal(tokens.length, 2)
+  assert.ok(!values.preflight && values.out?.trim())
   const out = resolve(values.out)
-  if (values.report) return report(out)
-  assert.equal(pilot.approval, 'approved', 'M6 host approval pending')
-  assert.ok(out !== repo && !out.startsWith(repo + '/'))
-  const { slot, dir, versions } = reserve(out, values.slot)
+  if (values.report) {
+    assert.equal(tokens.length, 2)
+    return report(out)
+  }
+  assert.ok(pilot.order.includes(values.slot))
+  assert.ok(values.approval, 'M6 host approval pending: --approval required')
+  assert.equal(tokens.length, 3)
   let interrupted = false
   const interrupt = () => { interrupted = true }
   process.on('SIGTERM', interrupt)
   process.on('SIGINT', interrupt)
   try {
-    const host = await prepare(dir, slot.group, slot.batchStartedAt + pilot.batch.elapsedMs)
-    if (versions) assert.deepEqual(host.versions, versions)
+    const { host, slot } = await prepare(out, values.slot, values.approval)
     // Deliver signals queued during synchronous offline setup before launch.
     await setImmediate()
     host.interrupted = () => interrupted
@@ -386,7 +400,7 @@ if (import.meta.main) {
     console.log(JSON.stringify(result, null, 2))
     if (result.stopReason) process.exitCode = 2
   } catch {
-    console.error('M6 runner refused. Check arguments, batch order, budget, product build, profile and sandbox. Preserve existing results.')
+    console.error('M6 runner refused. Check arguments, approval, batch order, budget, product build, profile and sandbox. Preserve existing results.')
     process.exitCode = 1
   }
 }
