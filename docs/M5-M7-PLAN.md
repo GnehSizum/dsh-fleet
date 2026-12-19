@@ -41,6 +41,19 @@
 - 生产验收：`fleet_team_report` 新增只读 `production` 三阶段判定（accepted/rejected/unproven）与原因，逐票原因见 `productionReasons`；旧计划不补推证明，详见[判定矩阵](VERIFIER.md#团队生产验收矩阵)。
 - 清理已删除 UI 的死依赖、补全 `agy.enabled:false` 示例并同步路由/验收/预设/评测文档；`cluster` 参数因兼容测试保留并标记弃用。
 
+### 下一阶段开发计划（2026-12-19 三方复盘）
+
+**排序：阶段 0 已补齐 → 阶段 1 角色闭环 → 阶段 2 大型项目体验 → 阶段 3 M7 按需。**
+
+- **阶段 0（已完成 2026-12-19，提交 `d3346b1`、`8c0a93b` 及根工单测试更新）**：
+  - 证据截断/二进制差异不能通过：手动/自动审阅对 `truncated:true` 的 passed 返回 409 `evidence_truncated` 并不落库；旧通过回执重放同样阻断；团队生产验收新增 `truncated_evidence`；旧记录无标志不追溯补写。
+  - 讨论室适配器透传代理/locale 环境、允许技术文本中的反引号/花括号与 `fleet_verify` 名称、拒绝真正越权/注入模式；DS 使用隔离临时 DSH_HOME 仅提取 DeepSeek 账户/设备/API Key 必要凭据，不泄露原始凭据；版本校验改为受审版本/预设摘要白名单，未知版本 fail-closed。
+  - Agy bwrap 无模型探测见[AGY-BWRAP-PROBE](AGY-BWRAP-PROBE.md)：空笼下 `agy --help`/`agy acp --help` 可启动；实际认证/网络/写笼仍待阶段 1 验证，Agy 继续默认禁用。
+- **阶段 1（角色闭环，待推进）**：新增多后端 Gate 1 抽象，默认保持 `review.backend:'dsh'` 完全兼容；新增 Codex 只读 Verifier（私有空目录、read-only/never/ephemeral、禁用子代理/多智能体/shell/apps/hooks）与 Agy bwrap 空笼只读 Verifier + L0 零工具全拒绝；`auto` 按 builder 家族路由，目标缺失或身份未知时 fail-closed，不静默同家族/DSH 自审；Agy 增加 bwrap 工作树写笼后仅双重显式授权开放单票/静态团队，并与讨论室 Agy 共用隔离约束；加固 Codex/Agy 模型身份观测；DSH 根会话仅协调/审批提交/进度汇总/人话解释；离线双向路由/隔离拒绝测试后，由宿主单独批准轻量成果导向真实 E2E 冒烟（不设 token 成本比门禁），Agy/fallback/团队仍默认关闭，不自动 merge/push。
+- **阶段 2（大型项目体验，待推进）**：新增 `fleet_evidence_file` 分页取证与覆盖记录；将 500 文件/8 MiB/128 MiB 团队快照、Gate 0 10 分钟/maxCommands、review/Agy 超时改为可配置且在真实样本验证，流式/分片处理控制内存；优化 node_modules 安全挂载与 pnpm 软链；缓解长命令被 idle_timeout 误杀，保留墙钟硬止损；团队并发三处上限统一可配 1–4（默认仍 2）；补充 Python/Go/Rust 轻量反作弊。
+- **阶段 3（M7 按需）**：先做 M7-A 持久化 Integration Worktree + 人工交付摘要包（禁止自动 merge/commit/push，纳入 fleet-ops GC），在真实团队高频/手工合并痛点出现后启动；M7-B Success Auditor 仅在观测到逐票通过但组合语义漏检案例后按需复用外部只读 Verifier。
+- **M6-Pilot 定位**：`28c7c66d…` 冻结协议与历史复现保留，但不再作为默认成本比试点/准入门禁；新真实验证按成果与安全验收，usage 仅作观测；旧 M2.5/M5 历史结论不变。
+
 ### 成本限制重设计 P1（已完成 2026-12-19，提交 `7aadc03`、`6ecb7a9`）
 
 - **讨论室 P1**：默认 `--tokens 0`（不限），缺测 usage 记为 `null` 并继续；仅显式正安全整数启用全房间 token 硬上限，并在缺测时保守停止 `unknown_usage`。默认参数与安全上限分离：`rounds` 默认 3 / 允许 1–6，`roundBytes` 默认 16384 / 最大 65536，单次 `timeoutMs` 默认 120000 / 最大 600000，`wallMs` 默认 600000 / 最大 1800000；保留默认关闭、mock 默认、受控只读 Codex/DS 适配器与 Agy 禁用，真实模型仍需宿主验证。

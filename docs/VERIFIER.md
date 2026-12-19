@@ -248,6 +248,8 @@ verification:
 | Gate 1 | 逐票 `productionAccepted=true`，独立 Verifier 实际执行、跨已知家族、未降级，审查与补丁匹配 | `missing_verifier`、`review_mismatch`、`cross_family_unproven`、`review_not_accepted` |
 | 集成 | 冻结了非空检查，`integration.status=passed` 且各票快照匹配 | 未配置仍显示 `skipped`，原因 `integration_not_configured`。另有 `integration_unproven`、`integration_tree_mismatch`、`integration_failed` |
 
+说明：`truncated_evidence` 与 `gate0_unproven` 等属于工程证据覆盖条件；用量/计量完整性仍仅属于 `metering` 独立观测字段。
+
 团队或任务终态不成功、集成失败时为 `rejected`。其余有缺项、证据冲突或尚未完成时为 `unproven`。全部满足才为 `accepted`，原因数组为空。旧计划沿用原状态和逐票字段，不补推证明。审批重放或账本损坏仍可在读取阶段被拒绝。
 
 ### 独立计量观测
