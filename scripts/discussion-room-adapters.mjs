@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
+
+import { parse } from 'yaml'
 
 const codexArgs = ['-a', 'never', 'exec', '-s', 'read-only', '--no-subagents',
   '--disable', 'multi_agent', '--disable', 'multi_agent_v2', '--disable', 'shell_tool',
@@ -9,17 +11,22 @@ const codexArgs = ['-a', 'never', 'exec', '-s', 'read-only', '--no-subagents',
   '--ephemeral', '--skip-git-repo-check', '--json', '-']
 const dsArgs = ['--profile', 'headless', '--permission-mode', 'read-only', '--approval-policy', 'never', '--json', '-']
 
+const reviewedPresets = new Map([
+  ['0.3.0-rc.4', [
+    ['dsh-base', '846fdee7e4847b661d906fdd6fc08c0d267bdade2826da06679a91c91ad7e3fb'],
+    ['dsh-headless', 'fbe3d6ef8234b7acd7445b333cfc41725a24a220306438fdaccbd176648e54a1'],
+  ]],
+])
+
 // The plugin engine range does not authorize other CLI versions or permission presets.
 // Only accept the reviewed stock headless composition. A preset name alone
 // does not establish its sandbox, and user/profile patches can redefine it.
 function verifyDS(executable) {
   const root = dirname(dirname(executable))
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-  if (pkg.name !== '@deepseek-ai/dsh' || pkg.version !== '0.3.0-rc.4' || executable !== join(root, 'lib/bin.js')) throw Error()
-  for (const [bundle, digest] of [
-    ['dsh-base', '846fdee7e4847b661d906fdd6fc08c0d267bdade2826da06679a91c91ad7e3fb'],
-    ['dsh-headless', 'fbe3d6ef8234b7acd7445b333cfc41725a24a220306438fdaccbd176648e54a1'],
-  ]) {
+  const presets = reviewedPresets.get(pkg.version)
+  if (pkg.name !== '@deepseek-ai/dsh' || !presets || executable !== join(root, 'lib/bin.js')) throw Error()
+  for (const [bundle, digest] of presets) {
     const patch = readFileSync(join(root, 'node_modules/@deepseek-ai', bundle, 'cordis.patch.yml'))
     if (createHash('sha256').update(patch).digest('hex') !== digest) throw Error()
   }
@@ -33,6 +40,46 @@ function resolveExecutable(name) {
     return executable
   }
   throw Error()
+}
+
+const forwarded = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'LANG', 'LC_ALL']
+
+function prepareCredentials(home) {
+  const source = process.env.DSH_HOME ?? (process.env.HOME && join(process.env.HOME, '.dsh'))
+  if (!source || !isAbsolute(source)) throw Error()
+  let fd
+  try {
+    fd = openSync(join(source, '.credentials.yaml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  } catch (error) {
+    if (error.code === 'ENOENT' && process.env.DEEPSEEK_API_KEY) return []
+    throw Error()
+  }
+  try {
+    // Check the opened inode, then project only the stock DeepSeek entries.
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 ||
+        ![0o400, 0o600].includes(stat.mode & 0o7777) || stat.size > 1024 * 1024) throw Error()
+    const store = parse(readFileSync(fd, 'utf8'), { maxAliasCount: 0, logLevel: 'error' })
+    if (store?.version !== 1) throw Error()
+    const account = store.records?.['deepseek-account-platform/default']
+    const device = store.records?.['deepseek-account-platform/device']
+    const key = store.refs?.DEEPSEEK_API_KEY
+    const token = account?.payload?.token
+    if (account && (account.kind !== 'grant' || typeof token !== 'string' || !token)) throw Error()
+    if (key !== undefined && (typeof key !== 'string' || !key)) throw Error()
+    if (!account && !key && !process.env.DEEPSEEK_API_KEY) throw Error()
+    const records = account ? { 'deepseek-account-platform/default': account,
+      'deepseek-account-platform/device': device } : {}
+    writeFileSync(join(home, '.credentials.yaml'), JSON.stringify({ version: 1, records,
+      refs: { DEEPSEEK_API_KEY: key } }), { flag: 'wx', mode: 0o600 })
+    return [token, device?.payload?.id, key]
+  } catch {
+    // YAML diagnostics may contain source lines.
+    throw Error('DS credentials unavailable')
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function count(input, output, total) {
@@ -115,10 +162,16 @@ export function roomAdapter(name, resolve = resolveExecutable) {
       JSON.stringify({ author, round, replyTo, maxBytes, maxTokens, history }),
     ].join('\n')
     const env = { PATH: process.env.PATH.split(':').filter(isAbsolute).join(':'), HOME: process.env.HOME }
-    let home
+    for (const key of forwarded) {
+      const value = process.env[key]
+      if (value === undefined || (/proxy$/i.test(key) && /[@?#]/.test(value))) continue
+      env[key] = value
+    }
+    let home, secrets
     try {
       if (name === 'ds') {
         home = mkdtempSync(join(cwd, '.headless-'))
+        secrets = prepareCredentials(home)
         Object.assign(env, { HOME: home, DSH_HOME: home, DSH_PERMISSION_MODE: 'read-only',
           DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY })
         const disabled = ['tool-plugin-manager', 'tool-bash', 'tool-pwsh', 'tool-jobs', 'tool-fs',
@@ -127,7 +180,12 @@ export function roomAdapter(name, resolve = resolveExecutable) {
         writeFileSync(join(home, 'cordis.patch.yml'), JSON.stringify(disabled.map(id => ({ id, disabled: true }))), { mode: 0o600 })
       }
       const stdout = await execute(executable, name === 'ds' ? dsArgs : codexArgs, cwd, env, prompt, signal)
-      return parseReply(name, stdout)
+      const reply = parseReply(name, stdout)
+      if (secrets && typeof reply.content === 'string' &&
+          [...secrets, env.DEEPSEEK_API_KEY].some(value => value && reply.content.includes(value))) {
+        return { usage: reply.usage }
+      }
+      return reply
     } finally {
       if (home) rmSync(home, { recursive: true, force: true })
     }

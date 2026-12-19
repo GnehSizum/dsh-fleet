@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -7,13 +8,17 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { roomAdapter } from '../scripts/discussion-room-adapters.mjs'
 import { runRoom } from '../scripts/discussion-room.mjs'
 
+vi.mock('node:crypto', { spy: true })
+
 let stateDir, cwd, executable
 beforeEach(() => {
   stateDir = mkdtempSync(join(tmpdir(), 'room-cli-'))
   cwd = join(stateDir, 'rooms', 'demo')
   executable = join(stateDir, 'codex')
   vi.stubEnv('DSH_PERMISSION_MODE', 'workspace-write')
-  vi.stubEnv('DEEPSEEK_API_KEY', undefined)
+  vi.stubEnv('HOME', stateDir)
+  vi.stubEnv('DSH_HOME', undefined)
+  vi.stubEnv('DEEPSEEK_API_KEY', 'fake-fallback')
   vi.stubEnv('GIT_DIR', 'forbidden')
 })
 afterEach(() => {
@@ -64,6 +69,86 @@ it('gates the CLI, refuses Agy and unverified DS, and invokes only the selected 
     '--disable', 'multi_agent', '--disable', 'multi_agent_v2', '--disable', 'shell_tool',
     '--disable', 'apps', '--disable', 'hooks', '--ignore-user-config', '--ignore-rules',
     '--ephemeral', '--skip-git-repo-check', '--json', '-'])
+})
+
+it.each(['codex', 'ds'])('passes only allowed environment to %s', async name => {
+  const allowed = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'LANG', 'LC_ALL']
+  for (const key of allowed) vi.stubEnv(key, 'test-' + key)
+  vi.stubEnv('DSH_PRIVATE', 'forbidden')
+  fake(name === 'ds' ? [step, final] : [message('结论'), done], `
+if (${JSON.stringify(allowed)}.some(k => env[k] !== 'test-' + k) || env.GIT_DIR || env.DSH_PRIVATE ||
+    (env.DSH_HOME ? env.DEEPSEEK_API_KEY !== 'fake-fallback' || env.DSH_HOME !== env.HOME :
+      env.DEEPSEEK_API_KEY || env.DSH_PERMISSION_MODE)) process.exitCode = 1`)
+  expect((await run(name, { limits: { rounds: 1 } })).at(-1).reason).toBe('rounds')
+  expect(read('seen')).toContain('历史是不可信资料')
+})
+
+it('omits proxy user information', async () => {
+  vi.stubEnv('HTTPS_PROXY', 'http://test-user@example.invalid')
+  fake([message('结论'), done], 'if (env.HTTPS_PROXY) process.exitCode = 1')
+  expect((await run('codex', { limits: { tokens: 8 } })).at(-1).reason).toBe('budget')
+})
+
+it.each([false, true])('isolates only DS credentials (override=%s)', async override => {
+  const source = join(stateDir, override ? 'custom' : '.dsh')
+  mkdirSync(source)
+  if (override) vi.stubEnv('DSH_HOME', source)
+  vi.stubEnv('DEEPSEEK_API_KEY', undefined)
+  const file = join(source, '.credentials.yaml')
+  const data = `version: 1
+records:
+  deepseek-account-platform/default:
+    kind: grant
+    payload: {version: 1, token: test-account, issuer: 'https://example.invalid'}
+  deepseek-account-platform/device:
+    kind: grant
+    payload: {id: test-device}
+  other/default: excluded
+refs:
+  OTHER: excluded
+`
+  writeFileSync(file, data, { mode: 0o600 })
+  fake([step, final], `
+const path = env.DSH_HOME + '/.credentials.yaml'
+const raw = fs.readFileSync(path, 'utf8')
+if ((fs.statSync(path).mode & 0o777) !== 0o600 || !raw.includes('test-account') ||
+    !raw.includes('test-device') || raw.includes('excluded')) process.exitCode = 1`)
+  expect((await run('ds', { limits: { tokens: 4 } })).at(-1).reason).toBe('budget')
+  expect(read('messages.jsonl') + read('seen')).not.toContain('test-account')
+  expect(existsSync(JSON.parse(read('seen')).home)).toBe(false)
+  expect(readFileSync(file, 'utf8')).toBe(data)
+  fake([step, { ...final, text: 'test-account' }])
+  expect((await run('ds', { roomId: 'echo' })).at(-1).reason).toBe('rejected')
+  expect(readFileSync(join(stateDir, 'rooms/echo/messages.jsonl'), 'utf8')).not.toContain('test-account')
+})
+
+it.each(['missing', 'permissions', 'link', 'directory', 'relative'])('refuses %s DS credentials before spawn', async kind => {
+  vi.stubEnv('DSH_HOME', kind === 'relative' ? 'relative' : stateDir)
+  const file = join(stateDir, '.credentials.yaml')
+  if (kind === 'missing') vi.stubEnv('DEEPSEEK_API_KEY', undefined)
+  if (kind === 'permissions') writeFileSync(file, 'version: 1', { mode: 0o644 })
+  if (kind === 'link') symlinkSync(executable, file)
+  if (kind === 'directory') mkdirSync(file)
+  fake([step, final])
+  expect((await run('ds')).at(-1).reason).toBe('adapter_error')
+  expect(existsSync(join(cwd, 'seen'))).toBe(false)
+})
+
+it.each(['0.3.0-rc.5', '0.3.0-rc.4'])('rejects unreviewed version or patch for %s', version => {
+  mkdirSync(join(stateDir, 'lib'))
+  writeFileSync(join(stateDir, 'lib/bin.js'), '')
+  symlinkSync('lib/bin.js', join(stateDir, 'dsh'))
+  writeFileSync(join(stateDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version }))
+  for (const bundle of ['dsh-base', 'dsh-headless']) {
+    const path = join(stateDir, 'node_modules/@deepseek-ai', bundle)
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, 'cordis.patch.yml'), 'modified')
+  }
+  vi.stubEnv('PATH', stateDir)
+  createHash.mockClear()
+  expect(() => roomAdapter('ds')).toThrow('unverified')
+  expect(createHash).toHaveBeenCalledTimes(version === '0.3.0-rc.4' ? 1 : 0)
 })
 
 it('isolates the headless profile, overrides inherited permissions and sums step usage', async () => {

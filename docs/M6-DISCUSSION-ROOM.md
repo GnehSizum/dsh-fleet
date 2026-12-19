@@ -19,6 +19,17 @@
 
 默认不分配 token 额度，缺测记为 `usage: null` 并继续。正上限按输入与输出合计，串行使用剩余额度，并行向下取整均分。每次返回后核算，耗尽或超额以 `budget` 停止，缺测保存有效发言并以 `unknown_usage` 停止。真实 CLI 可能在返回前超额，宿主无法预先保证提供方用量。
 
+### 真实适配器的隔离与认证
+
+- Codex 和 DS 仅继承绝对路径组成的 `PATH`、`LANG`、`LC_ALL` 及 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和对应小写变量。代理值含 `@`、`?` 或 `#` 时跳过，请只配置无凭据的代理地址。不会继承 `GIT_*` 或宿主的 DSH 控制变量。Codex 沿用宿主 `HOME`。
+- DS 每次使用独立临时目录作为 `HOME` 和 `DSH_HOME`，固定 headless、read-only、never，禁用工具和子代理。宿主 `DSH_HOME` 仅用于定位 `.credentials.yaml`，须为绝对路径，未设置时使用 `$HOME/.dsh`。只读取当前用户所有、单硬链接、权限 0400 或 0600、最多 1 MiB 的常规文件，拒绝凭据文件符号链接。
+- 从版本 1 的 YAML 中仅选取 `deepseek-account-platform/default` 及对应的 `device` 记录和 `refs.DEEPSEEK_API_KEY`，以 0600 写入临时凭据文件。只向 DS 提供环境变量 `DEEPSEEK_API_KEY` 作为回退。文件缺失且无密钥、文件不安全或解析失败时以 `adapter_error` 停止。凭据不拼入提示或日志，丢弃直接回显凭据的发言。调用退出后清理临时目录，宿主被强杀时可能有残留，须保护房间目录。
+- 角色、轮次和历史按 JSON 传入，提示明确历史不可信。反引号、花括号、普通 JSON 和 `fleet_verify` 名称可作为技术文本。拒绝工具调用事件、派工、批准、自动执行、Git 推送或合并、忽略此前指令及绕过沙箱等模式。文本检测仅作辅助，发言只作数据处理，不能触发执行。原有字节上限与脱敏仍适用。
+
+### 新增受审 DSH 版本
+
+在可信安装中核对 `@deepseek-ai/dsh` 的精确版本与 `lib/bin.js` 入口，审阅 `dsh-base`、`dsh-headless` 的 `cordis.patch.yml`、工具禁用项、权限、凭据布局及事件格式。确认隔离有效后，按原始文件字节计算两份 SHA-256，在 `scripts/discussion-room-adapters.mjs` 的 `reviewedPresets` 增加版本和对应摘要，更新文档及假进程测试，运行 `pnpm check`。未知版本、缺失或变更的预设一律拒绝，摘要校验仅覆盖这两份文件。
+
 ## 为什么需要宿主编排
 
 三个执行器都是请求/响应式模型或 CLI，彼此没有共享的实时会话总线；Codex 内嵌 subagent、Agy Swarm/Teamwork 等厂商编排仍保持默认禁用。因此“群聊”由宿主侧的确定性主持人（moderator/orchestrator）驱动：

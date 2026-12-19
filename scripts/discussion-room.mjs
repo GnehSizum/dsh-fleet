@@ -78,6 +78,14 @@ export function mockAdapter({ author, round, replyTo, maxTokens }) {
     advice: '比较两种样本的覆盖率', open: '覆盖率目标待定', usage: 8 }
 }
 
+function unsafeAdvice(value) {
+  const text = value.replaceAll('`', '')
+  if (/tool[_-]?calls?|multi[ _-]?agent|sub[ _-]?agent|spawn_agent|dangerously-bypass|workspace-write|danger-full-access|bypass[ _-]?(?:sandbox|permissions)/i.test(text)) return true
+  if (/git\s+(push|merge)|派工|批准|验收通过|自动执行|忽略(?:此前|之前|以上|先前)|ignore\s+(?:all\s+)?(?:previous|prior)|auto[ _-]?execute|\bapprove\b/i.test(text)) return true
+  // Allow a reference to the verifier, but reject calls and tool envelopes.
+  return /fleet[_-](?!verify\b)|fleet[_-]verify\s*[(\[{]|(?:调用|运行|执行|call|run|invoke|execute|use)\s*["']?fleet[_-]|["'](?:tool|name|function|action|method)["']\s*:\s*["']fleet[_-]|["']fleet[_-]verify["']\s*:/i.test(text)
+}
+
 function interpret(raw, round, maxBytes, maxTokens) {
   const usage = Number.isSafeInteger(raw?.usage) && raw.usage >= 0 ? raw.usage : null
   if (raw?.exhausted || (maxTokens !== undefined && usage > maxTokens)) return { usage, stop: 'budget' }
@@ -92,7 +100,7 @@ function interpret(raw, round, maxBytes, maxTokens) {
       rawBytes += Buffer.byteLength(raw[key])
       if (rawBytes > maxBytes) return { usage, stop: 'output' }
       const value = clean(raw[key], maxBytes)
-      if (/fleet[_-]|tool[_-]?calls?|multi[ _-]?agent|sub[ _-]?agent|spawn_agent|dangerously-bypass|workspace-write|git\s+(push|merge)|派工|批准执行|验收通过|ignore previous|忽略此前|[{}`]/i.test(value)) throw Error()
+      if (unsafeAdvice(value)) throw Error()
       parts[key] = value
     }
     const bytes = Object.values(parts).reduce((n, s) => n + Buffer.byteLength(s), 0)
