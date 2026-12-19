@@ -146,6 +146,26 @@ HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下�
 
 重试、追加说明和续跑沿用工单的显式覆盖。开启自动交接后，Codex 交接到 Antigravity 时使用 Agy 的部署默认值。工单详情显示每轮执行时记录的模型和档位来源。
 
+## 运维工具与计量口径（M6-A）
+
+### fleet-ops
+
+构建后可通过 `node lib/ops.js <command> --state-dir DIR [--json]`（安装后为 `fleet-ops`）执行只读诊断和受审计运维。建议在宿主停止、数据库无写入方时运行；更改租约后需重启宿主重新加载。命令只接受 schema v15，不修改默认工具注册。
+
+| 命令 | 作用与安全约束 |
+| --- | --- |
+| `inspect [--ticket ID]` | 只读输出票据、团队、冻结路径、隔离账本、活动运行/进程身份、租约、审批、验证与生产验收、预算已知用量、投递失败和集成状态。 |
+| `inspect-frozen [--ticket ID]` / `inspect-quarantine` | 只读检查冻结的 path lease 与旧账本/隔离团队。 |
+| `unfreeze --ticket ID --operator NAME --reason TEXT [--dry-run]` | 仅在复核代次、当前运行、进程已退出且无绑定冲突后删除该票据的冻结租约，并写 `unfreeze` 审计；活动或未知进程一律拒绝。 |
+| `gc-worktrees [--ticket ID] [--dry-run \| --apply --operator NAME --reason TEXT]` | 默认预览；仅清理终态、干净、已合并到主仓 HEAD、无活跃/待核查 run、无租约、未被未终态团队引用的 Fleet worktree 和对应分支，写 `gc_planned`/`gc_worktrees` 审计；不触碰主工作树或非 Fleet 分支。 |
+
+### 安全与计量
+
+- DS worker 与 PTC 内层工具在使用前检查嵌套编排名称；`subagent_codex`、`spawn_agent`、`agent_team` 等在 L0 返回 `nested_orchestration` 拒绝并记录 `policy_violation`，同时中止当前 DS 轮次。Gate 1 Verifier 另有工具空表和 pre-execute 双重拒绝。
+- DSH usage 的 `cacheReadTokens + cacheWriteTokens` 并入输入计数，统一用于 Verifier、DS worker 和通知回合；无 usage 的 `assistant/attempt` 记为缺测并在成本汇总中反映 `unknownUsage`/下限，不按零处理。
+- Judge L2/L3 的模型用量在可绑定当前有效运行且成本写入成功时，以 `stage: judge` 记入成本；无法绑定运行或写入失败时额外写 `telemetry/judge_usage_excluded` 审计，不静默丢弃，也不把该部分计入运行成本。
+- 团队报告的生产验收见[判定矩阵](VERIFIER.md#团队生产验收矩阵)。`fleet_team_report` 的 `production.status` 为 `accepted`/`rejected`/`unproven`，团队 `succeeded` 不是生产验收；旧计划缺少验证策略或集成配置时明确列出原因。
+
 ## 配置参考
 
 [完整配置](../examples/fleet.config.yml)与[最小配置](../examples/cordis.patch.yml)均可合入 profile 的 `cordis.patch.yml`。表中列出常用字段及其默认值。

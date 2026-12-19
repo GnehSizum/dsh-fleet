@@ -14,7 +14,7 @@
 
 ## 验收与恢复
 
-实现报告进入 ready 后，Gate 0 在宿主控制的隔离环境运行检查，Gate 1 对绑定到当前代次的证据作独立审查。变更证据后须重新取证。详见[验证契约](VERIFIER.md)。结果回传失败由补发队列处理，排查时先核对账本、trace 与会话归属，见[运维手册](OPERATOR.md#结果回传与补发队列)。
+实现报告进入 ready 后，Gate 0 在宿主控制的隔离环境运行检查，Gate 1 对绑定到当前代次的证据作独立审查。变更证据后须重新取证。详见[验证契约](VERIFIER.md)。团队报告的 `production` 是对已记录证据的只读三态判定（accepted/rejected/unproven），调度 `succeeded` 不等于生产验收；冻结租约诊断、审计解冻和终态 worktree GC 通过 `fleet-ops` 完成，见[运维手册](OPERATOR.md#运维工具与计量口径m6-a)。结果回传失败由补发队列处理，排查时先核对账本、trace 与会话归属，见[运维手册](OPERATOR.md#结果回传与补发队列)。
 
 ## 决策和扩展边界
 

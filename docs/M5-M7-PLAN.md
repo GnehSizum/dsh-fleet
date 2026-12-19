@@ -35,10 +35,16 @@
 
 ### M6｜安全对齐、运维闭环与最小可观测性
 
-**M6-A 尚未完成。** 生产验收按[判定矩阵](VERIFIER.md#团队生产验收矩阵)逐项核对。
-- 在 SQLite v15 单库事务与异常隔离基础上，提供受审计 inspect/unfreeze/unlock、终态 worktree/branch 清理。
-- `/fleet/api/teams*` 与极简只读团队视图（状态、DAG、预算、冻结、集成、取消/审批），单票详情显示 teamId。
-- **多模型讨论室（`dsh-discussion-room`，2026-12-17 加入 M6；同日精简评审决定为独立插件/脚本，不进入 dsh-fleet 核心，默认关闭）**：宿主确定性主持人维护共享只读 transcript，按固定轮次调用 DS/Codex/Agy 并注入前轮发言形成多轮互见讨论；支持人类插话/终止、轮次与 token/墙钟硬上限、模型/身份/费用审计；Agy 保持单次受控 ACP、禁 Swarm/Teamwork，讨论室无仓库写权限、无 Fleet 派工/审批/合并权限；结论仅作建议，需宿主另行审批才能转为静态计划。详细规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
+**M6-A 已完成（2026-12-19，提交 `414fddf`、`c8eb546`、`d440879`）**：
+- 安全与计量：DS/PTC 的嵌套编排工具（含 `subagent_codex`）在 L0 硬拒绝并按 `policy_violation` 中止审计；DS worker/通知/Verifier 统一计入 DSH 缓存 token，无 usage 的 `assistant/attempt` 显式标记缺测；Judge L2/L3 用量按当前运行归属入账，无法归属时写 `judge_usage_excluded` 审计。
+- 运维出口：新增 `fleet-ops` CLI，提供只读诊断/冻结与隔离检查、需 operator+reason 的受审计解冻、默认 dry-run 且保护活跃/冻结/未终态团队的终态 worktree/分支 GC；不新增核心工具。
+- 生产验收：`fleet_team_report` 新增只读 `production` 三阶段判定（accepted/rejected/unproven）与原因，逐票原因见 `productionReasons`；旧计划不补推证明，详见[判定矩阵](VERIFIER.md#团队生产验收矩阵)。
+- 清理已删除 UI 的死依赖、补全 `agy.enabled:false` 示例并同步路由/验收/预设/评测文档；`cluster` 参数因兼容测试保留并标记弃用。
+
+**M6-B（下一步）**：
+- `fleet_team_start` 支持审批文件轻量引用、同步上游失败尝试 usage 遥测，冻结新版低预算小规模试点；不重跑旧 96 题，不改变 M5 历史 hash/结论。
+- 团队只读 HTTP API/极简只读视图（状态、DAG、预算、冻结、集成、取消），单票详情显示 teamId；仅在团队启用时生效。
+- **多模型讨论室（`dsh-discussion-room`，独立插件/脚本，默认关闭，不进入 dsh-fleet 核心）**：按 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md) 先做轻量脚本原型验证；宿主确定性主持人、共享只读 transcript、轮次/预算/墙钟硬上限、模型/身份/费用审计；Agy 保持单次受控 ACP 且默认禁用；无仓库写权限、无 Fleet 派工/审批/合并权限，结论仅作建议。
 
 ### M7｜Gate 3、治理与维护债（M5/M6 指标达标后按需启动）
 

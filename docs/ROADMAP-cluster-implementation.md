@@ -1,6 +1,6 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-17 三方架构复盘更新 M5–M7 计划），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。M5-C2-v5 已执行，质量与并发通过，团队成本计量仍不完整。M6-A 尚未完成。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-17 三方架构复盘更新 M5–M7 计划），基于 dsh-fleet 0.29.15、DSH 0.3.0-rc.2。M1、M2、M2.5、M3、M4 已实现（2026-12-16）；M2.5 原 No-Go 记录保留，宿主决定**成本门禁暂缓、功能优先**，M3/M4 架构功能已完成，默认关闭且未进行真实成本复测，不默认启用或扩大并发。M5-C2-v5 已执行，质量与并发通过，团队成本计量仍不完整。M6-A 已完成（2026-12-19），M6-B 与讨论室独立脚本为下一步。
 > 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
 > 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](archive/PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](archive/EVAL-stage1.md)。
@@ -114,10 +114,10 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - **M5-C1（已完成，提交 `6f1fd56`）**：新增 `m5-metrics.mjs` 与 `M5-METRICS.md`，保留旧 1.5×/No-Go 历史并定义新口径：质量/失败/缺测、单位成功成本（成功数为 0 时 null）、Builder 与编排审查 overhead/重试返工/失败消耗份额、团队并发峰值/串行回退/集成指标；只读重算 rev2（D 成功 24/24，每成功 296,816.375 token、213,159.92 ms，overhead 33.15%，返工 42.30%；缺测与不可判定项保留）。新增 `m5-pilot.mjs` 与 `M5-PILOT.md` 冻结三组小试点（single/serial/dual，固定夹具、模型、预算、验收与记录字段），离线预检通过且 `modelCalls:0`；真实试点未执行，待宿主逐项确认被测提交/模型/预算/隔离/审批并留痕。
 - **M5-C2（已执行 M5-C2-v5，结果见 [M5-C2-RESULTS](../evals/stage1/formal/M5-C2-RESULTS.md)）**：三组质量均成功（Gate0+跨家族 Verifier+productionAccepted；团队集成 passed、无冲突），serial/dual 墙钟 143,197/77,157 ms（双并发峰值 2、提速 1.8559×、串行回退 0）；single 成本完整 120,034 token，serial/dual 因 DSH root 内部重试失败尝试无 usage 按修订口径记 `unmeteredAttempts=1`/`meteringComplete=false`/`tokens=null`，仅为已知下限 ≥292,201/≥283,635 token，token 比不可判定；批次预算扣除 2,520,034/3,600,000，无停止/协议偏差。旧 1.5× 与 No-Go 保留，未默认启用；后续需解决 DSH 失败尝试遥测后再做成本评估。
 
-### M6｜安全对齐、运维闭环与最小可观测性（2026-12-17 起按三方精简评审纳入 P0–P3 收敛）
+### M6｜安全对齐、运维闭环与最小可观测性
 
-- 单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 改显式 opt-in。
-- 团队 ledger 与恢复一致性/隔离；受审计 inspect/unfreeze/unlock 与 worktree/branch GC；`/fleet/api/teams*` 与极简只读团队视图。
+- **M6-A（已完成 2026-12-19，提交 `414fddf`、`c8eb546`、`d440879`）**：单票 Gate 0 Linux Bubblewrap 隔离复用（可配置回退）；Agy fallback 显式 opt-in；DS/PTC 嵌套编排 L0 强阻断；DS/通知/Verifier 缓存 token 与缺测、Judge 用量归属修复；新增 `fleet-ops` 只读诊断、受审计解冻与安全 worktree GC；`fleet_team_report` 增加生产验收三态矩阵；清理失效依赖与文档漂移；`cluster` 兼容参数标记弃用。
+- **M6-B（下一步）**：`fleet_team_start` 审批文件轻量传参、上游失败尝试遥测、独立冻结协议的低预算小规模真实试点、`/fleet/api/teams*` 与极简只读团队视图、单票 `teamId` 展示。
 - 可选多模型讨论室 `dsh-discussion-room`（独立插件/脚本，默认关闭；不加入 dsh-fleet 核心）：宿主确定性主持人 + 共享只读 transcript，按固定轮次让 DS/Codex/Agy 互相可见地讨论；Agy 保持单次受控 ACP、禁内部团队编排；讨论无仓库写权限、无派工/审批权，结论仅作建议，不自动生成或改写静态计划；规格见 [M6-DISCUSSION-ROOM](M6-DISCUSSION-ROOM.md)。
 
 ### 插件精简 P3-A / P3-B（已完成 2026-12-18）
