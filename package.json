@@ -18,6 +18,7 @@
   },
   "type": "module",
   "main": "lib/index.js",
+  "bin": { "fleet-ops": "lib/ops.js" },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
@@ -50,9 +51,7 @@
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-sidebar-right",
-        "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-chat"
+        "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
   },
@@ -68,12 +67,10 @@
     "@deepseek-ai/schemastery": "~3.20.0",
     "@deepseek-ai/dsh-agent": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-locale": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-chat": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-conversation": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-layout": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-renderer": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-sidebar": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-sidebar-right": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-slots": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-host-webserver": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-llm": "^0.3.0-rc.1",
@@ -91,12 +88,10 @@
     "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-agent": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-locale": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-chat": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-conversation": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-layout": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-sidebar": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-sidebar-right": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.1",
     "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
     "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
