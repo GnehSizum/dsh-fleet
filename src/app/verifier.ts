@@ -90,6 +90,16 @@ function parseOutput(output: readonly ContentBlock[]) {
   }
 }
 
+export function selectVerifier(backend: 'dsh' | 'codex' | 'agy' | 'auto' = 'dsh', builder: ModelIdentity) {
+  if (backend === 'auto') {
+    if (builder.family === 'unknown') return { status: 409, code: 'model_identity_unknown', error: '无法确认实现模型家族' } as const
+    backend = builder.family === 'gpt' ? 'agy' : 'codex'
+  }
+  if (backend === 'agy') return { status: 503, code: 'verifier_unavailable', error: '缺少合规 Agy Verifier，不能回退' } as const
+  return { status: 200, backend } as const
+}
+
+// DSH backend. Keep the original entry point for existing callers.
 export async function runVerifier(ctx: Context, parent: Agent, cwd: string, evidence: object,
   agentPreset: string, timeoutMs: number, caller: AbortSignal,
   onInput?: (childId: string, bytes: number) => { identity?: ModelIdentity }) {

@@ -1,6 +1,6 @@
 # Fleet 工单验收
 
-普通根会话可以调用 `fleet_verify` 委托本地 DSH 子会话独立验收，也可以用 `fleet_evidence` 取证后自行调用 `fleet_review`。这三个工具均不挂载到 worker、普通子会话和工具权限裁决会话。`fleet_verify` 仅处理当前根会话发起的工单。手动取证和审查默认限当前会话，跨会话管理须显式设置 `global: true`。
+普通根会话可以调用 `fleet_verify` 委托独立验收，默认使用本地 DSH 子会话，也可以用 `fleet_evidence` 取证后自行调用 `fleet_review`。这三个工具均不挂载到 worker、普通子会话和工具权限裁决会话。`fleet_verify` 仅处理当前根会话发起的工单。手动取证和审查默认限当前会话，跨会话管理须显式设置 `global: true`。
 
 > M2-A 提供派工前路径租约与共享配置互斥。M2-B 在两条审查路径上增加增量反作弊检查和跨模型家族校验。并发与评测计划见[路线图](ROADMAP-cluster-implementation.md)。
 
@@ -34,7 +34,25 @@ review:
 - `rework` 默认 `false`。设为 `true` 时必须传唯一的 `requestId`，其他情况下省略会由宿主生成。超时重试请保留同一 ID 和参数。已有记录时直接重放原结论，即使工单已进入下一代也不重复启动或排队。改变参数、改用其他工单或复用手动审查的 ID 会冲突。
 - 工具参数 `timeoutMs` 为正整数，最多为部署值，省略则用部署值。计时覆盖启动、等待结果和释放，取证阶段的宿主测试另按 `verification` 配置计时。
 
-### 独立性和只读边界
+### 选择验收后端
+
+`review.backend` 省略时在运行期使用 `dsh`，旧配置的序列化不增加字段。后端由部署指定，工具调用者不能改选。以下配置启用 Codex 只读验收。
+
+```yaml
+review:
+  backend: codex
+  codex:
+    model: gpt-5.3-codex
+    effort: high
+```
+
+- `codex` 优先使用 `review.codex.model`，省略整个子配置时取显式部署值 `codex.model`。请填写 CLI 可直接使用的 GPT 家族模型 ID。缺失返回 `verifier_model_required`，无法识别或 CLI 报告的模型不一致返回 `model_identity_unknown`。执行器名不能证明模型身份。`effort` 可省略。
+- `auto` 依据当前运行证据中的 Builder 家族路由。Gemini、DeepSeek、Claude 走 Codex，未知家族直接拒绝。GPT 需要 Agy。本阶段显式 `agy` 和自动选中 Agy 均返回 `verifier_unavailable`，提示缺少合规 Agy Verifier，不回退。
+- Codex 使用宿主可信 PATH 中的 `codex exec`，在仓库外 0700 空目录运行，退出后清理。仅转发 HOME、PATH、LANG 和认证密钥环境变量。启用只读沙箱、临时会话和禁止审批，禁用子代理、两代多代理、Shell、应用和钩子，忽略用户配置与规则。证据经标准输入发送。无需 DSH 工具钩子。
+- 仅采信正常退出、完整单轮 JSON 事件流中的唯一最终消息。工具、未知事件、异常退出或取消均拒绝，超时返回 `verifier_timeout`。严格输出 schema 中发现的可选字段可填 null，宿主移除这些空字段后按同一结论契约校验。标准错误不进入报告。
+- `verifier_backend` 审计记录运行、请求、`fleet-verifier-codex-` 身份、隔离方式和 `-m` 请求模型。CLI 未报告实际模型时以受控请求为依据。费用记入本次运行的 `verifier` 阶段，缺失用量保留 null。所有后端共用证据绑定、截断拒绝、反作弊、Gate 0 与生产验收规则。手动 `fleet_review` 仍使用调用者身份。
+
+### DSH 独立性和只读边界
 
 1. 宿主复用下文的取证流程。取证失败直接返回原错误，只有 200 才启动 Verifier。取证可能执行宿主白名单脚本。
 2. 宿主调用 `ctx.subagents.startActivation`，使用本地 `spawn`、`delivery: caller` 和工单工作树。父 Agent 来自注册工具的根会话，显式选择配置的独立预设，不继承父会话历史，不回退到父预设。调用者不能传父 Agent、目录、预设或自定义提示。
@@ -51,7 +69,7 @@ review:
 
 宿主把 `builder` 和 `antiCheat` 放入取证结果及 Verifier 输入，并绑定到 `evidenceDigest`。Builder 以当前运行的执行器和实际模型为准。旧运行没有模型来源时才查适用于当前执行器的工单覆盖和默认值。选模失败且实际模型缺失、Codex 仅有候选建议时，家族为 `unknown`。Codex 和 Agy 用执行器标识作为 provider，DS 使用部署的 `ds.provider`。
 
-自动验收在释放子会话前，按 activation 的 `childId` 查 DSH Agent。手动验收使用实际调用工具的根 Agent。优先读取最近请求的模型配置，缺失时读取 `model.current()`。调用参数、预设名和模型回复均不能指定身份。GPT、Codex 同属 `gpt`，其他已识别家族包括 `gemini`、`claude`、`deepseek`。版本、别名和推理强度不构成家族差异。优先选择不同 provider，同 provider 跨家族可通过。
+DSH 自动验收在释放子会话前，按 activation 的 `childId` 查 DSH Agent。手动验收使用实际调用工具的根 Agent。优先读取最近请求的模型配置，缺失时读取 `model.current()`。调用参数、预设名和模型回复均不能指定身份。GPT 和已识别的 Codex 模型同属 `gpt`，其他已识别家族包括 `gemini`、`claude`、`deepseek`。版本、别名和推理强度不构成家族差异。优先选择不同 provider，同 provider 跨家族可通过。
 
 默认情况下，同家族提交 `passed` 返回 409 `same_model_family`，缺少 provider、无法确认模型或多个候选家族时返回 409 `model_identity_unknown`。两类拒绝均不写入通过记录。`changes_requested` 和 `insufficient_evidence` 仍可记录。
 

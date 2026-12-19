@@ -154,7 +154,7 @@ export class FleetRuntime {
     this.operations = new RuntimeOperations(ctx, this.store, this.scheduler, this.teams, this.cleanup.signal,
       () => this.recovery, probe ?? probeExecutors(undefined, Date.now, this.agyEnabled))
     this.reviews = new RuntimeReview(ctx, this.store, collector, config.review, this.agyEnabled, this.cleanup.signal,
-      this.operations.scopedTicket.bind(this.operations), this.scheduleContinuation.bind(this))
+      this.operations.scopedTicket.bind(this.operations), this.scheduleContinuation.bind(this), codex.model)
   }
 
   whenRecovered() { return this.recovery ?? Promise.resolve() }

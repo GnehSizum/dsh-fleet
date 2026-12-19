@@ -66,6 +66,12 @@ export const Config = Schema.object({
   idleTimeoutMs: Schema.natural().min(1).max(2_147_483_647).default(600_000),
   baseRef: Schema.string().min(1).default('HEAD'),
   review: Schema.object({
+    backend: Schema.union(['dsh', 'codex', 'agy', 'auto'] as const),
+    // A bare object would materialize {} in legacy protocol hashes.
+    codex: Schema.union([Schema.object({
+      model: Schema.string().min(1).required(),
+      effort: Schema.union(reasoningEfforts),
+    })]),
     enabled: Schema.boolean().default(true),
     requireCrossFamily: Schema.boolean().default(true),
     degradationReason: Schema.string().max(500),

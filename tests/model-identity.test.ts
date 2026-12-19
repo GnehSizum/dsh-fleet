@@ -42,3 +42,10 @@ it('reads the last actual request before a pending model switch and treats missi
   expect(agentIdentity(ctx, 'child').family).toBe('gpt')
   expect(agentIdentity(ctx, 'missing').family).toBe('unknown')
 })
+
+it('distinguishes an executor name from an explicit Codex model', () => {
+  for (const model of ['codex', 'openai/codex', 'codex-route', 'codex/auto', 'codex/claude-4']) {
+    expect(modelIdentity('codex', model).family).toBe('unknown')
+  }
+  expect(modelIdentity('codex', 'codex/gpt-5.3-codex').family).toBe('gpt')
+})

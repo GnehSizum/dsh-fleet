@@ -9,7 +9,8 @@ import { teamReviewContext } from '../team/verification.ts'
 import { agentIdentity, checkReviewModels, compareModels, type ModelIdentity, type ReviewPolicy } from './model-identity.ts'
 import { checksHash, reviewSchema, type AcceptanceCheck, type ReviewRequest, type VerifyRequest } from './review.ts'
 import { isFleetRoot } from './tools.ts'
-import { runVerifier, scopeTier, verifierPayload } from './verifier.ts'
+import { runCodexVerifier } from './verifier-codex.ts'
+import { runVerifier, selectVerifier, scopeTier, verifierPayload } from './verifier.ts'
 import { evidenceViolations } from './evidence-binding.ts'
 import type { Evidence, EvidenceCollector } from './evidence.ts'
 import type { RuntimeOperations } from './runtime-operations.ts'
@@ -35,7 +36,8 @@ export class RuntimeReview {
 
   constructor(private readonly ctx: Context, private readonly store: TicketStore, private readonly collector: EvidenceCollector,
     private readonly reviewConfig: DeploymentConfig['review'], private readonly agyEnabled: boolean, private readonly cleanup: AbortSignal,
-    private readonly scopedTicket: RuntimeOperations['scopedTicket'], private readonly scheduleContinuation: ScheduleInput) {}
+    private readonly scopedTicket: RuntimeOperations['scopedTicket'], private readonly scheduleContinuation: ScheduleInput,
+    private readonly codexModel?: string) {}
 
   async evidence(ticketId: string, session?: string, signal?: AbortSignal, reviewer = session, runTests = true,
     checks: AcceptanceCheck[] = []) {
@@ -112,29 +114,53 @@ export class RuntimeReview {
     const evidence = await this.collector.readEvidence(ticket, signal, input.checks ?? [], requestId)
     if (evidence.status !== 200) return evidence
     const team = teamReviewContext(this.store, ticket.id, evidence.runId, this.cleanup)
-    if (!this.verifierHook) {
+    const route = selectVerifier(this.reviewConfig.backend, evidence.builder)
+    if (route.status !== 200) {
+      if (route.code === 'verifier_unavailable' && !this.cleanup.aborted) {
+        this.store.appendAudit(ticket.id, 'host', 'verifier_backend', JSON.stringify({
+          requestId, runId: evidence.runId, verifierBackend: 'agy', status: route.status, code: route.code,
+        }))
+      }
+      team?.reject()
+      return route
+    }
+    const codex = route.backend === 'codex'
+    if (!codex && !this.verifierHook) {
       team?.reject()
       return { status: 503, code: 'verifier_unavailable', error: '无法安装只读验收保护' }
     }
-    const { agentPreset, timeoutMs } = this.reviewConfig
+    const { agentPreset, timeoutMs, codex: settings } = this.reviewConfig
+    const model = settings?.model ?? this.codexModel
     const payload = verifierPayload(evidence)
     const active: ActiveVerifier = { runId: evidence.runId, requestId, steps: new Map() }
     const startedAt = Date.now()
-    let outcome: Awaited<ReturnType<typeof runVerifier>> | undefined
+    let outcome: Awaited<ReturnType<typeof runVerifier | typeof runCodexVerifier>> | undefined
     let childId: string | undefined
     let verifierInputBytes: number | undefined
+    const observe = (id: string, bytes: number, usage?: ReturnType<typeof tokens>) => {
+      childId = id
+      verifierInputBytes = bytes
+      if (usage) active.steps.set(0, usage)
+      // DSH startup itself can synchronously publish session events.
+      if (!codex) this.activeVerifiers.set(id, active)
+      return active
+    }
+    const limit = input.timeoutMs ?? timeoutMs
     try {
-      outcome = await runVerifier(this.ctx, parent, ticket.cwd, payload, agentPreset, input.timeoutMs ?? timeoutMs,
-        signal, (id, bytes) => {
-          // Register before activation: startup itself can synchronously publish session events.
-          childId = id
-          verifierInputBytes = bytes
-          this.activeVerifiers.set(id, active)
-          return active
-        })
+      outcome = codex
+        ? await runCodexVerifier(payload, model, settings?.effort, limit, signal, observe)
+        : await runVerifier(this.ctx, parent, ticket.cwd, payload, agentPreset, limit, signal, observe)
     } finally {
+      if (codex && childId && !this.cleanup.aborted) {
+        this.store.appendAudit(ticket.id, 'host', 'verifier_backend', JSON.stringify({
+          requestId, runId: evidence.runId, reviewer: childId, verifierBackend: 'codex',
+          isolation: 'ephemeral-read-only', requestedModel: model?.trim(), modelSource: 'cli -m',
+          reportedModel: outcome?.status === 200 && 'reportedModel' in outcome ? outcome.reportedModel : undefined,
+          status: outcome?.status,
+        }))
+      }
       if (childId) this.activeVerifiers.delete(childId)
-      if (!this.cleanup.aborted) this.store.recordCost({
+      if ((!codex || childId) && !this.cleanup.aborted) this.store.recordCost({
         runId: active.runId, requestId: active.requestId, stage: 'verifier', eventId: childId ?? randomUUID(),
         startedAt, durationMs: Math.max(0, Date.now() - startedAt), failed: outcome?.status !== 200,
         target: outcome?.status === 200 ? outcome.verifier.model : undefined,

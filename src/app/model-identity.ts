@@ -33,7 +33,9 @@ export function modelIdentity(provider?: string | null, model?: string | null): 
     if (/^deepseek\d*$/.test(token)) families.add('deepseek')
   }
   const recognized = /^(?:(?:chat)?gpt|codex|o[134]|gemini|claude|sonnet|opus|haiku|deepseek)(?:[^a-z]|$)/.test(name)
-  const ambiguous = parts.some(token => ['auto', 'unknown', 'default', 'unspecified', 'or'].includes(token))
+  // Codex alone names an executor. Only explicit model aliases can establish its family.
+  const executorOnly = /^codex(?:[^a-z]|$)/.test(name) && !/^codex(?:-mini\b|\/gpt-?\d)/.test(name)
+  const ambiguous = executorOnly || parts.some(token => ['auto', 'unknown', 'default', 'unspecified', 'or'].includes(token))
   const family = provider !== 'unknown' && recognized && !ambiguous && families.size === 1 ? [...families][0] : 'unknown'
   return { provider, model, family }
 }
