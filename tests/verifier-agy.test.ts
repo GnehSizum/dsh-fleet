@@ -64,8 +64,17 @@ function fake(mode: string) {
     if (mode === 'permission') emit({ id: 7, method: 'session/request_permission', params: { sessionId } })
     const verdict = ['changes_requested', 'insufficient_evidence'].includes(mode) ? mode : 'passed'
     const text = mode === 'invalid' ? 'invalid' : JSON.stringify({ verdict, summary: 'ok', findings: [] })
-    const sessionUpdate = ['tool_call', 'tool_call_update', 'other'].includes(mode) ? mode : 'agent_message_chunk'
-    emit({ method: 'session/update', params: { sessionId, update: { sessionUpdate, content: { type: 'text', text } } } })
+    const notify = (update: object, target = sessionId) => emit({ method: 'session/update', params: { sessionId: target, update } })
+    notify({ sessionUpdate: 'available_commands_update', availableCommands: [] })
+    notify({ sessionUpdate: 'usage_update', used: 10, size: 100 })
+    notify({ sessionUpdate: 'session_info_update', title: 'fixture',
+      ...(mode === 'metadata-drift' ? { modelId: 'gemini-2' } : {}) }, mode === 'cross-session' ? 'foreign' : sessionId)
+    if (['tool_call', 'tool_call_update', 'agent_thought_chunk', 'other'].includes(mode)) {
+      notify({ sessionUpdate: mode, content: { type: 'text', text: 'ignored?' } })
+    }
+    if (mode === 'image') notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'image', text: '' } })
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+    notify({ sessionUpdate: 'usage_update', used: 15, size: 100 })
     emit({ id, result: { stopReason: 'end_turn', usage: mode === 'missing' ? undefined :
       { inputTokens: 12, outputTokens: 3, model: mode === 'drift' ? 'gpt-5' : model } } })
     if (mode === 'late') emit({ method: 'tool_call' })
@@ -90,6 +99,7 @@ it('requires confirmation before sending evidence and preserves the observed ID'
 })
 
 it.each(['unknown-id', 'different', 'drift', 'permission', 'tool_call', 'tool_call_update', 'other', 'late',
+  'metadata-drift', 'cross-session', 'agent_thought_chunk', 'image',
   'invalid', 'exit', 'hang', 'cancel', 'missing'])('handles %s without trusting a partial result', async mode => {
   const transport = fake(mode === 'cancel' ? 'hang' : mode)
   const controller = new AbortController()
@@ -103,7 +113,7 @@ it.each(['unknown-id', 'different', 'drift', 'permission', 'tool_call', 'tool_ca
     expect(transport.frames[1].params).toEqual({ cwd: '/tmp/review', mcpServers: [] })
     return
   }
-  expect(await result).toMatchObject({ code: ['unknown-id', 'different', 'drift'].includes(mode) ? 'model_identity_unknown'
+  expect(await result).toMatchObject({ code: ['unknown-id', 'different', 'drift', 'metadata-drift'].includes(mode) ? 'model_identity_unknown'
     : mode === 'hang' ? 'verifier_timeout' : mode === 'invalid' ? 'verifier_invalid_json' : 'verifier_failed' })
   if (mode === 'permission') expect(transport.frames.at(-1).result.outcome.outcome).toBe('cancelled')
 })

@@ -251,11 +251,19 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     currentModelId: mode === 'unknown' ? 'auto' : currentModelId } } })
   if (mode === 'hang') return
   if (mode === 'permission') return send({ id: 9, method: 'session/request_permission' })
-  const chunk = text => send({ method: 'session/update', params: { sessionId: 's', update: {
-    sessionUpdate: ['tool_call', 'other'].includes(mode) ? mode : 'agent_message_chunk',
-    content: { type: 'text', text } } } })
+  const notify = (update, sessionId = 's') => send({ method: 'session/update', params: { sessionId, update } })
+  notify({ sessionUpdate: 'available_commands_update', availableCommands: [] })
+  notify({ sessionUpdate: 'usage_update', used: 10, size: 100 })
+  notify({ sessionUpdate: 'session_info_update', title: 'fixture',
+    ...(mode === 'metadata-drift' ? { modelId: 'gemini-2' } : {}) }, mode === 'cross-session' ? 'foreign' : 's')
+  if (['tool_call', 'tool_call_update', 'agent_thought_chunk', 'other'].includes(mode)) {
+    notify({ sessionUpdate: mode, content: { type: 'text', text: 'ignored?' } })
+  }
+  if (mode === 'image') notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'image', text: '' } })
+  const chunk = text => notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
   chunk(mode === 'echo' ? 'refresh_token' : '建议')
   chunk(mode === 'unsafe' ? '派工' : ' token=fixture')
+  notify({ sessionUpdate: 'usage_update', used: 15, size: 100 })
   send({ id, result: { stopReason: mode === 'invalid' ? 'cancelled' : 'end_turn',
     usage: mode === 'missing' ? undefined : { inputTokens: 4, outputTokens: 2,
       modelId: mode === 'drift' ? 'gemini-3.1-pro' : currentModelId } } })
@@ -281,7 +289,8 @@ it.each([['normal', 'gemini-4-neon-high'], ['alternate', 'gemini-3.1-pro']])('co
   expect((await run('agy', { adapter }))[1].replay).toBe(true)
 })
 
-it.each(['tool_call', 'permission', 'other', 'unknown', 'alternate', 'drift', 'invalid', 'exit', 'trailing', 'unsafe', 'echo', 'missing'])(
+it.each(['tool_call', 'tool_call_update', 'agent_thought_chunk', 'image', 'metadata-drift', 'cross-session',
+  'permission', 'other', 'unknown', 'alternate', 'drift', 'invalid', 'exit', 'trailing', 'unsafe', 'echo', 'missing'])(
   'stops Agy on %s', async mode => {
     const rows = await run('agy', { adapter: agy(mode), limits: { tokens: 10, timeoutMs: 2000 } })
     expect(rows.at(-1).reason).toBe(({ unsafe: 'rejected', echo: 'rejected', missing: 'unknown_usage' })[mode] ?? 'adapter_error')

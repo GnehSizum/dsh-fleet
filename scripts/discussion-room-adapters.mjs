@@ -245,7 +245,9 @@ async function agyReply(child, text, model, signal) {
     }
     if ('method' in frame) {
       if (phase !== 3 || frame.method !== 'session/update' || 'id' in frame || 'result' in frame ||
-          params?.sessionId !== sessionId || update?.sessionUpdate !== 'agent_message_chunk' ||
+          params?.sessionId !== sessionId || !update) return stop()
+      if (['available_commands_update', 'usage_update', 'session_info_update'].includes(update.sessionUpdate)) return
+      if (update.sessionUpdate !== 'agent_message_chunk' ||
           update.content?.type !== 'text' || typeof update.content.text !== 'string') return stop()
       content += update.content.text
       return
