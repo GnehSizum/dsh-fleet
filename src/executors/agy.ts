@@ -75,7 +75,7 @@ export class AgyAdapter implements AgentAdapter {
   readonly probe = probeProcess
 
   constructor(
-    private readonly store: Pick<TicketStore, 'appendAudit'>,
+    private readonly store: Pick<TicketStore, 'appendAudit'> & Partial<Pick<TicketStore, 'getTicket'>>,
     private readonly transport: (cwd: string) => AcpTransport = spawnAcp,
     private readonly judge?: ToolJudge,
     private readonly guard?: GuardProbe,
@@ -109,6 +109,7 @@ export class AgyAdapter implements AgentAdapter {
       return { externalId: '', done: Promise.resolve(failureFromStop(new ProcessStop(code, message))), cancel: async () => {} }
     }
 
+    const runId = store.getTicket?.(ticketId)?.currentRunId
     const transport = this.transport(cwd)
     let externalId = ''
     let finalText = ''
@@ -243,6 +244,7 @@ export class AgyAdapter implements AgentAdapter {
     const prompt = async (): Promise<RunResult> => {
       if (stopped) return stopped
       initialized.parse(await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} }))
+      if (transport.isolation && runId) store.appendAudit(ticketId, 'agy', transport.isolation, runId)
       if (stopped) return stopped
       const params = { cwd, mcpServers: [] }
       let opened: Partial<z.output<typeof session>>
@@ -297,7 +299,9 @@ export class AgyAdapter implements AgentAdapter {
       const { stopReason, usage } = promptResult.parse(await client.request('session/prompt', {
         sessionId: externalId, prompt: [{ type: 'text', text: spec.prompt }],
       }))
-      const tokens = usage && { ...usage, ...(model && { model }) }
+      // Preserve explicit model drift for the scheduler's approved-model check.
+      const reportedModel = transport.isolation ? usage?.model || model : model
+      const tokens = usage && { ...usage, ...(reportedModel && { model: reportedModel }) }
       if (tokens) spec.onEvent({ type: 'usage', ...tokens })
       if (stopReason === 'cancelled') return failure('cancelled', 'Antigravity ACP cancelled the turn', 'cancelled')
       if (stopReason !== 'end_turn') return failure('agy_stop', `Antigravity ACP stopped: ${stopReason}`, 'task')

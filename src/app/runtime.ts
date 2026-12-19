@@ -17,6 +17,7 @@ import { ticketTeamId } from '../store/tickets.ts'
 import { Foreman } from '../team/foreman.ts'
 import { recordedTree } from '../team/snapshot.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
+import { spawnWorktreeAgy, worktreeGuard } from './agy-cage.ts'
 import { ticketAction } from './control.ts'
 import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
 import { DshHost, type AgentPresets, type SessionQuery } from './ds-host.ts'
@@ -117,7 +118,11 @@ export class FleetRuntime {
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.agyEnabled = agy.enabled === true
-    if (this.agyEnabled) adapters.set('agy', new AgyAdapter(this.store, undefined, judge, new AgyCapabilityGuard()))
+    if (this.agyEnabled) {
+      const caged = agy.isolation === 'bwrap'
+      const guard = caged ? worktreeGuard() : new AgyCapabilityGuard()
+      adapters.set('agy', new AgyAdapter(this.store, caged ? spawnWorktreeAgy : undefined, judge, guard))
+    }
     this.scheduler = new Scheduler(this.store, adapters, {
       maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency, deferRecovery: config.team?.enabled,
       agyEnabled: this.agyEnabled, fallback, budget: config.budget, quota, judgeRevision: this.policyRevision, prompt: config.prompt,
@@ -131,9 +136,10 @@ export class FleetRuntime {
       ]),
       ...worktreeHooks(ctx, stateDir, this.store, this.worktrees),
     })
-    if (config.team?.enabled) this.teams = new Foreman(config, this.store, this.scheduler, {
+    if (config.team?.enabled) this.teams = new Foreman({ ...config, agy: { ...agy } }, this.store, this.scheduler, {
       resolve: task => {
         const { model, effort } = resolveExecutionConfig(task.executor, this.modelDefaults[task.executor], task)
+        if (task.executor === 'agy') return { model, effort: task.effort }
         if (!effort) throw new Error('Unsupported team model effort')
         return { model, effort }
       },
@@ -397,7 +403,7 @@ export class FleetRuntime {
     const { dir, branch } = this.worktrees.location({ ticketId: id, slug: ticketSlug(title) })
     const ticket = this.store.createTicket({
       id, title, brief, context, kind, mode, repo, cwd: dir, branch,
-      model: model?.trim(), effort: kind === 'agy' ? undefined : effort,
+      model: model?.trim(), effort: kind === 'agy' && !binding ? undefined : effort,
       writeScope: this.scheduler.writeScope(kind, mode), initiatorSession,
       policyRevision: this.policyRevision,
     }, note, binding)

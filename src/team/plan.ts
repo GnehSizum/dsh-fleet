@@ -23,7 +23,7 @@ export const createTeamSchema = z.strictObject({
 })
 
 const model = modelNameSchema.regex(/^[^\s\p{Cc}]+$/u).pipe(text)
-const executor = z.enum(['codex', 'ds'])
+const executor = taskSpecSchema.shape.executor
 const legacyApproval = z.strictObject({ approvedBy: text, reason: text })
 export const approvalMetadata = legacyApproval.extend({
   approvalId: z.uuidv4(), approvedAt: z.int().positive(), expiresAt: z.int().positive(),
@@ -119,7 +119,15 @@ export function planDigest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(plan)).digest('hex')
 }
 
-export function checkPolicy(parsed: z.output<typeof templateSchema>, limit: number, verification: DeploymentConfig['verification']) {
+export function teamAgyEnabled(agy?: DeploymentConfig['agy']) {
+  return agy?.enabled === true && agy.isolation === 'bwrap'
+}
+
+export function checkPolicy(parsed: z.output<typeof templateSchema>, limit: number, verification: DeploymentConfig['verification'],
+  agy?: DeploymentConfig['agy']) {
+  if (parsed.tasks.some(t => t.executor === 'agy') && !teamAgyEnabled(agy)) {
+    throw new Error('Agy team tasks require agy.enabled=true and agy.isolation=bwrap')
+  }
   if (parsed.maxConcurrency > limit) throw new Error('Team maxConcurrency exceeded')
   const { integration } = parsed
   if (integration && (integration.checks.length > verification.maxCommands ||

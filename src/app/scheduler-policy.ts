@@ -1,3 +1,5 @@
+import type { DeploymentConfig } from '../deployment.ts'
+import { teamAgyEnabled } from '../team/plan.ts'
 import type { AgentKind } from '../contracts.ts'
 import type { RunResult, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
@@ -39,12 +41,20 @@ export function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void
   })
 }
 
+// A bare truthy callback must never admit an Agy ticket to the legacy transport.
+const cagedApprovals = new WeakMap<() => boolean, string>()
+export function bindAgyApproval(ticket: Ticket, agy: DeploymentConfig['agy'], approved: () => boolean) {
+  if (ticket.kind === 'agy' && teamAgyEnabled(agy)) cagedApprovals.set(approved, ticket.id)
+  return approved
+}
+
 export function dispatchBinding(store: TicketStore, ticket: Ticket, approved: Job['approved']) {
   const marker = store.teamBinding(ticket.id)
   const rework = approved && ticket.generation >= 2 && ticket.generation <= 3 &&
     ticket.attempts === ticket.generation - 1 && !!store.teamBinding(ticket.id, ticket.generation)
   if ((!approved && store.isTeamTicket(ticket.id)) || (approved && !marker) ||
-      (approved && ((!rework && (ticket.generation || ticket.attempts || ticket.externalId)) || ticket.fallbackFrom || ticket.kind === 'agy'))) {
+      (approved && ((!rework && (ticket.generation || ticket.attempts || ticket.externalId)) || ticket.fallbackFrom ||
+        (ticket.kind === 'agy' && cagedApprovals.get(approved) !== ticket.id)))) {
     return
   }
   return { marker, rework }
@@ -73,6 +83,10 @@ export class DispatchPolicy {
 
   resolveConfig({ ticket, approved }: Job, settings: AdapterDefaults): ExecutionConfig {
     // Approved tasks are pinned, including any legacy null model. Never re-resolve them on restart.
+    // Preserve the plan field for ledger equality. ACP selects effort via model ID only.
+    if (approved && ticket.kind === 'agy') {
+      return { ...resolveExecutionConfig(ticket.kind, {}, ticket), effort: ticket.effort ?? null }
+    }
     return approved ? resolveExecutionConfig(ticket.kind, {}, ticket)
       : resolveExecutionConfig(ticket.kind, settings, ticketOverrides(ticket))
   }

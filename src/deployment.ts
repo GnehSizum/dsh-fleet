@@ -33,6 +33,7 @@ export const agyDisabled = { status: 400, code: 'agy_disabled', error: 'Agy å·²ç
 const agy = Schema.object({
   // Keep omitted fields out of serialized legacy profiles and the frozen evaluation protocol.
   enabled: Schema.boolean(),
+  isolation: Schema.union(['bwrap', 'tool-policy'] as const),
   model: Schema.string().min(1),
   timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(900_000),
 })

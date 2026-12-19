@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process'
-import { accessSync, closeSync, constants, fstatSync, openSync, realpathSync } from 'node:fs'
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Writable } from 'node:stream'
 import type { AcpTransport } from '../executors/acp.ts'
-import { signalProcessGroup } from '../executors/process.ts'
+import { AgyCapabilityGuard, probeAgyGuard } from '../executors/guard.ts'
+import { processIdentity, signalProcessGroup } from '../executors/process.ts'
 
 const bwrap = '/usr/bin/bwrap'
 export const cageCwd = '/tmp/review'
@@ -30,16 +31,44 @@ export function openPrivateFile(path: string, binary = false) {
   throw new Error('unsafe file')
 }
 
-export function cageArgs() {
+// Bind mounts include nested mounts and preserve hard links. Refuse aliases
+// to host files before handing the exclusive ticket directory to the worker.
+function checkWorktree(cwd: string) {
+  if (realpathSync(cwd) !== cwd || cwd === '/' || !lstatSync(join(cwd, '.git')).isFile()) {
+    throw new Error('Expected canonical linked worktree')
+  }
+  for (const line of readFileSync('/proc/self/mountinfo', 'utf8').trim().split('\n')) {
+    const path = line.split(' ')[4].replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)))
+    if (path.startsWith(cwd + '/')) throw new Error('Nested worktree mount')
+  }
+  function visit(dir: string) {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name)
+      const stat = lstatSync(path)
+      if (stat.isDirectory()) visit(path)
+      else if (!stat.isSymbolicLink() && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Unsafe worktree entry')
+    }
+  }
+  visit(cwd)
+}
+
+export function cageArgs(worktree?: string, probe?: string[]) {
   const libs = ['libresolv.so.2', 'libpthread.so.0', 'libm.so.6', 'libdl.so.2', 'librt.so.1', 'libc.so.6']
   const runtime = ['/lib64/ld-linux-x86-64.so.2', ...libs.map(name => '/lib/x86_64-linux-gnu/' + name),
     '/etc/resolv.conf', '/etc/ssl/certs/ca-certificates.crt']
-  return ['--die-with-parent', '--new-session', '--unshare-all', '--share-net', '--cap-drop', 'ALL',
+  return ['--die-with-parent', '--new-session', '--unshare-all', ...(probe ? [] : ['--share-net']), '--cap-drop', 'ALL',
     '--proc', '/proc', '--dev', '/dev', '--perms', '0700', '--tmpfs', '/tmp',
     ...['/tmp/home', '/tmp/home/.gemini', '/tmp/data', cageCwd].flatMap(dir => ['--perms', '0700', '--dir', dir]),
     ...runtime.flatMap(path => ['--ro-bind', path, path]),
-    '--ro-bind-fd', '4', '/agy', '--ro-bind-fd', '5', '/adc.json', '--remount-ro', '/',
-    '--seccomp', '3', '--chdir', cageCwd, '--', '/agy', 'acp']
+    '--ro-bind-fd', '4', '/agy', ...(probe ? [] : ['--ro-bind-fd', '5', '/adc.json']),
+    ...(worktree || probe ? ['--ro-bind', '/bin/sh', '/bin/sh'] : []),
+    ...(worktree ? [
+      '--bind-fd', '6', worktree,
+      // Protect the linked-worktree pointer. Git's shared directory remains outside.
+      '--ro-bind-fd', '7', join(worktree, '.git'),
+    ] : []),
+    '--remount-ro', '/',
+    '--seccomp', '3', '--chdir', worktree ?? cageCwd, '--', '/agy', ...(probe ?? ['acp'])]
 }
 
 // Sharing the network namespace also shares abstract Unix sockets. Restrict
@@ -70,28 +99,63 @@ function socketFilter() {
 }
 
 export function spawnCagedAgy(): AcpTransport {
+  return spawnCage()
+}
+
+export function spawnWorktreeAgy(cwd: string): AcpTransport {
+  checkWorktree(cwd)
+  return spawnCage(cwd)
+}
+
+// Probe the same pinned installation without host HOME, network, ADC or worker files.
+export function worktreeGuard() {
+  return new AgyCapabilityGuard({ PATH: join(homedir(), '.local/bin') }, env =>
+    probeAgyGuard(env, async (_, args, options) => {
+      const child = spawnCage(undefined, args)
+      const timer = setTimeout(() => child.signal('SIGKILL'), options.timeout)
+      let stdout = ''
+      child.output.setEncoding('utf8').on('data', chunk => {
+        if (stdout.length <= options.maxBuffer) stdout += chunk
+        if (stdout.length > options.maxBuffer) child.signal('SIGKILL')
+      })
+      child.input.end()
+      const { code, error, stderr } = await child.closed.finally(() => clearTimeout(timer))
+      if (code !== 0 || error || stdout.length > options.maxBuffer) throw new Error('Caged probe failed')
+      return { stdout, stderr }
+    }))
+}
+
+function spawnCage(cwd?: string, probe?: string[]): AcpTransport {
   if (!hasAgyCage()) throw new Error('bwrap unavailable')
   const home = homedir()
   const binary = openPrivateFile(join(home, '.local/bin/agy'), true)
-  let auth: number | undefined
+  const files = [binary]
   try {
-    auth = openPrivateFile(join(home, '.config/dsh-fleet/agy-verifier-adc.json'))
-    const child = spawn(bwrap, cageArgs(), {
-      cwd: '/', detached: true, stdio: ['pipe', 'pipe', 'ignore', 'pipe', binary, auth],
-      env: { HOME: '/tmp/home', TMPDIR: '/tmp', ANTIGRAVITY_APP_DATA_DIR: '/tmp/data',
+    if (!probe) files.push(openPrivateFile(join(home, '.config/dsh-fleet/agy-verifier-adc.json')))
+    if (cwd) {
+      files.push(openSync(cwd, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW))
+      files.push(openSync(join(cwd, '.git'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK))
+    }
+    const child = spawn(bwrap, cageArgs(cwd, probe), {
+      cwd: '/', detached: true, stdio: ['pipe', 'pipe', probe ? 'pipe' : 'ignore', 'pipe', ...files],
+      env: { ...(cwd && { PATH: '/bin' }), HOME: '/tmp/home', TMPDIR: '/tmp', ANTIGRAVITY_APP_DATA_DIR: '/tmp/data',
         AGY_CLI_DISABLE_AUTO_UPDATE: '1', AGY_ADC_AUTH: '1', GOOGLE_APPLICATION_CREDENTIALS: '/adc.json' },
     })
+    let stderr = ''
+    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-65536) })
+    const identity = cwd ? processIdentity(child.pid) : undefined
+    child.once('exit', () => signalProcessGroup(child, 'SIGKILL'))
     let error: Error | undefined
     child.once('error', cause => { error = cause })
     const filter = child.stdio[3] as Writable
     filter.on('error', cause => { error = cause })
     filter.end(socketFilter())
     const closed = new Promise<Awaited<AcpTransport['closed']>>(resolve => {
-      child.once('close', code => resolve({ code, stderr: '', error }))
+      child.once('close', code => resolve({ code, stderr, error }))
     })
-    return { input: child.stdin!, output: child.stdout!, closed, signal: signal => signalProcessGroup(child, signal) }
+    return { isolation: cwd ? 'bwrap-worktree' : undefined, identity, input: child.stdin!, output: child.stdout!,
+      closed, signal: signal => signalProcessGroup(child, signal) }
   } finally {
-    closeSync(binary)
-    if (auth !== undefined) closeSync(auth)
+    for (const fd of files) closeSync(fd)
   }
 }

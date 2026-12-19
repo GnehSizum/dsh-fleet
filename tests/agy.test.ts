@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { rm } from 'node:fs/promises'
+import { chmod, link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Judge, type ToolJudge } from '../src/app/judge.ts'
@@ -9,7 +9,9 @@ import type { AgentKind } from '../src/contracts.ts'
 import { failure, type AgentAdapter, type AgentEvent, type RunResult } from '../src/executors/adapter.ts'
 import { AgyAdapter } from '../src/executors/agy.ts'
 import { TicketStore, type Ticket } from '../src/store/db.ts'
-import { tempDir } from './support.ts'
+import { hasAgyCage, spawnWorktreeAgy, worktreeGuard } from '../src/app/agy-cage.ts'
+import { WorktreeManager } from '../src/worktree/manager.ts'
+import { makeRepo, tempDir } from './support.ts'
 import { MockAcpServer } from './support/acp-server.ts'
 
 let dir: string
@@ -565,3 +567,85 @@ it('fails closed when the Antigravity ACP capability guard is unavailable', asyn
   } })
   expect(transport).not.toHaveBeenCalled()
 })
+
+it('keeps worker isolation opt-in', () => {
+  expect(JSON.parse(JSON.stringify(Config({ stateDir: dir }).agy))).toEqual({ timeoutMs: 900000 })
+  expect(Config({ stateDir: dir, agy: { isolation: 'tool-policy' } }).agy.enabled).toBeUndefined()
+})
+
+it.runIf(hasAgyCage())('runs fake ACP with only the linked worktree writable across the host boundary', async () => {
+  const repo = await makeRepo(dir)
+  const manager = new WorktreeManager(dir)
+  const { dir: cwd } = await manager.create({ repo, ticketId: 'worker', slug: 'worker' })
+  const other = await manager.create({ repo, ticketId: 'other', slug: 'other' })
+  const adc = join(dir, '.config/dsh-fleet/agy-verifier-adc.json')
+  const binary = join(dir, '.local/bin/agy')
+  for (const path of ['.config/dsh-fleet', '.local/bin', '.ssh', '.aws']) await mkdir(join(dir, path), { recursive: true })
+  await symlink(repo, join(cwd, 'escape'))
+  const blocked = [repo, other.dir, dir, dir + '/.ssh', dir + '/.aws', repo + '/.git', cwd + '/escape']
+  await writeFile(binary, `#!/bin/sh
+set -eu
+case "$*" in
+  --version) [ ! -e /adc.json ] && [ ! -e '${cwd}' ] || exit 7; echo fake; exit 0 ;;
+  'acp --help') echo --stdio >&2; exit 0 ;;
+esac
+[ "$1" = acp ] && [ "$PWD" = '${cwd}' ] || exit 1
+for d in ${blocked.map(path => "'" + path + "'").join(' ')}; do
+  if (echo bad > "$d/probe") 2>/dev/null; then exit 2; fi
+done
+[ ! -e '${repo}/README.md' ] && [ ! -e '${other.dir}/README.md' ] || exit 3
+if (echo bad > .git) 2>/dev/null || (echo bad > /adc.json) 2>/dev/null; then exit 4; fi
+echo private > "$HOME/test"
+echo private > "$ANTIGRAVITY_APP_DATA_DIR/test"
+echo private > "$TMPDIR/test"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"name":"Antigravity ACP Server"}}}'
+read -r new
+case "$new" in *'${cwd}'*) ;; *) exit 5 ;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test","models":{"currentModelId":"${model}"}}}'
+read -r prompt
+case "$prompt" in *hang*) read -r cancel; exit 0 ;; esac
+echo '{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"test","toolCall":{"name":"write_file","toolCallId":"w","locations":[{"path":"${cwd}/result"}]},"options":[{"optionId":"yes","kind":"allow_once"}]}}'
+read -r permission
+case "$permission" in *'"optionId":"yes"'*) echo ok > result ;; *) exit 6 ;; esac
+echo '${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'test',
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })}'
+case "$prompt" in *drift*) observed=unexpected ;; *) observed=${model} ;; esac
+printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"model":"%s","inputTokens":4,"outputTokens":5,"totalTokens":9}}}\\n' "$observed"
+`, { mode: 0o700 })
+  vi.stubEnv('HOME', dir)
+  try {
+    expect(await worktreeGuard().ensure()).toMatchObject({ ok: true, version: 'fake' })
+    expect(() => spawnWorktreeAgy(cwd)).toThrow(/ENOENT/)
+    await writeFile(adc, '{}', { mode: 0o600 })
+    await chmod(adc, 0o644)
+    expect(() => spawnWorktreeAgy(cwd)).toThrow(/unsafe file/)
+    await chmod(adc, 0o600)
+    const adapter = new AgyAdapter(store, spawnWorktreeAgy)
+    const controller = new AbortController()
+    const events: AgentEvent[] = []
+    const worker = ticket('worker')
+    const runId = store.beginRun(worker, 'host')
+    const spec = { ticketId: worker.id, cwd, model, mode: 'implement', sandbox: 'workspace-write',
+      signal: controller.signal, prompt: 'report', timeoutMs: 3000, onEvent: (e: AgentEvent) => events.push(e) } as const
+    expect(await (await adapter.start(spec)).done).toMatchObject({ ok: true, report, usage: { model, totalTokens: 9 } })
+    expect(await readFile(join(cwd, 'result'), 'utf8')).toBe('ok\n')
+    expect(events.some(e => e.type === 'spawned')).toBe(true)
+    expect(store.listAudit(worker.id, 10)).toContainEqual(expect.objectContaining({
+      actor: 'agy', action: 'bwrap-worktree', detail: runId,
+    }))
+    for (const path of blocked) await expect(readFile(join(path, 'probe'))).rejects.toMatchObject({ code: 'ENOENT' })
+    const drift = await adapter.start({ ...spec, prompt: 'drift' })
+    expect(await drift.done).toMatchObject({ usage: { model: 'unexpected' } })
+    const timeout = await adapter.start({ ...spec, prompt: 'hang', timeoutMs: 300 })
+    expect(await timeout.done).toMatchObject({ ok: false, error: { code: 'timeout', processStopped: true } })
+    const cancel = await adapter.start({ ...spec, prompt: 'hang' })
+    await vi.waitFor(() => expect(cancel.externalId).toBe('test'))
+    controller.abort()
+    expect(await cancel.done).toMatchObject({ ok: false, error: { code: 'cancelled' } })
+    await link(join(repo, 'README.md'), join(cwd, 'alias'))
+    expect(() => spawnWorktreeAgy(cwd)).toThrow(/Unsafe worktree/)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+}, 15000)

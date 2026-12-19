@@ -79,7 +79,7 @@ export async function approvedPlan(input: PlanInput, session: string, config: De
     const { approval, ...requested } = args
     if (!isDeepStrictEqual(template, requested)) throw new Error('Approval mismatch')
   }
-  checkPolicy(template, config.team.maxConcurrency, config.verification)
+  checkPolicy(template, config.team.maxConcurrency, config.verification, config.agy)
   const frozen = await freezeTemplate(template, resolveBase)
   if (frozen.baseCommit !== baseCommit || !isDeepStrictEqual(frozen.tasks.map(frozenPaths), paths)) {
     throw new Error('Approved baseline changed')

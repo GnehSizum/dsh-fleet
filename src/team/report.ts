@@ -39,6 +39,11 @@ function ticketReasons(team: Team, task: Task, store: TicketStore, tree: ReturnT
       store.teamBinding(ticketId, generation) !== JSON.stringify(bindingFor(team, task, attempt))) reasons.push('binding_mismatch')
   if (!evidenceDigest || store.teamAudit(ticketId, 'team_evidence', generation) !== evidenceDigest ||
       store.teamAudit(ticketId, 'team_accepted', generation) !== acceptanceFor(attempt)) reasons.push('stale_evidence')
+  // Fail closed if the run-specific handshake is missing or outside the audit window.
+  if (task.executor === 'agy' && !store.listAudit(ticketId, 1000).some(entry =>
+    entry.actor === 'agy' && entry.action === 'bwrap-worktree' && entry.detail === runId)) {
+    reasons.push('agy_isolation_unproven')
+  }
   if (!attempt.gate0Passed) reasons.push('gate0_unproven')
   if (tree?.diffstat.binaryFiles || (evidenceDigest && store.hasTruncatedEvidence(ticketId, reportId, evidenceDigest))) {
     reasons.push('truncated_evidence')

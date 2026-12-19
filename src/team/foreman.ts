@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Evidence } from '../app/evidence.ts'
 import { redact } from '../app/redact.ts'
+import { bindAgyApproval } from '../app/scheduler-policy.ts'
 import type { Scheduler } from '../app/scheduler.ts'
 import type { DeploymentConfig } from '../deployment.ts'
 import { knownUsage } from '../store/cost.ts'
@@ -11,7 +12,7 @@ import { prepareBaseline } from './composition.ts'
 import { acceptanceFor, bindingFor, TeamCoordinator, ticketState } from './coordination.ts'
 import { beginIntegration, integrate, removeSnapshot, snapshotPath, type Integration } from './integration.ts'
 import { readTeam } from './ledger.ts'
-import { pathsUnchanged, serialReason, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
+import { pathsUnchanged, serialReason, teamAgyEnabled, type PlanInput, type PlannedTask, type RequestedTask } from './plan.ts'
 import { isStatic, isTerminal, type StaticTask, type StaticTeam, type Team } from './state.ts'
 import { teamGate, type Proofs } from './verification.ts'
 
@@ -265,7 +266,7 @@ export class Foreman extends TeamCoordinator {
           return false
         }
       }
-      void this.scheduler.enqueue(ticket, approved).catch(error => {
+      void this.scheduler.enqueue(ticket, bindAgyApproval(ticket, this.config.agy, approved)).catch(error => {
         if (this.closed) return
         this.scheduler.freeze(ticket.id)
         this.wake(watch)
@@ -416,6 +417,10 @@ export class Foreman extends TeamCoordinator {
   // The scheduler uses the same checks synchronously before acquiring a lease
   // and immediately before launch. Only the ledger transaction can mutate state.
   private observe(team: StaticTeam, write = true, proofs: Proofs = new Map()): Fault | undefined {
+    if (team.tasks.some(t => t.executor === 'agy') && (!teamAgyEnabled(this.config.agy) ||
+        !('fileHash' in team.approval) || !this.config.team.approvalHashes?.includes(team.approval.fileHash))) {
+      return { reason: 'agy_team_not_authorized' }
+    }
     const { spending, fault: budget } = this.budget(team, write)
     let fault = budget
     if (team.stopReason) return { reason: team.stopReason }

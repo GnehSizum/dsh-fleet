@@ -216,10 +216,15 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | `fallback` | 默认关闭。只有同时显式配置 `agy: { enabled: true }` 和 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
+| `agy.isolation` | 省略或 `tool-policy` 沿用原 ACP 权限策略。静态团队的 Agy 任务仅允许 `implement`，须同时开启团队、设置 `agy: { enabled: true, isolation: bwrap }`，并将宿主审批文件哈希加入白名单。计划中的 `effort` 仅作为审批元数据保留，ACP 只传模型 ID。团队不自动交接。 |
 | `agy` | 默认禁用，设置 `enabled: true` 才启用。仅设置模型、超时或池容量不会启用。禁用时直接派工、回答、重试、追加输入和请求返工返回 400（`agy_disabled`）。恢复时排队票失败，无法确认结束的运行票保持阻塞，重新启用后再核查。默认 `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
 | `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 按 `deny` 处理。 |
 | `prompt` | 可选静态字符串 `boundary`、`verification`、`teamNotes`，详见[工单提示词](#工单提示词)。 |
+
+Agy 写笼适用于 Linux x86-64，使用 `/usr/bin/bwrap`、当前用户的 `~/.local/bin/agy` 和专用单文件 ADC `~/.config/dsh-fleet/agy-verifier-adc.json`（建议 0600）。缺失或不安全时拒绝启动。每次调用使用临时 HOME、TMPDIR 和应用数据目录，退出即丢弃，本地会话续跑不保证可用。仅当前工单目录同路径可写，拒绝嵌套挂载、硬链接文件和特殊文件。`.git` 指针只读，不挂载共享 Git 目录。笼内提供 `/bin/sh`，不提供 Git 或完整构建环境。由宿主提取补丁并核对范围，`ownedPaths` 不构成文件系统写权限。
+
+写笼沿用验收器的 IP 联网和 seccomp 限制，未按目标域名过滤。笼内进程可读专用 ADC，须使用最小权限凭据。团队生产报告核对本轮 ACP 初始化后的 `bwrap-worktree` 审计记录，最近 1000 条内缺少匹配记录时标为 `agy_isolation_unproven`。
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
 

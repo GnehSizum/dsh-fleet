@@ -9,6 +9,7 @@ type RpcNotification = { method: string; params?: unknown }
 type RpcResponse = { id: RpcId; result?: unknown; error?: { code?: number; message?: string; data?: unknown } }
 
 export interface AcpTransport {
+  isolation?: 'bwrap-worktree'
   identity?: ProcessIdentity
   input: Writable
   output: Readable
