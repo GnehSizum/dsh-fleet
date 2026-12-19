@@ -24,6 +24,19 @@ rev2 样本 096（01/r1/C）的事件文件为空，会话目录为空，SQLite 
 
 源码仓库另有 [Stage 1 固定报告回放与版本绑定](stage1/EVAL-INJECTION.md)，仅限评测，禁止用于普通工单。
 
+## M6-Pilot 离线预检
+
+在 Linux 上使用 Node 24+、Git、锁定依赖和可用的 `/usr/bin/bwrap`。从仓库根目录执行。
+
+```sh
+node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot.mjs --preflight
+node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs --preflight
+```
+
+两条命令及空参数均只做离线预检。成功时退出 0，输出 `modelCalls: 0`、`hostApproval: "pending"` 和[冻结协议](m6/M6-PILOT.md)的摘要。临时仓库验证轻量审批、只读依赖、缺陷及参考修复，合成记录只在内存中汇总。
+
+runner 的 `--slot` 保持关闭，须另经宿主授权并接入签字校验。后续可用 `node --import ./tests/support/register-ts.mjs evals/m6/m6-pilot-runner.mjs --report --out <M6私有批次目录>` 校验已有记录并在该目录新建报告。禁止复用 M5 目录。
+
 ## M5 试点宿主执行器
 
 2026-12-17 的 [M5-C2-v5 历史结果](stage1/formal/M5-C2-RESULTS.md)只对应[冻结协议](stage1/formal/M5-PILOT.md)的被测提交 `54c3ebe` 与协议摘要 `48ebb050…`。后续默认行为变更未纳入该批次。以下执行说明仅适用于冻结版本，v1 至 v5 均已封存，禁止续跑、覆盖或重新判分。
