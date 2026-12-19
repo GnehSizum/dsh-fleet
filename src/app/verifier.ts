@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { isSharedConfig } from '../worktree/path-leases.ts'
+import { hasAgyCage } from './agy-cage.ts'
 import { testPath } from './anti-cheat.ts'
 import { compactContext } from './context.ts'
 import type { Evidence } from './evidence.ts'
@@ -90,12 +91,15 @@ function parseOutput(output: readonly ContentBlock[]) {
   }
 }
 
-export function selectVerifier(backend: 'dsh' | 'codex' | 'agy' | 'auto' = 'dsh', builder: ModelIdentity) {
+export function selectVerifier(backend: 'dsh' | 'codex' | 'agy' | 'auto' = 'dsh', builder: ModelIdentity, agyEnabled = false, available = hasAgyCage) {
   if (backend === 'auto') {
     if (builder.family === 'unknown') return { status: 409, code: 'model_identity_unknown', error: '无法确认实现模型家族' } as const
     backend = builder.family === 'gpt' ? 'agy' : 'codex'
   }
-  if (backend === 'agy') return { status: 503, code: 'verifier_unavailable', error: '缺少合规 Agy Verifier，不能回退' } as const
+  if (backend === 'agy' && (agyEnabled !== true || !available())) {
+    return { status: 503, code: 'verifier_unavailable',
+      error: agyEnabled ? 'Agy 需要 Linux bwrap 空笼，不能回退' : 'Agy 已禁用，请显式启用 agy.enabled，不能回退' } as const
+  }
   return { status: 200, backend } as const
 }
 

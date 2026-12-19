@@ -47,10 +47,19 @@ review:
 ```
 
 - `codex` 优先使用 `review.codex.model`，省略整个子配置时取显式部署值 `codex.model`。请填写 CLI 可直接使用的 GPT 家族模型 ID。缺失返回 `verifier_model_required`，无法识别或 CLI 报告的模型不一致返回 `model_identity_unknown`。执行器名不能证明模型身份。`effort` 可省略。
-- `auto` 依据当前运行证据中的 Builder 家族路由。Gemini、DeepSeek、Claude 走 Codex，未知家族直接拒绝。GPT 需要 Agy。本阶段显式 `agy` 和自动选中 Agy 均返回 `verifier_unavailable`，提示缺少合规 Agy Verifier，不回退。
+- `auto` 依据当前运行证据中的 Builder 家族路由。Gemini、DeepSeek、Claude 走 Codex，未知家族直接拒绝。GPT 走 Agy。显式 `agy` 与自动选中 Agy 都要求 `agy.enabled: true`，默认关闭。禁用或空笼不可用时返回 `verifier_unavailable`，不回退。
 - Codex 使用宿主可信 PATH 中的 `codex exec`，在仓库外 0700 空目录运行，退出后清理。仅转发 HOME、PATH、LANG 和认证密钥环境变量。启用只读沙箱、临时会话和禁止审批，禁用子代理、两代多代理、Shell、应用和钩子，忽略用户配置与规则。证据经标准输入发送。无需 DSH 工具钩子。
 - 仅采信正常退出、完整单轮 JSON 事件流中的唯一最终消息。工具、未知事件、异常退出或取消均拒绝，超时返回 `verifier_timeout`。严格输出 schema 中发现的可选字段可填 null，宿主移除这些空字段后按同一结论契约校验。标准错误不进入报告。
 - `verifier_backend` 审计记录运行、请求、`fleet-verifier-codex-` 身份、隔离方式和 `-m` 请求模型。CLI 未报告实际模型时以受控请求为依据。费用记入本次运行的 `verifier` 阶段，缺失用量保留 null。所有后端共用证据绑定、截断拒绝、反作弊、Gate 0 与生产验收规则。手动 `fleet_review` 仍使用调用者身份。
+
+### Agy 只读验收
+
+部署设置 `review.backend: agy` 或 `auto`。注意 `agy.enabled` 同时控制已有 Agy 执行器的注册。此处仅描述独立验收，未增加团队或讨论室适配。
+
+- 支持 Linux x86_64、Debian 系统库布局和支持 `--ro-bind-fd`、seccomp 的 `/usr/bin/bwrap`。固定使用当前用户的 `~/.local/bin/agy`，只读挂载二进制、动态加载器及所需库、DNS 配置与 CA 证书。私有 PID、设备和 0700 tmpfs 内的 HOME、Gemini、应用数据及工作目录随进程退出销毁。无仓库、宿主 HOME 目录、代理环境或密钥环挂载。共享 IP 网络用于认证和模型 API，seccomp 限制新建 socket 为 IPv4/IPv6。目的地址未过滤，需要限制出站时由部署环境实施。
+- 管理员须单独提供最小权限 Google ADC 文件 `~/.config/dsh-fleet/agy-verifier-adc.json`（当前用户所有、0400 或 0600）。两文件均须为非空普通文件，不接受链接或他人可写文件。仅向笼内只读映射该认证文件为 `/adc.json`，通过 `AGY_ADC_AUTH` 和 `GOOGLE_APPLICATION_CREDENTIALS` 指定。缺失即拒绝，不借用现有 Gemini 会话、插件或 gcloud 目录。认证有效性由 Agy 检查。
+- `agy.model` 缺省取 `gemini-4-neon-high`。必须在 ACP 新会话的 `models.currentModelId` 确认同一 Gemini ID（忽略大小写及 google/、models/ 前缀）。不尝试切模，未知、不同或漂移即拒绝。超时取本次审阅时限和 `agy.timeoutMs` 中较小值。
+- `agy acp` 在 `/tmp/review` 新建空 MCP 列表的单轮会话，仅接收文本消息块、正常结束和零退出码。权限请求直接取消并中止，不经过 Judge。工具、其他事件和无效结论均失败。审计 `verifier_backend` 记录 `fleet-verifier-agy-` 身份、`agy-bwrap-empty-ro`、请求与观测模型、后端状态和错误码。通过后端校验后仍需统一 Gate 1 决策。
 
 ### DSH 独立性和只读边界
 

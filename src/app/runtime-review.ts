@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { agyDisabled, type DeploymentConfig } from '../deployment.ts'
+import { agyDisabled, builtInModels, type DeploymentConfig } from '../deployment.ts'
 import { sumTokens, tokens } from '../store/cost.ts'
 import type { TicketStore, ContinuationResult, Ticket } from '../store/db.ts'
 import { sameRun } from '../store/identity.ts'
 import { teamReviewContext } from '../team/verification.ts'
-import { agentIdentity, checkReviewModels, compareModels, type ModelIdentity, type ReviewPolicy } from './model-identity.ts'
+import { agentIdentity, modelIdentity, checkReviewModels, compareModels, type ModelIdentity, type ReviewPolicy } from './model-identity.ts'
 import { checksHash, reviewSchema, type AcceptanceCheck, type ReviewRequest, type VerifyRequest } from './review.ts'
 import { isFleetRoot } from './tools.ts'
+import { runAgyVerifier } from './verifier-agy.ts'
 import { runCodexVerifier } from './verifier-codex.ts'
 import { runVerifier, selectVerifier, scopeTier, verifierPayload } from './verifier.ts'
 import { evidenceViolations } from './evidence-binding.ts'
@@ -37,7 +38,7 @@ export class RuntimeReview {
   constructor(private readonly ctx: Context, private readonly store: TicketStore, private readonly collector: EvidenceCollector,
     private readonly reviewConfig: DeploymentConfig['review'], private readonly agyEnabled: boolean, private readonly cleanup: AbortSignal,
     private readonly scopedTicket: RuntimeOperations['scopedTicket'], private readonly scheduleContinuation: ScheduleInput,
-    private readonly codexModel?: string) {}
+    private readonly codexModel?: string, private readonly agy?: DeploymentConfig['agy']) {}
 
   async evidence(ticketId: string, session?: string, signal?: AbortSignal, reviewer = session, runTests = true,
     checks: AcceptanceCheck[] = []) {
@@ -114,18 +115,22 @@ export class RuntimeReview {
     const evidence = await this.collector.readEvidence(ticket, signal, input.checks ?? [], requestId)
     if (evidence.status !== 200) return evidence
     const team = teamReviewContext(this.store, ticket.id, evidence.runId, this.cleanup)
-    const route = selectVerifier(this.reviewConfig.backend, evidence.builder)
+    const route = selectVerifier(this.reviewConfig.backend, evidence.builder, this.agyEnabled)
+    const agyModel = this.agy?.model ?? builtInModels.agy
+    const audit = { requestedModel: modelIdentity('agy', agyModel).model, observedModel: null as string | null,
+      isolation: 'agy-bwrap-empty-ro', verifierBackend: 'agy' }
     if (route.status !== 200) {
       if (route.code === 'verifier_unavailable' && !this.cleanup.aborted) {
         this.store.appendAudit(ticket.id, 'host', 'verifier_backend', JSON.stringify({
-          requestId, runId: evidence.runId, verifierBackend: 'agy', status: route.status, code: route.code,
+          requestId, runId: evidence.runId, ...audit, status: route.status, code: route.code,
         }))
       }
       team?.reject()
       return route
     }
     const codex = route.backend === 'codex'
-    if (!codex && !this.verifierHook) {
+    const agy = route.backend === 'agy'
+    if (route.backend === 'dsh' && !this.verifierHook) {
       team?.reject()
       return { status: 503, code: 'verifier_unavailable', error: '无法安装只读验收保护' }
     }
@@ -134,7 +139,7 @@ export class RuntimeReview {
     const payload = verifierPayload(evidence)
     const active: ActiveVerifier = { runId: evidence.runId, requestId, steps: new Map() }
     const startedAt = Date.now()
-    let outcome: Awaited<ReturnType<typeof runVerifier | typeof runCodexVerifier>> | undefined
+    let outcome: Awaited<ReturnType<typeof runVerifier | typeof runCodexVerifier | typeof runAgyVerifier>> | undefined
     let childId: string | undefined
     let verifierInputBytes: number | undefined
     const observe = (id: string, bytes: number, usage?: ReturnType<typeof tokens>) => {
@@ -142,15 +147,23 @@ export class RuntimeReview {
       verifierInputBytes = bytes
       if (usage) active.steps.set(0, usage)
       // DSH startup itself can synchronously publish session events.
-      if (!codex) this.activeVerifiers.set(id, active)
+      if (route.backend === 'dsh') this.activeVerifiers.set(id, active)
       return active
     }
     const limit = input.timeoutMs ?? timeoutMs
     try {
-      outcome = codex
+      if (agy) {
+        outcome = await runAgyVerifier(payload, agyModel, Math.min(limit, this.agy?.timeoutMs ?? limit), signal, observe, audit)
+      } else outcome = codex
         ? await runCodexVerifier(payload, model, settings?.effort, limit, signal, observe)
         : await runVerifier(this.ctx, parent, ticket.cwd, payload, agentPreset, limit, signal, observe)
     } finally {
+      if (agy && !this.cleanup.aborted) {
+        this.store.appendAudit(ticket.id, 'host', 'verifier_backend', JSON.stringify({
+          requestId, runId: evidence.runId, reviewer: childId, ...audit,
+          status: outcome?.status, code: outcome?.status === 200 ? null : outcome?.code,
+        }))
+      }
       if (codex && childId && !this.cleanup.aborted) {
         this.store.appendAudit(ticket.id, 'host', 'verifier_backend', JSON.stringify({
           requestId, runId: evidence.runId, reviewer: childId, verifierBackend: 'codex',
