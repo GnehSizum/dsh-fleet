@@ -36,6 +36,7 @@
 
 ### Changed
 
+- 成本策略 P0：`fleet_team_report.production` 与计量完整性解耦，`metering` 仅作独立观测；静态团队 `totalBudgetTokens` / `tasks[].budgetTokens` 支持显式 `null` 表示不设 token 上限，正整数上限旧语义不变，缺失/0 仍拒绝；Foreman 只在非 null 时执行预算止损，无上限团队仍记录用量并可正常返工/重试/集成。报告与设置页团队视图明确显示「未设 token 上限」及独立计量观测；旧 v2 planDigest/fileHash、旧账本 v1/v2、M5 `48ebb050…` 与 M6 `28c7c66d…` 均保持不变，单票 `maxTicketTokens: 0` 与 `pauseOnLowQuota: false` 默认不变。
 - M6-B 讨论室默认仍关闭且默认 mock；真实 Codex/DS 适配器认证、运行时权限与端到端行为待宿主验证。M6-Pilot runner/host 真实入口暂锁；M5 协议 hash `48ebb050…`、旧 1.5×/No-Go 和历史结果不变。
 - M6-B 轻量审批路径复用审批文件白名单/权限/有效期/会话/基线/模板/摘要校验；团队设置页视图仅在启用时请求接口；独立讨论室原型默认 mock-only 且结论仅供建议。
 - M6-A 修复 DS/PTC 嵌套编排 L0 绕过并中断违规轮次；DS worker/通知/Verifier 统一计入缓存 token，无 usage 尝试显式标记缺测；Judge L2/L3 用量可归属时入账，否则写排除审计；移除两项失效 UI 依赖，修正配置/验收/路线/预设/评测文档漂移；`cluster` 参数因兼容测试保留并标记弃用。

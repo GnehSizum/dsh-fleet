@@ -41,6 +41,14 @@
 - 生产验收：`fleet_team_report` 新增只读 `production` 三阶段判定（accepted/rejected/unproven）与原因，逐票原因见 `productionReasons`；旧计划不补推证明，详见[判定矩阵](VERIFIER.md#团队生产验收矩阵)。
 - 清理已删除 UI 的死依赖、补全 `agy.enabled:false` 示例并同步路由/验收/预设/评测文档；`cluster` 参数因兼容测试保留并标记弃用。
 
+### 成本限制重设计 P0（已完成 2026-12-19，提交 `326aa91`）
+
+- 日常定位改为**成果优先、订阅制默认不设 token 上限**：单票 `budget.maxTicketTokens` 默认仍为 0（不限），`pauseOnLowQuota` 默认 false（不自动暂停）；HostQuota 缺失不影响派工。
+- **生产验收与计量解耦**：`fleet_team_report.production` 只判断工程质量/安全/身份/审批/证据/集成是否可信；`metering` 保持独立只读字段，`missing_usage`/`unknown_usage`/`late_usage`/`usage_mismatch` 仅提示，不再把合格成果标为 `unproven`。
+- **静态团队可选无预算**：`totalBudgetTokens` 与每任务 `budgetTokens` 仍为必填键，但允许显式 `null` 表示该层不限；正安全整数继续保留原硬上限语义；缺失、0、负数、小数拒绝；Foreman 仅在非 null 时执行预算止损，仍记录已知用量/缺测。旧 v2 计划摘要（如 `63a37e3c…`）、旧批准 `fileHash`（如 `e6ddc7d9…`）、旧 v1/v2 账本、M5 `48ebb050…`、M6 `28c7c66d…` 均保持不变。
+- 报告/UI 将无上限与「计量观测（不影响验收）」分开展示；README/OPERATOR/VERIFIER/示例补充订阅制默认与按量 API 可选上限说明。
+- M2.5 No-Go/1.5× 与 M5/M6 历史结果继续封存，但不再作为日常开发与架构演进门禁；未改变任何非 token 安全护栏、默认开关、SQLite v15 或工具数。
+
 **M6-B（离线准备完成，2026-12-19；真实试点/端到端待宿主授权）**：
 - **已完成（提交 `5f20824`）**：`fleet_team_start` 支持轻量 `{approvalId, expectedPlanDigest}` 并保留旧完整计划入参；`approve-team.ts` 输出 `lightweight`；新增受 loopback/同源请求保护的 `GET /fleet/api/teams`、`GET /fleet/api/teams/:id`、`POST /fleet/api/teams/:id/cancel`（仅团队启用时）；设置页提供极简只读团队列表/详情/取消视图，单票详情显示只读 `teamId`，禁用时无入口/请求。
 - **已完成（提交 `7e55834`）**：独立 `scripts/discussion-room.mjs` 原型，默认关闭、离线 mock adapter，仅覆盖确定性三轮主持、追加式脱敏记录、幂等重放、人工插话/终止与轮次/预算/墙钟限制；不接入 Fleet 核心或执行工具，结论仅供建议。

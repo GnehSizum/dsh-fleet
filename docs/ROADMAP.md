@@ -11,14 +11,16 @@
 | P3-B | Agy 默认禁用/显式可选；拒绝禁用态派工、续跑与交接，保留旧配置与 M5 hash；静态团队边界评估记录，暂不物理拆包 |
 | M6-A | DS L0 嵌套编排强阻断、缓存/缺测/Judge 用量口径修复、`fleet-ops` 只读诊断/审计解冻/安全 GC、团队生产验收三态矩阵、配置与文档漂移清理 |
 | M6-B（离线准备完成，真实试点待宿主签字） | `fleet_team_start` 支持 `{approvalId, expectedPlanDigest}` 轻量审批（旧完整入参兼容）；只读团队 HTTP API、设置页只读团队视图与单票 `teamId`；独立 `scripts/discussion-room.mjs`（默认关闭，mock 默认，显式启用可选受控只读 Codex/DS 适配器，Agy 禁用）；`evals/m6` 冻结协议 `M6-pilot-v1`（hash `28c7c66d…`）、离线预检/运行器、宿主批次批准脚本与严格授权校验（`--approval` 必要）；真实模型执行待宿主签字，真实适配器认证待宿主验证 |
+| 成本策略 P0 | 生产验收与计量完整性解耦，`metering` 改为独立观测；静态团队 `totalBudgetTokens`/`budgetTokens` 支持显式 `null` 表示不设 token 上限（正整数旧语义不变，缺失/0 仍拒绝）；订阅制默认成果优先，单票仍默认不限、低配额不暂停；M2.5/M5/M6 历史冻结资产与 hash 不变 |
 
 ## 下一步
 
+- **成本策略后续（P1，未实施）**：讨论室默认不限 token、按需放宽时间/输出上限；订阅限流的“人话”提示与界面汇总；角色闭环（DSH 只协调/汇总、Codex/Agy 执行与审阅）需单独设计受控只读审阅与隔离。
 - **M6-B 剩余**：由宿主为 M6-Pilot 单独执行 `scripts/approve-m6-pilot.mjs` 生成批次签字，再按 single/serial/dual 逐组运行 `m6-pilot-runner --slot ... --approval ...` 完成低预算真实小试点（当前未调用真实模型）；真实 Codex/DS 讨论室适配器的认证、权限预设与端到端行为待宿主验证；Agy 讨论室适配器保持禁用；上游 DSH 失败 attempt 遥测仍待跟踪。
 - 已完成：团队轻量审批、只读团队 API/设置页视图、单票 `teamId`、离线 mock + 显式受控只读 Codex/DS 讨论室适配器、M6-Pilot 新协议与离线预检/运行器骨架；核心默认关闭不变。
 - 静态团队保持默认关闭与同包窄边界，后续按 M6/M7 收益再评估独立模块；保留默认十工具、团队审批与旧账本只读导入。
 - [M6 讨论室](M6-DISCUSSION-ROOM.md)按独立插件或脚本推进，不加入核心调度、租约和审批链。
-- [集群实施路线](ROADMAP-cluster-implementation.md)和 [M5–M7 计划](M5-M7-PLAN.md)保留实验门槛。M2.5 仍为 No-Go，[M5 历史结果](../evals/stage1/formal/M5-C2-RESULTS.md)仅适用于冻结版本。
+- [集群实施路线](ROADMAP-cluster-implementation.md)和 [M5–M7 计划](M5-M7-PLAN.md)保留历史实验证据。M2.5 No-Go/1.5× 已降为历史归档，不再作为日常执行门禁；[M5 历史结果](../evals/stage1/formal/M5-C2-RESULTS.md)仅适用于冻结版本；M6-Pilot 仅在需要验证团队轻量审批/依赖层端到端时按需执行。
 
 ## 历史档案
 
