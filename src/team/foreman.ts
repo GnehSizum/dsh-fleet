@@ -225,7 +225,7 @@ export class Foreman extends TeamCoordinator {
       watch.team = team
       // Prepare Git objects outside the transaction, then repeat admission.
       if (candidate && isStatic(team)) {
-        const baseline = await prepareBaseline(team, candidate, this.store, this.worktrees, this.config.stateDir, this.shutdown.signal)
+        const baseline = await prepareBaseline(team, candidate, this.store, this.worktrees, this.config.stateDir, this.shutdown.signal, this.config.evidence.maxSnapshotBytes)
         prepared = { key: candidate.taskKey, baseline }
         watch.dirty = true
         continue

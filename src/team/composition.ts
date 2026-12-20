@@ -77,7 +77,7 @@ function fileMode(mode: number) {
 
 // Reconstruct the exact preimage of each dependent delta. Comparing the full
 // Git tree also rules out unrelated paths smuggled into a synthetic commit.
-async function verifyBase(repo: string, root: string, entries: Entries, changes: SnapshotFiles, commit: string, signal: AbortSignal) {
+async function verifyBase(repo: string, root: string, entries: Entries, changes: SnapshotFiles, commit: string, signal: AbortSignal, limit = maxSnapshotBytes) {
   const parents = await readGit(repo, ['rev-list', '-1', '--parents', commit], signal)
   if (parents.trim() !== commit + ' ' + root) throw new SnapshotError('base_mismatch')
   const expected = new Map(entries)
@@ -89,7 +89,7 @@ async function verifyBase(repo: string, root: string, entries: Entries, changes:
       expected.set(path, { mode: fileMode(file.mode), hash, size })
     }
   }
-  const actual = await baseEntries(repo, commit, signal)
+  const actual = await baseEntries(repo, commit, signal, limit)
   if (!isDeepStrictEqual(actual.entries, expected)) throw new SnapshotError('base_mismatch')
 }
 
@@ -138,7 +138,7 @@ function overlay(deltas: Map<string, SnapshotFiles>, keys?: Set<string>) {
 // Disjoint changes commute. An overlapping file may only be replaced by a
 // descendant whose own base contains exactly the preceding ancestor results.
 export async function compose(team: StaticTeam, result: Composition, store: TicketStore, manager: WorktreeManager,
-  signal: AbortSignal, target?: StaticTask) {
+  signal: AbortSignal, target?: StaticTask, limit = maxSnapshotBytes) {
   const { ordered, ancestors } = topology(team.tasks)
   const selected = target ? ordered.filter(t => ancestors.get(target.taskKey)!.has(t.taskKey)) : ordered
   const owners = new Map<string, string>()
@@ -177,7 +177,7 @@ export async function compose(team: StaticTeam, result: Composition, store: Tick
     if (result.conflicts.length) return
     taskKey = undefined
     const root = result.baseCommit!
-    const base = await baseEntries(team.repo, root, signal)
+    const base = await baseEntries(team.repo, root, signal, limit)
     const protectedPaths = [...base.entries].filter(([, entry]) => ['120000', '160000'].includes(entry.mode))
     let bytes = 0
     for (const [index, task] of selected.entries()) {
@@ -190,12 +190,12 @@ export async function compose(team: StaticTeam, result: Composition, store: Tick
       if (parents.size) {
         const sources = upstream(result.tasks.filter(t => parents.has(t.taskKey)))
         if (!isDeepStrictEqual(task.attempts.at(-1)!.upstream, sources)) throw new SnapshotError('base_mismatch')
-        await verifyBase(team.repo, root, base.entries, overlay(deltas, parents), recorded.baseCommit, signal)
+        await verifyBase(team.repo, root, base.entries, overlay(deltas, parents), recorded.baseCommit, signal, limit)
       }
       const files = await capturedDelta(manager, ticket, signal, () => recorded)
       for (const [path, file] of files) {
         bytes += file?.data.length ?? 0
-        if (bytes > maxSnapshotBytes || redact(path) !== path ||
+        if (bytes > limit || redact(path) !== path ||
             protectedPaths.some(([other]) => pathsConflict(path, other))) throw new SnapshotError('unsafe_or_changed_tree')
       }
       deltas.set(key, files)
@@ -210,7 +210,7 @@ export async function compose(team: StaticTeam, result: Composition, store: Tick
 }
 
 export async function prepareBaseline(team: StaticTeam, task: StaticTask, store: TicketStore, manager: WorktreeManager,
-  stateDir: string, signal: AbortSignal) {
+  stateDir: string, signal: AbortSignal, limit = maxSnapshotBytes) {
   const result: Composition = { baseCommit: team.baseCommit ?? null, tasks: [], files: [], conflicts: [] }
   try {
     if (!task.dependsOn.length) {
@@ -221,11 +221,11 @@ export async function prepareBaseline(team: StaticTeam, task: StaticTask, store:
       if (!baseCommit) throw new SnapshotError('missing_base')
       return { baseCommit, upstream: [] }
     }
-    const combined = await compose(team, result, store, manager, signal, task)
+    const combined = await compose(team, result, store, manager, signal, task, limit)
     if (combined) {
       const { base, changes } = combined
       const baseCommit = await writeBaseline(team, result.baseCommit!, changes, stateDir, signal)
-      await verifyBase(team.repo, result.baseCommit!, base.entries, changes, baseCommit, signal)
+      await verifyBase(team.repo, result.baseCommit!, base.entries, changes, baseCommit, signal, limit)
       return { baseCommit, upstream: upstream(result.tasks) }
     }
   } catch (error) {

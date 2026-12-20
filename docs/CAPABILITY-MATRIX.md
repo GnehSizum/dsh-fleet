@@ -44,6 +44,7 @@
 | --- | --- | --- |
 | `evidence.maxPatchBytes` | `65536`（64 KiB） | `fleet_evidence` 返回的 `patch` 展示/截断阈值；超过即 `truncated: true`。完整补丁用 `fleet_evidence_file` 分页读取 |
 | `evidence.maxReadBytes` | `8388608`（8 MiB） | 单次只读取证的文件总量/补丁与 git 输出上限；超过则拒绝取证 |
+| `evidence.maxSnapshotBytes` | `134217728`（128 MiB） | 团队快照的基础树/合成文件总字节上限 |
 
 - 默认值与原硬编码一致，不改变既有行为；`maxPatchBytes` 实际按不超过 `maxReadBytes` 夹紧。
 - 提高 `maxReadBytes` 允许更大的只读取证窗口，但不会绕过 `truncated`、证据 digest、路径租约或独立验收。

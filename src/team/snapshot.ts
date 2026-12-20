@@ -97,7 +97,7 @@ function checkLink(path: string, links: Map<string, string>) {
   }
 }
 
-export async function baseEntries(repo: string, base: string, signal: AbortSignal) {
+export async function baseEntries(repo: string, base: string, signal: AbortSignal, limit = maxSnapshotBytes) {
   const listing = await readGit(repo, ['ls-tree', '--full-tree', '-rlz', oid.parse(base)], signal)
   const entries: Entries = new Map()
   const targets = new Map<string, string>()
@@ -115,7 +115,7 @@ export async function baseEntries(repo: string, base: string, signal: AbortSigna
     if (!match || (match[1] === '160000') !== (match[2] === 'commit')) throw new SnapshotError('unsupported_base_entry', path)
     const [, mode, , hash, length] = match
     const size = mode === '160000' ? 0 : Number(length)
-    if (!Number.isSafeInteger(size) || (bytes += size) > maxSnapshotBytes) throw new SnapshotError('base_size_limit')
+    if (!Number.isSafeInteger(size) || (bytes += size) > limit) throw new SnapshotError('base_size_limit')
     if (mode === '120000') targets.set(path, hash)
     entries.set(path, { mode, hash, size })
   }

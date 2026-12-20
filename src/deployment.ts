@@ -93,6 +93,7 @@ export const Config = Schema.object({
   evidence: Schema.object({
     maxPatchBytes: Schema.natural().min(1024).default(64 * 1024),
     maxReadBytes: Schema.natural().min(1024).default(8 * 1024 * 1024),
+    maxSnapshotBytes: Schema.natural().min(1024).default(128 * 1024 * 1024),
   }).default({}),
   budget: Schema.object({
     maxTicketTokens: Schema.natural().default(0),

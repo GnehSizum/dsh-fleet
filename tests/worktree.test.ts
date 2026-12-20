@@ -138,9 +138,9 @@ it('omits binary bodies, refuses links, sensitive paths and oversized files, and
 it('uses configurable evidence limits while defaulting to the existing 64 KiB / 8 MiB caps', async () => {
   const dir = await tempDir('worktree-evidence-limits')
   try {
-    expect(Config({ stateDir: dir }).evidence).toEqual({ maxPatchBytes: 64 * 1024, maxReadBytes: 8 * 1024 * 1024 })
+    expect(Config({ stateDir: dir }).evidence).toEqual({ maxPatchBytes: 64 * 1024, maxReadBytes: 8 * 1024 * 1024, maxSnapshotBytes: 128 * 1024 * 1024 })
     const config = Config({ stateDir: dir, evidence: { maxPatchBytes: 1024, maxReadBytes: 64 * 1024 } })
-    expect(config.evidence).toEqual({ maxPatchBytes: 1024, maxReadBytes: 64 * 1024 })
+    expect(config.evidence).toEqual({ maxPatchBytes: 1024, maxReadBytes: 64 * 1024, maxSnapshotBytes: 128 * 1024 * 1024 })
     const repo = await makeRepo(dir)
     const manager = new WorktreeManager(dir, 'HEAD', config.evidence)
     const tree = await manager.create({ repo, ticketId: 'limits', slug: 'limits' })

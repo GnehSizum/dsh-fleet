@@ -471,6 +471,20 @@ export class FleetRuntime {
     return ticket
   }
 
+  private activity(ticketId: string) {
+    try {
+      const events = this.traces.read(ticketId, 50)
+      const latest = events[0]
+      if (!latest) return {}
+      const tool = events.find(event => event.event === 'tool')
+      const doing = tool && (tool.status === 'in_progress' || tool.status === 'pending')
+        ? { doing: { name: tool.name ?? '', status: tool.status } } : {}
+      return { ...doing, ...(Date.now() - latest.at > 90_000 ? { stillAt: latest.at } : {}) }
+    } catch {
+      return {}
+    }
+  }
+
   status({ ticketId, includeRepos, ...query }: TicketQuery & { ticketId?: string; includeRepos?: true } = {}) {
     if (ticketId && query.initiatorSession !== undefined) this.operations.scopedTicket(ticketId, query.initiatorSession)
     const { items, total, running } = this.store.queryTickets(query, ticketId)
@@ -486,6 +500,7 @@ export class FleetRuntime {
         ...(fallbackFrom && { fallbackFrom, kindLabel: fallbackLabel(kind, fallbackFrom) }),
         ...ticketTimes({ state, createdAt, updatedAt }, { startedAt, finishedAt }),
         summary, model: runModel, effort: runEffort, usage, review,
+        ...(state === 'running' ? this.activity(id) : {}),
       })),
     }
   }
