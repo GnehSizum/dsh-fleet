@@ -966,7 +966,9 @@ button.fleet-session-badge {
 .fleet-sidebar-open:focus-visible, .fleet-sidebar-retry:focus-visible, .fleet-sidebar-ticket:focus-visible { outline: 2px solid var(--fleet-sidebar-accent); outline-offset: 2px; }
 .fleet-sidebar-tickets { display: grid; gap: 6px; padding: 0; list-style: none; }
 .fleet-sidebar-tickets li { min-inline-size: 0; }
-.fleet-sidebar-ticket { display: grid; gap: 2px; inline-size: 100%; min-inline-size: 0; padding: 8px; text-align: start; border: 1px solid var(--fleet-sidebar-line); border-radius: 8px; background: var(--fleet-sidebar-card); color: inherit; font: inherit; cursor: pointer; }
+.fleet-sidebar-ticket { display: grid; grid-template-columns: 18px minmax(0, 1fr); column-gap: 8px; align-items: start; inline-size: 100%; min-inline-size: 0; padding: 8px; text-align: start; border: 1px solid var(--fleet-sidebar-line); border-radius: 8px; background: var(--fleet-sidebar-card); color: inherit; font: inherit; cursor: pointer; }
+.fleet-sidebar-ticket-logo { inline-size: 18px; block-size: 18px; object-fit: contain; }
+.fleet-sidebar-ticket-copy { display: grid; gap: 2px; min-inline-size: 0; }
 .fleet-sidebar-ticket:hover { background: var(--fleet-sidebar-fill); }
 .fleet-sidebar-ticket-title { font-weight: 600; overflow-wrap: anywhere; }
 .fleet-sidebar-ticket-meta { color: var(--fleet-sidebar-muted); font-size: .75rem; }
