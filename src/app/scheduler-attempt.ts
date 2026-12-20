@@ -31,6 +31,7 @@ export function executionSession(job: Job, settings: AdapterDefaults, store: Tic
   let activeMonitor: IdleMonitor | undefined
   let lastProgressSummary: string | undefined
   let lastToolState = new Map<string, string | undefined>()
+  let lastToolNames = new Map<string, string>()
   const stop = () => {
     if (handle && !stopping) stopping = handle.cancel(signal.reason.message).catch(() => {
       if (job.confirmStop) job.stopFailed = true
@@ -64,6 +65,7 @@ export function executionSession(job: Job, settings: AdapterDefaults, store: Tic
     activeMonitor = monitor
     lastProgressSummary = undefined
     lastToolState = new Map()
+    lastToolNames = new Map()
     monitor?.start()
     try {
       handle = await launch()
@@ -142,6 +144,11 @@ export function executionSession(job: Job, settings: AdapterDefaults, store: Tic
       if (event.type === 'tool_call' || event.type === 'tool_call_update') {
         const key = event.type === 'tool_call' ? event.toolCall.toolCallId : event.toolCallId
         const status = event.status
+        if (event.type === 'tool_call') lastToolNames.set(key, event.toolCall.name ?? '')
+        if (/command|shell|bash|exec|terminal/i.test(lastToolNames.get(key) ?? '')) {
+          if (status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled') activeMonitor?.releaseIdle(key)
+          else activeMonitor?.holdIdle(key)
+        }
         if (!lastToolState.has(key) || lastToolState.get(key) !== status) {
           lastToolState.set(key, status)
           progressed = true

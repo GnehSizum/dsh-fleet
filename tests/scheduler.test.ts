@@ -1694,3 +1694,25 @@ it('keeps one settlement and one lease while a resumed run falls back to a fresh
   expect(store.listPathLeases()).toEqual([])
   expect(store.latestReportView(target.id)).toMatchObject({ generation: 3, report: { state: 'ready' } })
 })
+
+it('defers idle_timeout while a command tool is in progress and applies it after the tool settles', async () => {
+  vi.useFakeTimers()
+  const adapter = new FakeAdapter()
+  scheduler = scheduleIdle(adapter, 100)
+  try {
+    const job = scheduler.enqueue(ticket('idle-long-command'))
+    await vi.advanceTimersByTimeAsync(0)
+    adapter.events.get('idle-long-command')!({ type: 'tool_call', toolCall: { toolCallId: 'cmd', name: 'run_command' }, status: 'in_progress' })
+    await vi.advanceTimersByTimeAsync(250)
+    expect(adapter.pending.has('idle-long-command')).toBe(true)
+    adapter.events.get('idle-long-command')!({ type: 'tool_call_update', toolCallId: 'cmd', status: 'completed' })
+    await vi.advanceTimersByTimeAsync(99)
+    expect(adapter.pending.has('idle-long-command')).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    await expect(job).resolves.toMatchObject({ ok: false, error: { code: 'idle_timeout', category: 'timeout' } })
+  } finally {
+    await scheduler?.close()
+    scheduler = undefined
+    vi.useRealTimers()
+  }
+})

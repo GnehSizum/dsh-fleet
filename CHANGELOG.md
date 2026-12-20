@@ -6,6 +6,7 @@
 
 ### Added
 
+- P1/E1：命令类工具（run_command / command_execution / bash 等）`in_progress` 期间 IdleMonitor 不再按 idleTimeout 中止，到点只延期倒计时；工具 completed/failed 后按正常 idleTimeout 计时，maxDurationMs 硬止损不变。未覆盖 read_file 等快工具。
 - P1/E1：新增 `config.evidence.maxPatchBytes` / `maxReadBytes`（默认 64KiB / 8MiB 不变），把取证上限透传到 readPatch / git 输出 / 文件读取；`maxPatchBytes` 不超过 `maxReadBytes`。CAPABILITY-MATRIX 增加配置说明。
 - P1/E1：新增 `fleet_evidence_file` 只读工具。不传 path 返回文件清单/行数；传 path+offset/limit 按行分页读取该文件完整 patch，绑定 evidenceDigest，`expectedEvidenceDigest` 漂移返回 409 `evidence_stale`；不运行宿主命令或模型、不记 evidence 成本。同步新增 `docs/CAPABILITY-MATRIX.md` 并补齐 P0 的能力/隔离矩阵。
 - P0 实验 A：`teamReport` 增加逐票 `nextResponsible` 与 `agyIsolationConfirmed`；团队详情展示等待原因、依赖状态、最近运行、证据摘要/等级、逐票证据缺口。Agy 隔离回执改为按 ticketId+runId 精确查询（不再依赖 1000 条 audit 窗口）。

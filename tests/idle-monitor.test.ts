@@ -64,3 +64,19 @@ it('resets on real file fingerprint changes and ignores unchanged fingerprints',
   await vi.advanceTimersByTimeAsync(60)
   expect(events).toContain('idle')
 })
+
+it('defers idle while a held command is in progress and fires after release', async () => {
+  vi.useFakeTimers()
+  const events: string[] = []
+  const monitor = new IdleMonitor({ idleTimeoutMs: 100, onIdle: () => events.push('idle') })
+  monitor.start()
+  await vi.advanceTimersByTimeAsync(40)
+  monitor.holdIdle('command-1')
+  await vi.advanceTimersByTimeAsync(300)
+  expect(events).not.toContain('idle')
+  monitor.releaseIdle('command-1')
+  await vi.advanceTimersByTimeAsync(59)
+  expect(events).not.toContain('idle')
+  await vi.advanceTimersByTimeAsync(1)
+  expect(events).toContain('idle')
+})

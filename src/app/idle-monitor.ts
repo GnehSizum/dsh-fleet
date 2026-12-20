@@ -19,6 +19,7 @@ export class IdleMonitor {
   private lastProgressAt = 0
   private warned = false
   private lastFingerprint: string | null | undefined
+  private readonly activeTools = new Set<string>()
   private readonly pollMs: number
   private readonly now: () => number
 
@@ -41,6 +42,7 @@ export class IdleMonitor {
     this.lastProgressAt = this.now()
     this.warned = false
     this.lastFingerprint = undefined
+    this.activeTools.clear()
     this.schedule()
     if (this.options.fingerprint) {
       void this.checkFingerprint()
@@ -54,6 +56,11 @@ export class IdleMonitor {
     this.warned = false
     this.schedule()
   }
+
+  /** A command-class tool is still in progress; defer idle timeout without counting ordinary output as progress. */
+  holdIdle(key: string): void { this.activeTools.add(key) }
+
+  releaseIdle(key: string): void { this.activeTools.delete(key) }
 
   stop(): void {
     this.active = false
@@ -77,6 +84,11 @@ export class IdleMonitor {
     const remaining = Math.max(1, this.options.idleTimeoutMs - elapsed)
     this.timer = setTimeout(() => {
       if (!this.active) return
+      if (this.activeTools.size > 0) {
+        this.lastProgressAt = this.now()
+        this.schedule()
+        return
+      }
       this.stop()
       this.options.onIdle()
     }, remaining)
