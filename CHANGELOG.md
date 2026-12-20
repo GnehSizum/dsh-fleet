@@ -14,6 +14,7 @@
 - 新增全局默认模型/推理强度设置（派工台设置页，默认展开）和会话级默认模型覆盖（右侧栏，默认收起、默认继承全局）；解析优先级：ticket → session → 全局 → 部署配置。
 - 模型默认值的模型输入加入动态选择列表：恢复 model catalog（Codex `debug models`、Agy `models`、DSH `listModels`），经 `/fleet/api/model-options` 提供 datalist 候选，并保留自定义输入。
 - 模型选择列表 UI 优化：以自定义 portal 下拉替代原生 datalist，支持输入过滤、模型名称/ID、数量提示、选中勾、键盘上下/Enter/Esc 与点击外关闭；菜单不再被窄栏裁剪。
+- 修复模型菜单在滚动滚轮或点击滚动条时被关闭：移除 scroll 时关闭菜单的监听，改用 onBlur/点击外部关闭。
 - M6-B M6-Pilot 新增宿主批次批准脚本 `scripts/approve-m6-pilot.mjs` 与严格 `--approval` 校验：绑定冻结协议/subject/预算/组顺序/模型/输出路径，拒绝过期、篡改、权限错误、输出不匹配与批次重放；`--preflight`/`--report` 禁止 approval；离线宿主预检通过，真实模型执行仍需宿主签字。
 - M6-B 新增独立 `evals/m6/` **M6-Pilot** 冻结协议（subject `bc1240ff…`、batchId `M6-pilot-v1`、protocolHash `28c7c66d…`、整批 4,800,000 token / 3 小时）、离线预检（`modelCalls: 0`、`hostApproval: pending`）与运行器骨架；轻量审批首步、只读 `node_modules` 依赖层、三组流程/预算/缺测/审计均有离线覆盖；真实入口仍拒绝，待宿主单独授权。
 - M6-B 讨论室新增受控只读 Codex/DS 适配器：显式 `--enable --adapter codex|ds` 才启用，Codex 强制只读并禁用子代理与两代 multi-agent；DS 仅接受已审阅 stock headless 预设摘要、隔离 DSH_HOME 并强制 read-only/never；Agy 保持禁用；离线假进程测试通过，未调用真实模型。

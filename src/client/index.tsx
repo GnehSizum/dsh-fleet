@@ -1762,14 +1762,12 @@ function ModelField({ t, value, options, placeholder, disabled, onChange }: {
     function onPointerDown(event: PointerEvent) {
       if (!pickerRef.current?.contains(event.target as Node) && !menuRef.current?.contains(event.target as Node)) setOpen(false)
     }
-    function onViewportChange() { setOpen(false) }
+    function onResize() { setOpen(false) }
     document.addEventListener('pointerdown', onPointerDown)
-    window.addEventListener('resize', onViewportChange)
-    window.addEventListener('scroll', onViewportChange, true)
+    window.addEventListener('resize', onResize)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
-      window.removeEventListener('resize', onViewportChange)
-      window.removeEventListener('scroll', onViewportChange, true)
+      window.removeEventListener('resize', onResize)
     }
   }, [open])
 
@@ -1796,6 +1794,10 @@ function ModelField({ t, value, options, placeholder, disabled, onChange }: {
     <input ref={inputRef} value={value} disabled={disabled} autoComplete="off" placeholder={placeholder}
       role="combobox" aria-label={t('model')} aria-expanded={open} aria-controls={listboxId} aria-autocomplete="list" aria-haspopup="listbox"
       onFocus={() => { if (!open) openMenu(true) }}
+      onBlur={(event) => {
+        const next = event.relatedTarget as Node | null
+        if (!next || (!pickerRef.current?.contains(next) && !menuRef.current?.contains(next))) setOpen(false)
+      }}
       onClick={() => { if (!open) openMenu(true) }}
       onChange={(event) => { onChange(event.currentTarget.value); setQuery(event.currentTarget.value); setActive(0); setOpen(true) }}
       onKeyDown={onKeyDown} />
