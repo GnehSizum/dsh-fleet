@@ -20,6 +20,7 @@ const planSchema = z.strictObject({
 export const reportSchema = z.object({
   state: z.enum(['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']),
   summary: z.string().max(400),
+  body: z.string().optional(),
   plan: planSchema.optional(),
   artifacts: z.array(z.object({
     path: z.string(), kind: z.enum(['diff', 'file', 'log']),
@@ -41,6 +42,7 @@ const structuredQuestionSchema = z.strictObject({ text: z.string(), options: z.a
 export const codexReportSchema = z.toJSONSchema(z.strictObject({
   state: z.enum(['ready', 'waiting', 'blocked', 'failed', 'dropped']),
   summary: reportSchema.shape.summary,
+  body: z.string().nullable().optional(),
   tests: z.array(z.strictObject(testSchema.shape)).nullable(),
   question: structuredQuestionSchema,
   next: z.string().nullable(),
@@ -49,6 +51,7 @@ export const codexReportSchema = z.toJSONSchema(z.strictObject({
 export const codexPlanReport = z.strictObject({
   state: z.enum(['ready', 'blocked', 'failed']),
   summary: reportSchema.shape.summary,
+  body: z.string().nullable().optional(),
   plan: planSchema,
   question: structuredQuestionSchema,
   next: z.string().nullable(),

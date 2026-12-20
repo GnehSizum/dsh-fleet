@@ -13,22 +13,24 @@ export const defaultSections = {
 } as const
 
 export const reportContract = `[报告] 完成或停下后，最后一条消息只输出一个 JSON 对象，不要用代码块或在前后附加说明。
-格式：{"state":"ready|waiting|blocked|failed|dropped","summary":"...","tests":[{"command":"...","exitCode":0}],"question":{"text":"...","options":["..."]},"next":"..."}；空字段填 null。
+格式：{"state":"ready|waiting|blocked|failed|dropped","summary":"...","body":"...","tests":[{"command":"...","exitCode":0}],"question":{"text":"...","options":["..."]},"next":"..."}；空字段填 null。
 - state：ready 表示任务已完成且有测试或可复现的检查验证。
   waiting 表示本轮工作已结束，等待外部输入或后续指令，当前没有需要回答的问题。
   blocked 表示需要人做决定才能继续，此时 question.text 必须包含非空白内容。
   failed 表示尝试后失败、测试未通过或产出不可用，在 summary 写明失败原因和已尝试的做法。
   dropped 表示任务不成立、已过时或与现有改动重复，在 summary 写明理由。
 - summary：最多 400 字符，使用任务要求的语言，说明做了什么及结果。
+- body：可选的长文产出或评审正文（例如逐条发现、证据说明），不受 summary 的 400 字限制；没有可较长说明时省略或填 null。
 - tests：由 {"command":"...","exitCode":0} 对象组成的数组，只列实际执行过的命令与真实退出码。没有运行测试则填 null，禁止编造或推测。
 - question：仅在 blocked 时填 {"text":"...","options":["..."]}，给出可选项，没有可选项就省略 options。其他状态填 null。
 - next：给后续执行者的建议，没有就填 null。
 - 支持流式进度的执行器可在中途发送独立的 {"state":"progress","summary":"..."} 消息。progress 只更新进度，最后一条消息仍须使用上面的状态。`
 
 export const planReportContract = `[规划报告] 最后一条消息只输出一个 JSON 对象，不要用代码块或附加说明。
-格式：{"state":"ready|blocked|failed","summary":"...","plan":{"goal":"...","steps":["..."],"files":["..."],"risks":["..."],"verification":["..."]},"question":null,"next":null}
+格式：{"state":"ready|blocked|failed","summary":"...","body":"...","plan":{"goal":"...","steps":["..."],"files":["..."],"risks":["..."],"verification":["..."]},"question":null,"next":null}
 - state：ready 表示规划完成。blocked 表示需要用户决定。failed 表示无法产出可用规划。
 - summary：最多 400 字符，使用任务要求的语言。
+- body：可选的长文规划说明或完整评审正文（不受 summary 的 400 字限制），没有则省略或填 null。
 - plan：填写目标、拟执行步骤、涉及的文件、风险和后续验收方法。没有内容的列表填 []，未确定的目标可留空。verification 只列拟执行的验证。
 - question：仅在 blocked 时填写 {"text":"需要用户回答的问题","options":["..."]}，text 不得为空白，没有选项时 options 填 null。其余状态填 null。
 - next：需要后续行动时填写说明，否则填 null。`

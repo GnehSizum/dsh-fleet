@@ -49,7 +49,7 @@ export function parseReport(text: string, mode: TicketMode = 'implement'): Repor
 function validateReport(value: unknown): Report | undefined {
   if (value && typeof value === 'object') {
     const report = value as Record<string, unknown>
-    for (const key of ['tests', 'question', 'next']) {
+    for (const key of ['tests', 'question', 'next', 'body']) {
       if (report[key] === null) delete report[key]
     }
     const { question } = report

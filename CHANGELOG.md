@@ -6,6 +6,7 @@
 
 ### Added
 
+- P1/E1：报告新增可选 `body` 长文字段（不受 `summary` 400 字限制），prompt 的 implement/plan 合约与 Codex JSON schema 同步开放，`parseReport` 仍清洗 null；`fleet_collect` 返回完整 report（含 body）。
 - P1/E1：命令类工具（run_command / command_execution / bash 等）`in_progress` 期间 IdleMonitor 不再按 idleTimeout 中止，到点只延期倒计时；工具 completed/failed 后按正常 idleTimeout 计时，maxDurationMs 硬止损不变。未覆盖 read_file 等快工具。
 - P1/E1：新增 `config.evidence.maxPatchBytes` / `maxReadBytes`（默认 64KiB / 8MiB 不变），把取证上限透传到 readPatch / git 输出 / 文件读取；`maxPatchBytes` 不超过 `maxReadBytes`。CAPABILITY-MATRIX 增加配置说明。
 - P1/E1：新增 `fleet_evidence_file` 只读工具。不传 path 返回文件清单/行数；传 path+offset/limit 按行分页读取该文件完整 patch，绑定 evidenceDigest，`expectedEvidenceDigest` 漂移返回 409 `evidence_stale`；不运行宿主命令或模型、不记 evidence 成本。同步新增 `docs/CAPABILITY-MATRIX.md` 并补齐 P0 的能力/隔离矩阵。
