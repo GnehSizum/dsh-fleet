@@ -6,6 +6,7 @@
 
 ### Added
 
+- 恢复左侧栏下方的执行器额度/余额 footer：重新接入 `sidebar.footer.action`，恢复 `/fleet/api/quota` 与 Codex/Agy/DeepSeek 的额度探测服务。
 - M6-B M6-Pilot 新增宿主批次批准脚本 `scripts/approve-m6-pilot.mjs` 与严格 `--approval` 校验：绑定冻结协议/subject/预算/组顺序/模型/输出路径，拒绝过期、篡改、权限错误、输出不匹配与批次重放；`--preflight`/`--report` 禁止 approval；离线宿主预检通过，真实模型执行仍需宿主签字。
 - M6-B 新增独立 `evals/m6/` **M6-Pilot** 冻结协议（subject `bc1240ff…`、batchId `M6-pilot-v1`、protocolHash `28c7c66d…`、整批 4,800,000 token / 3 小时）、离线预检（`modelCalls: 0`、`hostApproval: pending`）与运行器骨架；轻量审批首步、只读 `node_modules` 依赖层、三组流程/预算/缺测/审计均有离线覆盖；真实入口仍拒绝，待宿主单独授权。
 - M6-B 讨论室新增受控只读 Codex/DS 适配器：显式 `--enable --adapter codex|ds` 才启用，Codex 强制只读并禁用子代理与两代 multi-agent；DS 仅接受已审阅 stock headless 预设摘要、隔离 DSH_HOME 并强制 read-only/never；Agy 保持禁用；离线假进程测试通过，未调用真实模型。

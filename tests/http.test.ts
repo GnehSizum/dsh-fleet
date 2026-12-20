@@ -44,6 +44,7 @@ function fixture(server = endpoint) {
     markBatchRead: vi.fn<FleetRuntime['markBatchRead']>(),
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
     health: vi.fn<Parameters<typeof fleetRoute>[1]['health']>(),
+    quota: vi.fn<Parameters<typeof fleetRoute>[1]['quota']>() as unknown as FleetRuntime['quota'],
   }
   const route = fleetRoute(server, fleet)
   return {
@@ -121,7 +122,7 @@ it('serves degraded health only to authorized GET requests without waiting on he
 })
 
 it.each([
-  'quota', 'quota?source=codex', 'models', 'session/models?session=root', 'session/models/reset?session=root',
+  'models', 'session/models?session=root', 'session/models/reset?session=root',
   'prompt', 'prompt/reset', 'judge', 'judge/reset',
 ])('retires GET and POST /fleet/api/%s behind the existing origin guard', async path => {
   const { call } = fixture()
@@ -734,4 +735,24 @@ it('resolves legacy denied runs and dispatches without indexed attempts', async 
   } finally {
     store.close()
   }
+})
+
+it('serves the restored quota endpoint and validates source and method', async () => {
+  const { fleet, call } = fixture()
+  const quota = { codex: {}, agy: {}, ds: {} }
+  expect((await call('/fleet/api/quota', { headers: { host: headers.host } })).status).toBe(403)
+  const quotaMock = fleet.quota as unknown as ReturnType<typeof vi.fn>
+  quotaMock.mockResolvedValue(quota)
+  const result = await call('/fleet/api/quota?source=ds')
+  expect(result.status).toBe(200)
+  expect(result.payload).toEqual(quota)
+  expect(fleet.quota).toHaveBeenCalledWith(false, 'ds')
+
+  quotaMock.mockClear()
+  expect((await call('/fleet/api/quota', { method: 'POST' })).status).toBe(200)
+  expect(fleet.quota).toHaveBeenCalledWith(true)
+
+  quotaMock.mockClear()
+  expect((await call('/fleet/api/quota?source=invalid')).status).toBe(400)
+  expect(fleet.quota).not.toHaveBeenCalled()
 })

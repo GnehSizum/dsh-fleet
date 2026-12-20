@@ -10,7 +10,9 @@ import type { ReviewSummary } from '../app/review.ts'
 import type { FleetHealth } from '../app/health.ts'
 import type { ExecutionConfig } from '../app/model-settings.ts'
 import type { AnswerRequest, AppendInputRequest, RetryRequest } from '../app/requests.ts'
+import type { FleetQuota } from '../app/quota-probe.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
+import { QuotaFooter, quotaEn, quotaZh } from './quota.tsx'
 import type { TraceEvent } from '../app/trace.ts'
 import { executorKinds, maxInputLength, type AgentKind } from '../contracts.ts'
 import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
@@ -35,6 +37,7 @@ const healthApi = '/fleet/api/health'
 
 const zh = {
   ...statusZh,
+  ...quotaZh,
   teams: '团队', teamId: '团队 ID', noTeams: '暂无团队', teamError: '团队信息暂不可用', teamBudget: '已知用量 / 预算上限',
   teamUnlimited: '未设 token 上限', teamMetering: '计量观测（不影响验收）',
   teamFrozen: '冻结', teamIntegration: '集成', teamProduction: '生产验收', teamCancel: '取消团队', teamConfirm: '确认取消团队',
@@ -140,6 +143,7 @@ const zh = {
 }
 const en: Record<keyof typeof zh, string> = {
   ...statusEn,
+  ...quotaEn,
   teams: 'Teams', teamId: 'Team ID', noTeams: 'No teams', teamError: 'Team information unavailable', teamBudget: 'Known usage / budget',
   teamUnlimited: 'No token limit', teamMetering: 'Metering (informational only)',
   teamFrozen: 'Frozen', teamIntegration: 'Integration', teamProduction: 'Production acceptance', teamCancel: 'Cancel team',
@@ -338,6 +342,39 @@ function usePolling<T>(path: string | undefined, revision: number, intervalMs = 
 
   const current = result?.path === path ? result : undefined
   return { data: current?.data, error: current?.error ?? false, refresh, replaceData }
+}
+
+function useQuotaPolling() {
+  const [result, setResult] = useState<{ data?: FleetQuota; error: boolean }>({ error: false })
+  const pending = useRef<AbortController | undefined>(undefined)
+  const refresh = useCallback(async (method: 'GET' | 'POST' = 'GET') => {
+    if (document.visibilityState !== 'visible') return
+    pending.current?.abort()
+    const controller = new AbortController()
+    pending.current = controller
+    try {
+      const data = await request<FleetQuota>('/fleet/api/quota', controller.signal, method)
+      if (!controller.signal.aborted) setResult({ data, error: false })
+    } catch {
+      if (!controller.signal.aborted) setResult(previous => ({ data: previous.data, error: true }))
+    } finally {
+      if (pending.current === controller) pending.current = undefined
+    }
+  }, [])
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | undefined
+    function stop() { clearInterval(timer); pending.current?.abort() }
+    function update() {
+      stop()
+      if (document.visibilityState !== 'visible') return
+      void refresh()
+      timer = setInterval(() => { if (!pending.current) void refresh() }, 60_000)
+    }
+    update()
+    document.addEventListener('visibilitychange', update)
+    return () => { stop(); document.removeEventListener('visibilitychange', update) }
+  }, [refresh])
+  return { ...result, refresh }
 }
 
 const stateTones: Record<TicketState, string> = {
@@ -1649,6 +1686,12 @@ export function apply(ctx: Context): void {
       useLayoutEffect(() => { nextSession = undefined }, [])
       return <Panel t={t} initialSession={nextSession} />
     }))
+  ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+    name: 'sidebar.footer.action', id: 'fleet-quota', locale: ns,
+  }, function SidebarQuota({ wide, t }) {
+    const quota = useQuotaPolling()
+    return <QuotaFooter wide={wide} t={t} data={quota.data} error={quota.error} refresh={() => quota.refresh('POST')} />
+  }))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: panelId, order: 20, label: () => t('panel'), locale: ns,
   }, FleetIcon))

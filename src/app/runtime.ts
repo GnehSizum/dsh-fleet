@@ -26,6 +26,7 @@ import { fleetRoute } from './http.ts'
 import { Judge, judgeRevision, type ToolJudge } from './judge.ts'
 import { modelIdentity } from './model-identity.ts'
 import { resolveExecutionConfig, ticketOverrides, type ModelDefaults } from './model-settings.ts'
+import { createQuotaService } from './quota-probe.ts'
 import type { HostQuota } from './quota.ts'
 import { redact } from './redact.ts'
 import type { AnswerRequest, AppendInputRequest, RetryRequest } from './requests.ts'
@@ -54,6 +55,7 @@ function ticketTimes({ state, createdAt, updatedAt }: Pick<Ticket, 'state' | 'cr
 }
 
 export class FleetRuntime {
+  readonly quota = createQuotaService()
   readonly teams?: Foreman
   private recovery?: Promise<void>
   private readonly store: TicketStore

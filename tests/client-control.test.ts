@@ -31,13 +31,13 @@ it('registers one panel, its sidebar entry and a session shortcut without host t
       layout: { selectPanel },
     } as unknown as Context)
     expect(inject).toEqual(['slots', 'locale', 'layout'])
-    expect([...slots.keys()].sort()).toEqual(['conversation.session.header.utilities', 'main', 'sidebar.panellist'])
+    expect([...slots.keys()].sort()).toEqual(['conversation.session.header.utilities', 'main', 'sidebar.footer.action', 'sidebar.panellist'])
     const badge = slots.get('conversation.session.header.utilities')!.inject!('one')
     expect(badge.sessionId).toBe('one')
     badge.openPanel()
     expect(selectPanel).toHaveBeenCalledWith('dsh-fleet')
     expect(style.textContent).toBe(panelStyles)
-    expect(panelStyles).not.toMatch(/data-conversation|fleet-(cluster|quota|combo|session-models)/)
+    expect(panelStyles).not.toMatch(/data-conversation|fleet-(cluster|combo|session-models)/)
   } finally {
     cleanup.forEach(dispose => dispose())
     vi.unstubAllGlobals()

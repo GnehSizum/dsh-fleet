@@ -9,7 +9,7 @@ import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBod
 import type { FleetRuntime } from './runtime.ts'
 
 type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
-  'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams'>
+  'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const teamCancelBody = z.strictObject({ reason: trimmedText.optional() })
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
@@ -112,6 +112,15 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           json(res, result.status, result)
         } else if (req.method === 'GET' && pathname === '/fleet/api/health') {
           json(res, 200, await fleet.health())
+        } else if ((req.method === 'GET' || req.method === 'POST') && pathname === '/fleet/api/quota') {
+          const sources = url.searchParams.getAll('source')
+          const source = sources.length === 0 ? undefined : executorKind.safeParse(sources[0])
+          if (sources.length > 1 || (source && !source.success)) {
+            json(res, 400, { error: 'Invalid quota source' })
+            return
+          }
+          const force = req.method === 'POST'
+          json(res, 200, source ? await fleet.quota(force, source.data) : await fleet.quota(force))
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {
           json(res, 200, fleet.control())
         } else if (req.method === 'POST' && pathname === '/fleet/api/control') {
