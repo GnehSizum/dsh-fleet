@@ -14,6 +14,7 @@
 - 新增全局默认模型/推理强度设置（派工台设置页，默认展开）和会话级默认模型覆盖（右侧栏，默认收起、默认继承全局）；解析优先级：ticket → session → 全局 → 部署配置。
 - 新增可选的「推荐模式」：每个 agent 可在全局或会话级勾选推荐模式，不固定模型/effort；`fleet_delegate` 会要求主 agent 根据任务显式选择模型（及 Codex/DeepSeek effort）后重试，并返回候选目录。原具体模型/effort 选择完整保留。
 - 修复热重载后派工台白屏：旧 `ModelDefaultsView` 数据可能缺少新字段 `recommended`，UI 改为可选访问，避免 TypeError 卸载整棵主区。
+- 修复点击推荐模式复选框白屏：React 延迟执行 state updater 时 `event.currentTarget` 已为 null；改为在事件处理当下先读取 `checked`，effort select 同样先读取 value。
 - 模型默认值的模型输入加入动态选择列表：恢复 model catalog（Codex `debug models`、Agy `models`、DSH `listModels`），经 `/fleet/api/model-options` 提供 datalist 候选，并保留自定义输入。
 - 模型选择列表 UI 优化：以自定义 portal 下拉替代原生 datalist，支持输入过滤、模型名称/ID、数量提示、选中勾、键盘上下/Enter/Esc 与点击外关闭；菜单不再被窄栏裁剪。
 - 修复模型菜单在滚动滚轮或点击滚动条时被关闭：移除 scroll 时关闭菜单的监听，改用 onBlur/点击外部关闭。

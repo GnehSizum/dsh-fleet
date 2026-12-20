@@ -1862,7 +1862,7 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
         <legend><img className="fleet-model-group-logo" src={agentLogos[kind].src} alt="" aria-hidden="true" />{agentLogos[kind].name}</legend>
         <label className="fleet-model-recommended">
           <input type="checkbox" checked={draft[kind].recommended} disabled={saving}
-            onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], recommended: event.currentTarget.checked } }))} />
+            onChange={(event) => { const recommended = event.currentTarget.checked; setDraft(current => ({ ...current, [kind]: { ...current[kind], recommended } })) }} />
           {t('recommendedMode')}
         </label>
         {draft[kind].recommended
@@ -1876,7 +1876,7 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
               {kind === 'agy'
                 ? <p className="fleet-muted fleet-model-note">{t('agyEffortModelOnly')}</p>
                 : <label className="fleet-field">{t('effort')}
-                    <select value={draft[kind].effort} onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], effort: event.currentTarget.value } }))}>
+                    <select value={draft[kind].effort} onChange={(event) => { const effort = event.currentTarget.value; setDraft(current => ({ ...current, [kind]: { ...current[kind], effort } })) }}>
                       <option value="">{t(sessionId === undefined ? 'inheritDeployment' : 'inheritGlobal')}{' · ' + effortPlaceholder(data, kind, t, sessionId !== undefined && data.recommended?.[kind] === true)}</option>
                       {reasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
                     </select>
