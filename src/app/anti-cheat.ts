@@ -25,8 +25,19 @@ const cases = /(?<![.$\w])[xf]?(?:it|test|describe)\b(?:\s*\.\s*\w+)*\s*\(/g
 const assertion = /\b(?:expect(?:\.soft)?|assert(?:\.\w+)*)\s*\(/g
 // Preserve offsets for line numbers. Examples in strings/comments are not executable calls.
 const literals = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`/g
+// Lightweight skip/focus markers for Python, Go and Rust test files.
+const pySkip = /@\s*(?:pytest\s*\.\s*mark\s*\.\s*(?:skip(?:if)?|xfail)|unittest\s*\.\s*skip(?:If)?)\b|(?<!\.)\b(?:pytest\s*\.\s*skip|self\s*\.\s*skipTest)\s*\(/g
+const goSkip = /\bt\s*\.\s*Skip(?:Now|f)?\s*\(/g
+const rustIgnore = /#\s*\[\s*ignore(?:\s*=\s*[^\]\n]*)?\s*\]/g
+type TestLanguage = 'js' | 'py' | 'go' | 'rs'
+function testLanguage(file: string): TestLanguage {
+  if (/\.py$/i.test(file)) return 'py'
+  if (/\.go$/i.test(file)) return 'go'
+  if (/\.rs$/i.test(file)) return 'rs'
+  return 'js'
+}
 
-function inspect(text: string, test: boolean) {
+function inspect(text: string, test: boolean, language: TestLanguage = 'js') {
   const markers = new Map<string, { rule: string; token: string; count: number; offset: number }>()
   const assertions = new Map<string, number>()
   function mark(rule: string, token: string, offset: number, key = token) {
@@ -34,7 +45,7 @@ function inspect(text: string, test: boolean) {
     const prior = markers.get(id)
     markers.set(id, { rule, token, offset, count: (prior?.count ?? 0) + 1 })
   }
-  const code = text.replace(literals, (part, start: number) => {
+  let code = text.replace(literals, (part, start: number) => {
     if (part.startsWith('/')) {
       for (const match of part.matchAll(suppression)) {
         mark('suppression', match[0], start + match.index, part.slice(match.index, match.index + 120).trim())
@@ -42,15 +53,20 @@ function inspect(text: string, test: boolean) {
     }
     return part.replace(/[^\n]+/g, line => ' '.repeat(line.length))
   })
+  if (language === 'py') code = code.replace(/#[^\n]*/g, part => ' '.repeat(part.length))
   let caseCount = 0
   let assertionCount = 0
   if (test) {
-    for (const pattern of [focus, todo]) {
+    if (language === 'js') for (const pattern of [focus, todo]) {
       for (const match of code.matchAll(pattern)) {
         const token = match[0].replace(/\s/g, '')
         const title = /^\s*\(\s*(['"`])([^'"`\n]*)\1/.exec(text.slice(match.index + match[0].length))
         mark(pattern === focus ? 'test_focus_or_skip' : 'test_todo', token, match.index, token + ':' + (title?.[2] ?? ''))
       }
+    }
+    if (language !== 'js') {
+      const pattern = language === 'py' ? pySkip : language === 'go' ? goSkip : rustIgnore
+      for (const match of code.matchAll(pattern)) mark('test_focus_or_skip', match[0].replace(/\s/g, ''), match.index)
     }
     for (const _ of code.matchAll(cases)) caseCount++
     let end = -1
@@ -110,8 +126,9 @@ export function scanAntiCheat(changes: FileChange[]): {
     const { file, after } = change
     const before = paired.get(change) ?? change.before
     if (after === undefined || before === after || !scanSource.test(file)) continue
-    const old = inspect(before ?? '', testPath.test(file))
-    const current = inspect(after, testPath.test(file))
+    const language = testLanguage(file)
+    const old = inspect(before ?? '', testPath.test(file), language)
+    const current = inspect(after, testPath.test(file), language)
     for (const [key, marker] of current.markers) {
       if (marker.count <= (old.markers.get(key)?.count ?? 0)) continue
       // Only expose the matched token, never surrounding source or test names.

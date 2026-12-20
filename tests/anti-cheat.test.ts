@@ -103,3 +103,29 @@ it('compares the final tree to baseCommit independently of the layered, truncate
     await rm(dir, { recursive: true, force: true })
   }
 }, 30_000)
+
+it.each(['@pytest.mark.skip(reason=1)', '@pytest.mark.skipif(True, reason=1)', '@pytest.mark.xfail', '@unittest.skip("x")', 'pytest.skip("x")', 'self.skipTest("x")'])(
+  'blocks new Python skip directives: %s', call => {
+    const file = 'tests/test_math.py'
+    const before = 'def test_ok():\n    assert True\n'
+    const result = scanAntiCheat([{ file, before, after: before + call + '\nprivate-marker\n' }])
+    expect(result).toMatchObject({ status: 'blocked', findings: [{ rule: 'test_focus_or_skip', severity: 'high', file }] })
+    expect(result.findings[0]!.excerpt!.length).toBeLessThanOrEqual(120)
+    expect(JSON.stringify(result)).not.toContain('private-marker')
+  })
+
+it.each(['t.Skip("x")', 't.Skipf("x")', 't.SkipNow()'])('blocks new Go skip calls: %s', call => {
+  expect(scanAntiCheat([{ file: 'math_test.go', before: 'func TestOk(t *testing.T) {}\n', after: call + '\n' }]))
+    .toMatchObject({ status: 'blocked', findings: [{ rule: 'test_focus_or_skip', severity: 'high' }] })
+})
+
+it.each(['#[ignore]', '#[ignore = "slow"]'])('blocks new Rust ignore attributes: %s', call => {
+  expect(scanAntiCheat([{ file: 'tests/it.rs', before: '#[test]\nfn ok() {}\n', after: call + '\n' }]))
+    .toMatchObject({ status: 'blocked', findings: [{ rule: 'test_focus_or_skip', severity: 'high' }] })
+})
+
+it('ignores Python comment examples and skip directives outside test files', () => {
+  const before = 'def test_ok():\n    pass\n'
+  expect(scanAntiCheat([{ file: 'tests/test_math.py', before, after: before + '  # @pytest.mark.skip\n' }]).status).toBe('passed')
+  expect(scanAntiCheat([{ file: 'src/math.py', after: '@pytest.mark.skip\n' }]).status).toBe('passed')
+})

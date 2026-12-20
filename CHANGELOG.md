@@ -6,6 +6,7 @@
 
 ### Added
 
+- P1/E1：轻量多语言反作弊 — Python（pytest.mark.skip/skipif/xfail、unittest.skip、pytest.skip、self.skipTest）、Go（t.Skip/Skipf/SkipNow）、Rust（#[ignore] / #[ignore = "..."]）新增 skip/ignore 检测；仅对测试路径生效，token-only excerpt；JS focus/todo 规则继续仅对 JS 类语言启用。
 - P1/E1：报告新增可选 `body` 长文字段（不受 `summary` 400 字限制），prompt 的 implement/plan 合约与 Codex JSON schema 同步开放，`parseReport` 仍清洗 null；`fleet_collect` 返回完整 report（含 body）。
 - P1/E1：命令类工具（run_command / command_execution / bash 等）`in_progress` 期间 IdleMonitor 不再按 idleTimeout 中止，到点只延期倒计时；工具 completed/failed 后按正常 idleTimeout 计时，maxDurationMs 硬止损不变。未覆盖 read_file 等快工具。
 - P1/E1：新增 `config.evidence.maxPatchBytes` / `maxReadBytes`（默认 64KiB / 8MiB 不变），把取证上限透传到 readPatch / git 输出 / 文件读取；`maxPatchBytes` 不超过 `maxReadBytes`。CAPABILITY-MATRIX 增加配置说明。
