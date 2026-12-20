@@ -920,7 +920,7 @@ button.fleet-session-badge {
 /* Right-sidebar dispatch view: the default right pane is narrow, so this layout
    is single-column/wrapping first and uses container queries rather than the
    full Fleet panel breakpoints. */
-.fleet-sidebar-shell { container-type: inline-size; min-inline-size: 0; max-inline-size: 100%; }
+.fleet-sidebar-shell { display: flex; flex: 1 1 auto; flex-direction: column; container-type: inline-size; min-inline-size: 0; min-block-size: 0; block-size: 100%; max-inline-size: 100%; }
 .fleet-sidebar-dispatch {
   --fleet-sidebar-text: light-dark(#1f2328, #f2f3f5);
   --fleet-sidebar-muted: light-dark(#585f6b, #b0b6bf);
@@ -936,8 +936,15 @@ button.fleet-session-badge {
   flex-direction: column;
   gap: 10px;
   min-inline-size: 0;
+  min-block-size: 0;
   block-size: 100%;
   padding: 12px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--fleet-sidebar-muted) 55%, transparent) transparent;
   color: var(--fleet-sidebar-text);
   font: inherit;
   font-size: .8125rem;
@@ -945,7 +952,10 @@ button.fleet-session-badge {
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
+.fleet-sidebar-dispatch > * { flex: 0 0 auto; }
 .fleet-sidebar-dispatch, .fleet-sidebar-dispatch * { box-sizing: border-box; }
+.fleet-sidebar-dispatch::-webkit-scrollbar { inline-size: 8px; block-size: 8px; }
+.fleet-sidebar-dispatch::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 999px; background: color-mix(in srgb, var(--fleet-sidebar-muted) 55%, transparent); background-clip: padding-box; }
 .fleet-sidebar-dispatch :is(h2, p, ul) { margin: 0; }
 .fleet-sidebar-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-inline-size: 0; }
 .fleet-sidebar-head > div { min-inline-size: 0; }
