@@ -1719,6 +1719,8 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(false)
   const [saved, showSaved] = useSavedNotice()
+  const modelOptions = usePolling<{ models: Record<AgentKind, { id: string; name: string }[]> }>('/fleet/api/model-options', 0, 600_000)
+  const listBase = useId()
   const path = modelDefaultsPath(sessionId)
 
   async function persist(value: ModelOverrides) {
@@ -1741,8 +1743,11 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
       {executorKinds.map(kind => <fieldset key={kind} className="fleet-model-group" disabled={saving}>
         <legend><img className="fleet-model-group-logo" src={agentLogos[kind].src} alt="" aria-hidden="true" />{agentLogos[kind].name}</legend>
         <label className="fleet-field">{t('model')}
-          <input value={draft[kind].model} maxLength={120} placeholder={modelPlaceholder(data, kind, t)}
+          <input value={draft[kind].model} maxLength={120} placeholder={modelPlaceholder(data, kind, t)} list={listBase + '-' + kind}
             onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], model: event.currentTarget.value } }))} />
+          <datalist id={listBase + '-' + kind}>
+            {modelOptions.data?.models[kind].map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+          </datalist>
         </label>
         {kind === 'agy'
           ? <p className="fleet-muted fleet-model-note">{t('agyEffortModelOnly')}</p>

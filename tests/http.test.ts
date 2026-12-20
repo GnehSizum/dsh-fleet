@@ -47,6 +47,7 @@ function fixture(server = endpoint) {
     quota: vi.fn<Parameters<typeof fleetRoute>[1]['quota']>() as unknown as FleetRuntime['quota'],
     modelDefaultsView: vi.fn<FleetRuntime['modelDefaultsView']>() as unknown as FleetRuntime['modelDefaultsView'],
     setModelDefaults: vi.fn<FleetRuntime['setModelDefaults']>() as unknown as FleetRuntime['setModelDefaults'],
+    modelOptions: vi.fn<FleetRuntime['modelOptions']>() as unknown as FleetRuntime['modelOptions'],
   }
   const route = fleetRoute(server, fleet)
   return {
@@ -778,4 +779,13 @@ it('serves and updates global or per-session model defaults', async () => {
   expect(result).toEqual({ status: 200, payload: view })
   expect(fleet.setModelDefaults).toHaveBeenCalledWith(update, 'root')
   expect((await call('/fleet/api/model-defaults', { method: 'POST', body: JSON.stringify({ codex: { model: '  ' } }) })).status).toBe(400)
+})
+
+it('serves the dynamic model-options catalog', async () => {
+  const { fleet, call } = fixture()
+  const payload = { models: { codex: [{ id: 'gpt-test', name: 'GPT Test' }], agy: [], ds: [] }, status: {} }
+  const mock = fleet.modelOptions as unknown as ReturnType<typeof vi.fn>
+  mock.mockResolvedValue(payload)
+  expect(await call('/fleet/api/model-options')).toEqual({ status: 200, payload })
+  expect(fleet.modelOptions).toHaveBeenCalledOnce()
 })

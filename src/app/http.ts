@@ -10,7 +10,7 @@ import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBod
 import type { FleetRuntime } from './runtime.ts'
 
 type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
-  'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota' | 'modelDefaultsView' | 'setModelDefaults'>
+  'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota' | 'modelDefaultsView' | 'setModelDefaults' | 'modelOptions'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const teamCancelBody = z.strictObject({ reason: trimmedText.optional() })
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
@@ -138,6 +138,8 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
             }
             json(res, 200, fleet.setModelDefaults(parsed.data, session))
           }
+        } else if (req.method === 'GET' && pathname === '/fleet/api/model-options') {
+          json(res, 200, await fleet.modelOptions())
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {
           json(res, 200, fleet.control())
         } else if (req.method === 'POST' && pathname === '/fleet/api/control') {

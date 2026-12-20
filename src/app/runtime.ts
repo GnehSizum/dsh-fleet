@@ -24,6 +24,7 @@ import { DshHost, type AgentPresets, type SessionQuery } from './ds-host.ts'
 import { probeExecutors } from './health.ts'
 import { fleetRoute } from './http.ts'
 import { Judge, judgeRevision, type ToolJudge } from './judge.ts'
+import { createModelCatalog } from './model-catalog.ts'
 import { modelIdentity } from './model-identity.ts'
 import { modelDefaultsKey, modelDefaultsView, modelOverridesSchema, parseModelOverrides, resolveExecutionConfig, sessionModelDefaultsKey, ticketOverrides, type ModelDefaults, type ModelDefaultsView, type ModelOverrides } from './model-settings.ts'
 import { createQuotaService } from './quota-probe.ts'
@@ -68,6 +69,7 @@ export class FleetRuntime {
   private readonly cleanup = new AbortController()
   private readonly deliveries?: ResultDeliveryQueue
   private readonly modelDefaults: ModelDefaults
+  private readonly modelCatalog: ReturnType<typeof createModelCatalog>
   private readonly policyRevision: number
   private readonly reviews: RuntimeReview
   private readonly operations: RuntimeOperations
@@ -104,6 +106,7 @@ export class FleetRuntime {
     }
     const agyModel = agy.model ?? builtInModels.agy
     const dsModel = ds.model ?? builtInModels.ds
+    this.modelCatalog = createModelCatalog(ctx, ds.provider)
     this.modelDefaults = {
       codex: { model: codex.model ?? builtInModels.codex, effort: codex.effort },
       agy: { model: agyModel },
@@ -510,6 +513,11 @@ export class FleetRuntime {
     if (answer.status !== 200) return answer
     if (answer.queued) this.enqueue(answer.queued)
     return { status: 200 as const, result: answer.result }
+  }
+
+  async modelOptions() {
+    await this.modelCatalog.refresh()
+    return { models: this.modelCatalog.current(), status: this.modelCatalog.status() }
   }
 
   modelDefaultsView(session?: string): ModelDefaultsView {
