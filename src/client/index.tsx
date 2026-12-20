@@ -3,6 +3,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { SidebarPanelIconOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import type { FleetControlUpdate } from '../app/control.ts'
@@ -30,6 +31,8 @@ import { executionConfigFields, PlanDetails, ticketModeLabel, ticketReportEn, ti
 
 const ns = 'dshFleet'
 const panelId = 'dsh-fleet' as MainPanelId
+const dispatchTabId = 'dsh-fleet:dispatch'
+const dispatchTabKind = 'fleetDispatch'
 const api = '/fleet/api/tickets'
 const batchReadApi = '/fleet/api/batch/read'
 const controlApi = '/fleet/api/control'
@@ -137,6 +140,8 @@ const zh = {
   branch: '分支', tests: '测试', command: '命令', exitCode: '退出码', artifacts: '产物',
   next: '下一步', reportJson: '报告原文', copyPath: '复制路径', copied: '已复制', copyError: '无法复制路径。',
   sessionFleet: '派工', sessionCount: '本会话工单 {total} 张，运行中 {running} 张', sessionScope: '当前会话 · {session}',
+  dispatchTabDescription: '在右侧栏查看当前会话的工单与派工状态',
+  openDispatch: '打开派工台',
   allSessions: '查看全部会话', sessionEmpty: '本会话还没有派工',
   diffSummary: '查看 diff 摘要', commits: '已提交', staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪',
   pagination: '共 {total} 条 · 第 {page}/{pages} 页', previousPage: '上一页', nextPage: '下一页',
@@ -246,6 +251,8 @@ const en: Record<keyof typeof zh, string> = {
   branch: 'Branch', tests: 'Tests', command: 'Command', exitCode: 'Exit code', artifacts: 'Artifacts',
   next: 'Next steps', reportJson: 'Raw report', copyPath: 'Copy path', copied: 'Copied', copyError: 'Could not copy the path.',
   sessionFleet: 'Fleet', sessionCount: '{total} session tickets, {running} running', sessionScope: 'Session · {session}',
+  dispatchTabDescription: 'View this session’s tickets and dispatch status in the right sidebar',
+  openDispatch: 'Open dispatch board',
   allSessions: 'Show all sessions', sessionEmpty: 'No Fleet tickets in this session',
   diffSummary: 'View diff summary', commits: 'Committed', staged: 'Staged', unstaged: 'Unstaged', untracked: 'Untracked',
   pagination: '{total} tickets · Page {page}/{pages}', previousPage: 'Previous', nextPage: 'Next',
@@ -1652,13 +1659,29 @@ function ticketCountPath(sessionId?: string, needs = false) {
   return `${api}?${query}`
 }
 
-function SessionBadge({ sessionId, openPanel, t }: { sessionId: string; openPanel: () => void; t: T }) {
-  const { data, error } = usePolling<Pick<TicketList, 'total' | 'running'>>(ticketCountPath(sessionId), 0, 15_000)
+function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openPanel: () => void; t: T }) {
+  const path = `${api}?${new URLSearchParams({ session: sessionId, limit: '50' })}`
+  const { data, error, refresh } = usePolling<TicketList>(path, 0, 15_000)
   const status = error ? t('loadError') : data ? t('sessionCount', { total: data.total, running: data.running ?? 0 }) : t('loading')
-  return <button type="button" className="fleet-session-badge" title={status}
-    aria-label={`${t('sessionFleet')} · ${status}`} onClick={openPanel}>
-    {t('sessionFleet')} <span>{error ? '?' : data?.total ?? '…'}</span>
-  </button>
+  return <div className="fleet-sidebar-shell"><section className="fleet-sidebar-dispatch" aria-label={t('sessionFleet')}>
+    <header className="fleet-sidebar-head">
+      <div>
+        <h2>{t('sessionFleet')}</h2>
+        <p className="fleet-sidebar-status" title={sessionId}>{status}</p>
+      </div>
+      <button type="button" className="fleet-sidebar-open" onClick={openPanel}>{t('openDispatch')}</button>
+    </header>
+    {error && <button type="button" className="fleet-sidebar-retry" onClick={() => void refresh()}>{t('refresh')}</button>}
+    {data?.tickets.length === 0 && <p className="fleet-sidebar-empty">{t('sessionEmpty')}</p>}
+    {data && data.tickets.length > 0 && <ul className="fleet-sidebar-tickets">
+      {data.tickets.map((ticket) => <li key={ticket.id}>
+        <button type="button" className="fleet-sidebar-ticket" data-tone={stateTones[ticket.state]} onClick={openPanel} title={ticket.summary || ticket.title}>
+          <span className="fleet-sidebar-ticket-title">{ticket.title}</span>
+          <span className="fleet-sidebar-ticket-meta">{t(ticket.state)} · {agentLogos[ticket.kind].name}</span>
+        </button>
+      </li>)}
+    </ul>}
+  </section></div>
 }
 
 function FleetIcon({ size }: SidebarPanelIconOwnerProps) {
@@ -1667,7 +1690,7 @@ function FleetIcon({ size }: SidebarPanelIconOwnerProps) {
   </svg>
 }
 
-export const inject = ['slots', 'locale', 'layout']
+export const inject = ['slots', 'locale', 'layout', 'sidebarRightTabs']
 
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(ns, { zh, en }), 'dsh-fleet: dictionaries')
@@ -1678,6 +1701,10 @@ export function apply(ctx: Context): void {
     return () => style.remove()
   }, 'dsh-fleet: panel styles')
   const t = ctx.locale.bind(ns)
+  ctx.effect(() => ctx.sidebarRightTabs.register({
+    id: dispatchTabId, kind: dispatchTabKind, title: () => t('sessionFleet'),
+    guide: [{ id: 'dsh-fleet:dispatch', order: 35, title: () => t('sessionFleet'), description: () => t('dispatchTabDescription') }],
+  }), 'dsh-fleet: dispatch sidebar tab')
   // The keyed main slot replaces the conversation. Consume its scope once so
   // a later sidebar visit opens the global inbox.
   let nextSession: string | undefined
@@ -1686,6 +1713,12 @@ export function apply(ctx: Context): void {
       useLayoutEffect(() => { nextSession = undefined }, [])
       return <Panel t={t} initialSession={nextSession} />
     }))
+  ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+    name: 'sidebar.right.pane.tab', key: dispatchTabId, locale: ns,
+    inject: (sessionId) => ({ sessionId, openPanel: () => { nextSession = sessionId; ctx.layout.selectPanel(panelId) } }),
+  }, function FleetDispatchTab({ sessionId, openPanel, t }) {
+    return <SidebarDispatch sessionId={sessionId} openPanel={openPanel} t={t} />
+  }))
   ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
     name: 'sidebar.footer.action', id: 'fleet-quota', locale: ns,
   }, function SidebarQuota({ wide, t }) {
@@ -1695,14 +1728,4 @@ export function apply(ctx: Context): void {
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: panelId, order: 20, label: () => t('panel'), locale: ns,
   }, FleetIcon))
-  ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-    name: 'conversation.session.header.utilities', id: 'fleet-session', order: 30, locale: ns,
-    inject: (sessionId) => ({
-      sessionId,
-      openPanel: () => {
-        nextSession = sessionId
-        ctx.layout.selectPanel(panelId)
-      },
-    }),
-  }, (props) => <SessionBadge key={props.sessionId} {...props} />))
 }

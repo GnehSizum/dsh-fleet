@@ -1,6 +1,6 @@
 {
   "name": "dsh-fleet",
-  "version": "0.29.16",
+  "version": "0.29.17",
   "description": "DeepSeek Harness plugin for delegating work to Codex, Antigravity, and DeepSeek in isolated Git worktrees.",
   "keywords": [
     "dsh",
@@ -51,6 +51,7 @@
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
@@ -71,6 +72,7 @@
     "@deepseek-ai/dsh-client-ui-layout": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-renderer": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-sidebar": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-sidebar-right": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-slots": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-host-webserver": "^0.3.0-rc.1",
     "@deepseek-ai/dsh-llm": "^0.3.0-rc.1",
@@ -92,6 +94,7 @@
     "@deepseek-ai/dsh-client-ui-layout": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-sidebar": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-sidebar-right": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.1",
     "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
     "@deepseek-ai/dsh-llm": "0.3.0-rc.1",

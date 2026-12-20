@@ -13,9 +13,11 @@ import {
 import type { FleetHealth } from '../src/app/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
 
-it('registers one panel, its sidebar entry and a session shortcut without host tab patches', () => {
-  type Slot = { name: string; inject?: (session: string) => { sessionId: string; openPanel: () => void } }
+it('registers one panel, its sidebar entry and a right-sidebar dispatch tab', () => {
+  type Slot = { name: string; key?: string; inject?: (session: string) => { sessionId: string; openPanel: () => void } }
+  type Tab = { id: string; kind: string; title: () => string; guide?: { id: string; order: number; title: () => string; description?: () => string }[] }
   const slots = new Map<string, Slot>()
+  const tabs: Tab[] = []
   const selectPanel = vi.fn()
   const style = { textContent: '', remove: vi.fn() }
   const cleanup: (() => void)[] = []
@@ -29,13 +31,21 @@ it('registers one panel, its sidebar entry and a session shortcut without host t
       locale: { register: () => () => {}, bind: () => (key: string) => key },
       effect: (setup: () => () => void) => cleanup.push(setup()),
       layout: { selectPanel },
+      sidebarRightTabs: { register: (tab: Tab) => { tabs.push(tab); return () => {} } },
     } as unknown as Context)
-    expect(inject).toEqual(['slots', 'locale', 'layout'])
-    expect([...slots.keys()].sort()).toEqual(['conversation.session.header.utilities', 'main', 'sidebar.footer.action', 'sidebar.panellist'])
-    const badge = slots.get('conversation.session.header.utilities')!.inject!('one')
-    expect(badge.sessionId).toBe('one')
-    badge.openPanel()
+    expect(inject).toEqual(['slots', 'locale', 'layout', 'sidebarRightTabs'])
+    expect([...slots.keys()].sort()).toEqual(['main', 'sidebar.footer.action', 'sidebar.panellist', 'sidebar.right.pane.tab'])
+    expect(slots.has('conversation.session.header.utilities')).toBe(false)
+    const dispatch = slots.get('sidebar.right.pane.tab')!
+    expect(dispatch.key).toBe('dsh-fleet:dispatch')
+    const injected = dispatch.inject!('one')
+    expect(injected.sessionId).toBe('one')
+    injected.openPanel()
     expect(selectPanel).toHaveBeenCalledWith('dsh-fleet')
+    expect(tabs).toHaveLength(1)
+    expect(tabs[0]).toMatchObject({ id: 'dsh-fleet:dispatch', kind: 'fleetDispatch' })
+    expect(tabs[0].guide?.[0]).toMatchObject({ id: 'dsh-fleet:dispatch', order: 35 })
+    expect(tabs[0].guide?.[0].description?.()).toBe('dispatchTabDescription')
     expect(style.textContent).toBe(panelStyles)
     expect(panelStyles).not.toMatch(/data-conversation|fleet-(cluster|combo|session-models)/)
   } finally {
