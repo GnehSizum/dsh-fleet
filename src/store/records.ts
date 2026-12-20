@@ -19,7 +19,7 @@ import type {
 } from './types.ts'
 import {
   stuckDelivery, droppedDelivery, ticketColumns, pendingAttention, latestReportId, markLatestRead, toTicket,
-  queryTickets, ticketSummary,
+  queryPending, queryTickets, ticketSummary,
 } from './tickets.ts'
 
 export const permanentDeliveryErrors = new Set(['session/not-found', 'session/deleted', 'session/worker'])
@@ -307,6 +307,10 @@ export abstract class TicketRecords {
 
   queryTickets(query: TicketQuery = {}, ticketId?: string) {
     return queryTickets(this.db, query, ticketId)
+  }
+
+  pending(session: string) {
+    return queryPending(this.db, session)
   }
 
   protected saveTicket(id: string, patch: TicketUpdate): Ticket {

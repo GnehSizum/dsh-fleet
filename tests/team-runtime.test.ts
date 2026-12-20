@@ -117,7 +117,7 @@ afterEach(async () => {
 
 it('projects strict tool schemas and rejects out-of-session, ambiguous and unowned targets', async () => {
   await mount()
-  expect(tools.size).toBe(13)
+  expect(tools.size).toBe(15)
   for (const name of ['fleet_team_start', 'fleet_team_report', 'fleet_wait', 'fleet_cancel']) expect(() => projectToolSchema(tools.get(name)!, true)).not.toThrow()
   for (const input of [{}, { teamId, ticketId: 'x' }, { taskKey: 'a' }, { ticketId: 'x', taskKey: 'a' },
     { ticketId: ' ' }, { teamId: '../x' }, { teamId, taskKey: ' ' }, { teamId, global: true },
@@ -435,10 +435,14 @@ it('cancels waiting and blocked tickets without replacing completed run outcomes
   await mount()
   expect(await ledger.summary(teamId)).toMatchObject({ state: 'waiting', attempts: { waiting: 2 } })
   expect(store.pendingAttention('b')).toBeDefined()
+  expect(await call('fleet_pending', {})).toMatchObject({ total: 1, items: [
+    { kind: 'attention', ticketId: 'b', teamId, runId: b, action: 'viewTeam', question: 'help?', options: [] },
+  ] })
   expect(await cancel()).toMatchObject({ status: 200, state: 'cancelled' })
   expect(store.getTicket('a')?.state).toBe('cancelled')
   expect(store.getTicket('b')?.state).toBe('cancelled')
   expect(store.pendingAttention('b')).toBeUndefined()
+  expect(await call('fleet_pending', {})).toEqual({ total: 0, items: [] })
   expect(store.getRun(a)?.outcome).toBe('waiting')
   expect(store.getRun(b)?.outcome).toBe('blocked')
 })
@@ -453,7 +457,7 @@ it('does not even enumerate the teams directory during disabled recovery', async
   const read = vi.spyOn(TeamService.prototype, 'getTeam')
   await mount(false)
   expect(runtime.teams).toBeUndefined()
-  expect(tools.size).toBe(10)
+  expect(tools.size).toBe(12)
   expect(tools.has('fleet_wait')).toBe(false)
   await expect(cancel()).rejects.toMatchObject({ code: 'INVALID_ARGS' })
   expect(list).not.toHaveBeenCalled()

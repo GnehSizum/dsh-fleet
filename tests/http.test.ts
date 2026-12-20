@@ -33,6 +33,7 @@ function fixture(server = endpoint) {
     status: vi.fn<Parameters<typeof fleetRoute>[1]['status']>(() => ({ tickets: [], total: 0 })),
     evidence: vi.fn<FleetRuntime['evidence']>(),
     events: vi.fn<FleetRuntime['events']>(() => ({ cursor: 0, latest: 0, oldest: 0, resetRequired: false, events: [] })),
+    pending: vi.fn<FleetRuntime['pending']>(() => ({ total: 0, items: [] })),
     detail: vi.fn<Parameters<typeof fleetRoute>[1]['detail']>(),
     cancel: vi.fn<FleetRuntime['cancel']>(async () => ({ cancelled: true })),
     answer: vi.fn<Parameters<typeof fleetRoute>[1]['answer']>(),
@@ -249,6 +250,23 @@ it('maps session to initiatorSession and combines it with needs, state and kind'
   expect((await call(`${prefix}?session=${'a'.repeat(128)}`)).status).toBe(200)
 })
 
+it('requires same-origin GET and exactly one valid session for pending items', async () => {
+  const { fleet, call } = fixture()
+  const path = '/fleet/api/pending'
+  const session = 'session-示例+1'
+  const url = `${path}?session=${encodeURIComponent(session)}`
+  expect((await call(url, { method: 'POST' })).status).toBe(404)
+  expect((await call(url, { headers: { host: headers.host } })).status).toBe(403)
+  expect((await call(url, { headers: { ...headers, origin: 'http://localhost:3080' } })).status).toBe(403)
+  expect((await call(url, { remoteAddress: '192.0.2.1' })).status).toBe(403)
+  for (const query of ['', 'session=', 'session=a+b', 'session=%00', 'session=%FF', 'session=a&session=b', `session=${'a'.repeat(129)}`]) {
+    expect((await call(`${path}?${query}`)).status).toBe(400)
+  }
+  expect(fleet.pending).not.toHaveBeenCalled()
+  expect(await call(url)).toEqual({ status: 200, payload: { total: 0, items: [] } })
+  expect(fleet.pending).toHaveBeenCalledExactlyOnceWith(session)
+})
+
 it('forwards deprecated session cluster and direct ticket queries', async () => {
   const { fleet, call } = fixture()
   expect((await call(`${prefix}?session=one&cluster=true&limit=50`)).status).toBe(200)
@@ -413,7 +431,7 @@ it('keeps an unseen report unread when another tab polls before a delayed receip
   const path = `${prefix}/ticket-a`
   const report = { state: 'ready', summary: 'Same summary on both runs' } as const
   try {
-    store.createTicket({ id: 'ticket-a', title: 'Example', brief: 'Example', kind: 'codex',
+    store.createTicket({ id: 'ticket-a', title: 'Example', brief: 'Example', kind: 'codex', initiatorSession: 'tabs',
       repo: stateDir, cwd: stateDir, branch: 'fixture' })
     store.updateTicket('ticket-a', { state: 'ready' })
     const runtime = new FleetRuntime(ctx, Config({ stateDir, deliver: { enabled: false } }))
@@ -421,6 +439,7 @@ it('keeps an unseen report unread when another tab polls before a delayed receip
     const { fleet, call } = fixture()
     fleet.detail.mockImplementation(runtime.detail.bind(runtime))
     fleet.status.mockImplementation(runtime.status.bind(runtime))
+    fleet.pending.mockImplementation(runtime.pending.bind(runtime))
     fleet.markRead.mockImplementation(runtime.markRead.bind(runtime))
     fleet.markBatchRead.mockImplementation(runtime.markBatchRead.bind(runtime))
     const read = (reportId: string) => call(`${path}/read`, { method: 'POST', body: JSON.stringify({ reportId }) })
@@ -429,11 +448,17 @@ it('keeps an unseen report unread when another tab polls before a delayed receip
     expect(await call(path)).toMatchObject({ status: 200, payload: { report: null, reportId: null, delivery: null } })
     expect((await read('42')).status).toBe(409)
     store.appendReport('ticket-a', report)
+    const pending = () => call('/fleet/api/pending?session=tabs')
+    expect((await call('/fleet/api/pending?session=other')).payload).toEqual({ total: 0, items: [] })
+    expect((await pending()).payload).toMatchObject({ total: 1, items: [
+      { ticketId: 'ticket-a', kind: 'readyUnreviewed', summary: report.summary, action: 'readReport' },
+    ] })
     const firstTab = (await call(path)).payload
     expect(firstTab.report).toEqual({ ...report, runId: null, generation: null })
     expect(typeof firstTab.reportId).toBe('string')
     expect((await call(path)).payload.reportId).toBe(firstTab.reportId)
     expect((await read(firstTab.reportId)).status).toBe(200)
+    expect((await pending()).payload).toEqual({ total: 0, items: [] })
     expect((await needs()).payload.total).toBe(0)
 
     const input = { requestId: 'follow-up', text: 'Please continue' }

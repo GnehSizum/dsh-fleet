@@ -55,11 +55,11 @@ function hostAgent(parentSession?: string, id = 'root-session', cwd?: string, or
   }
 }
 
-it('registers ten fleet tools with lossless JSON schemas for PTC projection', () => {
+it('registers twelve fleet tools with lossless JSON schemas for PTC projection', () => {
   const { agent, tools } = hostAgent()
   const detach = attachTools(agent as unknown as Agent, {} as FleetRuntime)
   try {
-    expect(tools.size).toBe(11)
+    expect(tools.size).toBe(12)
     expect(tools.get('fleet_answer')?.parameters).toMatchObject({
       additionalProperties: false, required: expect.arrayContaining(['ticketId', 'attentionId', 'requestId', 'answer']),
     })
@@ -133,7 +133,7 @@ it('validates model and effort before creating tickets and traces ignored agy ef
   try {
     const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true } }))
     runtime.mount()
-    expect(root.tools.size).toBe(11)
+    expect(root.tools.size).toBe(12)
     expect(runtime).not.toHaveProperty('externalRuns')
     runtime.control({ paused: true })
     const delegate = (override: object) => root.call('fleet_delegate', { kind: 'codex', repo: stateDir, brief: 'Read', ...override })
@@ -257,7 +257,7 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
     expect(replacement.tools.size).toBe(0)
     orphan.agent.session.header = {}
     listeners.get('agent/created')?.({ agent: headless.agent })
-    expect(orphan.tools.size).toBe(11)
+    expect(orphan.tools.size).toBe(12)
   } finally {
     await close?.()
     await rm(dir, { recursive: true, force: true })
@@ -488,7 +488,7 @@ it('attaches to root agents and delegates and collects through the registered to
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
     await apply(ctx, Config({ stateDir }))
-    expect(existing.tools.size).toBe(11)
+    expect(existing.tools.size).toBe(12)
     listeners.get('agent/created')?.({ agent: root.agent })
     listeners.get('agent/created')?.({ agent: child.agent })
     expect(child.tools.size).toBe(0)
@@ -575,7 +575,7 @@ it('runs headless with legacy options, ignores DB overrides and traces the deplo
     })
     const runtime = new FleetRuntime(ctx, Config(config))
     runtime.mount()
-    expect(root.tools.size).toBe(11)
+    expect(root.tools.size).toBe(12)
     expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Ignoring legacy Fleet'))
     expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Host quota unavailable'))
     const delegate = async (brief: string, model?: string) => (await root.call('fleet_delegate', {
@@ -711,6 +711,7 @@ it('keeps fleet_answer root-only and rejects stale attention without queueing a 
     expect(await root.call('fleet_answer', { ...old, ticketId: second.ticketId })).toMatchObject({ status: 400 })
     for (const host of denied) {
       expect(host.tools.has('fleet_answer')).toBe(false)
+      expect(host.tools.has('fleet_pending')).toBe(false)
       expect(runtime.answer(ticketId, old, host.agent as unknown as Agent)).toMatchObject({ status: 403 })
     }
     store.updateTicket(ticketId, { state: 'queued' })
@@ -732,6 +733,9 @@ it('keeps fleet_answer root-only and rejects stale attention without queueing a 
     expect(runtime.control().load.queued).toBe(0)
     expect(store.listAudit(ticketId, 20).some(row => row.action === 'answer')).toBe(false)
     expect(await root.call('fleet_answer', second)).toMatchObject({ status: 200 })
+    expect(await root.call('fleet_pending', {})).toMatchObject({ total: 1, items: [
+      { ticketId, kind: 'blockedLegacy', attentionId: null, question: null, options: [], summary: null },
+    ] })
     expect(await root.call('fleet_answer', { ...second, ticketId })).toMatchObject({ status: 409 })
     expect(runtime.control().load.queued).toBe(1)
   } finally {
@@ -781,6 +785,13 @@ it('answers once via fleet_answer, restarts a paused runtime and resumes the sam
       total: 1, tickets: [{ id: ticketId, stage: 'attention', initiatorSession: root.agent.id }],
     })
     expect(first.status({ initiatorSession: 'another-session', needs: true })).toEqual({ total: 0, running: 0, tickets: [] })
+    expect(await root.call('fleet_pending', {})).toMatchObject({ total: 1, items: [
+      { ticketId, attentionId, kind: 'attention', question: question.text, options: question.options, action: 'askUser' },
+    ] })
+    expect(await other.call('fleet_pending', {})).toEqual({ total: 0, items: [] })
+    for (const input of [{ global: true }, { session: root.agent.id }, { approve: true }]) {
+      await expect(other.call('fleet_pending', input)).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+    }
     expect(first.answer(ticketId, { attentionId: 'unknown', requestId: 'unknown', answer: 'Yes' })).toEqual({ status: 404 })
 
     first.control({ paused: true })
@@ -807,6 +818,7 @@ it('answers once via fleet_answer, restarts a paused runtime and resumes the sam
     expect(first.answer(ticketId, { ...body, answer: 'No' })).toEqual({ status: 409 })
     expect(first.answer(ticketId, { ...body, requestId: 'another-request' })).toEqual({ status: 409 })
     expect(first.status({ needs: true })).toEqual({ total: 0, tickets: [] })
+    expect(await root.call('fleet_pending', {})).toEqual({ total: 0, items: [] })
     expect(first.detail(ticketId)?.ticket).toMatchObject({
       id: ticketId, state: 'queued', generation, currentRunId: undefined, attempts: 0,
       kind: 'codex', repo, brief, cwd: blocked.ticket.cwd, branch: blocked.ticket.branch, externalId: 'original-thread',

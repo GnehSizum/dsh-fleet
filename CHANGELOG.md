@@ -10,6 +10,7 @@
 
 ### Added
 
+- P2-B（0.29.39）新增根会话只读工具 `fleet_pending({})` 和同源 `GET /fleet/api/pending?session=...`。按会话汇总待回答、失败未确认、就绪报告未读和待核查的阻塞工单，每票一项，最旧优先。保留 `fleet_status({needs:true})` 的顺序与语义。动作提示只做导航，团队审批仍需宿主签发和一次性回执。
 - P2 事件游标：SQLite v17 `change_events`（`write()` 提交前对 changedTickets 追加 seq/state/generation/time，保留最近 500 条）；`TicketStore.changeEvents(after,limit,session)` 与同源 `GET /fleet/api/events` 返回 cursor/latest/oldest/resetRequired/events；按 session 过滤；过期游标 resetRequired 要求重取快照；只读，不重放命令。
 - P1/E1：单票 Gate 0 的 node_modules 安全挂载——`context.dependencyPaths`（≤20 仓库相对目录）校验后用 fd 只读 bind 到 bwrap `/work/<path>`，不改 worktree、重叠/非法路径拒绝，结束关闭 handle；mac host 仅校验。P1 工程项自此完成。
 - P1/E1：`fleet_status` 的 running 工单新增 `doing`（最新 tool 事件的 in_progress/pending name+status）与 `stillAt`（最新 trace 事件超过 90 秒未更新时给时间戳）；读取最近 50 条 trace，失败不影响 state。

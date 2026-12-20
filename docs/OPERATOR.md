@@ -120,6 +120,23 @@ Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/hea
 
 HTTP 409 和 500 响应包含稳定的 `code` 与 `ticketId`，无工单上下文时 `ticketId` 为 `null`。可用工单 ID 查看 trace，错误事件会记录错误码、运行 ID 和代次。
 
+### 统一待决事项
+
+根会话调用 `fleet_pending({})` 只读本会话，不能指定 `session` 或 `global`。本机同源 `GET /fleet/api/pending?session=...` 需要 `x-fleet-request: 1` 和一个有效的发起会话 ID。缺失、重复或非法的 `session` 返回 400。两个入口都返回 `{ total, items }`，没有待决事项时为 `{ total: 0, items: [] }`。
+
+每票最多一项。列表按 `createdAt` 从早到晚排列，同一毫秒按 `ticketId` 升序。时间取当前问题创建时间，其次取本代次最新报告时间，两者都没有时取工单更新时间。原 `fleet_status({needs:true})` 仍按类别优先级分页。
+
+| `kind` | 纳入条件 | 单票 `action` 提示 |
+| --- | --- | --- |
+| `attention` | 阻塞且当前代次和运行有待回答的问题 | `askUser` 向用户确认 |
+| `failedUnreviewed` | 本代次失败且未确认 | `reviewFailure` 查看失败原因 |
+| `readyUnreviewed` | 就绪且最新报告未读 | `readReport` 阅读报告 |
+| `blockedLegacy` | 阻塞且无当前待答问题 | `inspectBlock` 查看工单详情 |
+
+每项包含 `kind`、`id`、`attentionId`、`ticketId`、`teamId`、`title`、`summary`、`question`、`options`、`createdAt`、`generation`、`runId` 和 `action`。问题项的 `id` 等于 `attentionId`。缺失的选项为 `[]`，无对应问题、团队、摘要或运行时相关字段为 `null`。展示文本视为不可信数据，列表不含原始会话、报告正文或审批凭据。
+
+读取不会标记已读、确认失败、提交答案或批准计划。单票回答仍须用户明确给出。团队工单统一提示 `viewTeam`，仅导航到团队报告。团队审批仍由宿主签发并绑定一次性回执，Agent 不能自签。
+
 ### 团队只读接口（M6-B）
 
 仅当 `team.enabled` 且运行时团队可用时提供以下宿主接口；沿用既有 loopback、同源和 `x-fleet-request: 1` 校验，不新增核心工具：
@@ -334,7 +351,7 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 
 ## 预设兼容性
 
-`standard`、`ptc` 和 `minimal` 的 Web 根会话默认注册十个 Fleet 工具。DS worker 优先选择有文件工具且未挂载 PTC 的原生预设（优先 `standard`）。若只能使用 PTC，Fleet 在工具执行前限制 `run_code` 为单次受保护的 SDK 调用，拒绝任意程序。`minimal` 关闭原生 `read`、`write` 和 `edit`，依赖这些能力的 DS worker 任务应使用 `standard`。真实验收记录见 [docs/PRESETS.md](PRESETS.md) 与 [CHANGELOG](../CHANGELOG.md)。
+`standard`、`ptc` 和 `minimal` 的 Web 根会话默认注册十二个 Fleet 工具。DS worker 优先选择有文件工具且未挂载 PTC 的原生预设（优先 `standard`）。若只能使用 PTC，Fleet 在工具执行前限制 `run_code` 为单次受保护的 SDK 调用，拒绝任意程序。`minimal` 关闭原生 `read`、`write` 和 `edit`，依赖这些能力的 DS worker 任务应使用 `standard`。真实验收记录见 [docs/PRESETS.md](PRESETS.md) 与 [CHANGELOG](../CHANGELOG.md)。
 
 ## 平台支持
 
@@ -363,12 +380,13 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 ## 工具与报告参考
 
-默认十个工具仅向有会话 header、无 `parentSession` 且 `origin` 不是 `subagent` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，禁用 Gate 1 Verifier 的工具。
+默认十二个工具仅向有会话 header、无 `parentSession` 且 `origin` 不是 `subagent` 的用户根会话注册。缺少 header 时会等待后续创建事件。Fleet 给匹配的 DS worker 绑定工具策略，禁用 Gate 1 Verifier 的工具。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `fleet_delegate` | `{kind: 'codex' \| 'agy' \| 'ds', mode?: 'plan' \| 'implement', brief, repo, title?, note?, context?, model?, effort?}` | `{ticketId}`。默认 `implement`。`plan` 仅支持 Codex，并以只读方式产出方案。`repo` 是已提交基准的 Git 仓库绝对路径，`brief` 原样交给执行器，`context` 是结构化交接快照，`note` 写入审计。`model` 为最多 120 字符的非空白文本。`effort` 可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。Codex 和 DeepSeek 透传所选值，Antigravity 忽略它并记一条 trace 告警。非法参数返回工具错误。 |
 | `fleet_status` | `{ticketId?, needs?: true}` | 指定 ID 返回 `{tickets}`。省略 ID 返回 `{tickets, total}`，默认最多 50 条，`needs: true` 按待处理优先级最多列出 50 条。摘要优先显示本代次进度，其次是最新报告。 |
+| `fleet_pending` | `{}` | 本会话[统一待决事项](#统一待决事项) `{total, items}`，最旧优先，只读。 |
 | `fleet_control` | `{paused?, maxConcurrent?, pools?: {codex?, agy?, ds?}}` | `{paused, limits, load}`。空对象读取状态，提供字段时立即更新。 |
 | `fleet_collect` | `{ticketId}` | 最新完整 Report 和 `mode`。有待答问题时附带 `attentionId`。规划报告包含 `plan`，实现报告可含测试、用量和产物。 |
 | `fleet_answer` | `{ticketId, attentionId, answer, requestId}` | 成功返回 `{status: 200, result: {ticketId, attentionId, requestId, generation}}`。仅限本会话，不接受 `global`。答案须含非空白字符，除 `ticketId` 外的 JSON 请求体最多 128 KiB。 |

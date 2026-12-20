@@ -49,7 +49,7 @@ it.each([undefined, false, true])('keeps the original tools and isolated single 
     expect(!!runtime.teams).toBe(!!enabled)
     expect([...tools.keys()].sort()).toEqual([
       'fleet_answer', 'fleet_cancel', 'fleet_collect', 'fleet_control', 'fleet_delegate',
-      'fleet_evidence', 'fleet_review', 'fleet_status', 'fleet_trace', 'fleet_verify',
+      'fleet_evidence', 'fleet_evidence_file', 'fleet_pending', 'fleet_review', 'fleet_status', 'fleet_trace', 'fleet_verify',
       ...(enabled ? ['fleet_team_start', 'fleet_team_report', 'fleet_wait'] : []),
     ].sort())
     const execution = { signal: new AbortController().signal } as ToolRunContext

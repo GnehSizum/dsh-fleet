@@ -29,11 +29,11 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 ## 核心工具与审批
 
-默认向用户根会话注册十一个工具。完整参数与返回值见[工具参考](docs/OPERATOR.md#工具与报告参考)。
+默认向用户根会话注册十二个工具。完整参数与返回值见[工具参考](docs/OPERATOR.md#工具与报告参考)。
 
 | 操作 | 工具 |
 | --- | --- |
-| 派工、查询、收取报告 | `fleet_delegate`、`fleet_status`、`fleet_collect` |
+| 派工、查询、查看待决事项、收取报告 | `fleet_delegate`、`fleet_status`、`fleet_pending`、`fleet_collect` |
 | 回答、暂停或调整并发、取消 | `fleet_answer`、`fleet_control`、`fleet_cancel` |
 | 查事件、取证、记录审查、自动验证 | `fleet_trace`、`fleet_evidence`、`fleet_review`、`fleet_verify` |
 | 只读分段读取证据补丁 | `fleet_evidence_file` |
@@ -41,6 +41,8 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 `fleet_delegate` 可带可选的 `requestId`：同一会话、同一 `requestId` 和相同规范化输入返回原 `ticketId`；复用该 ID 但输入不同返回 409 `request_conflict`。`fleet_cancel` 可带 `expectedGeneration` / `expectedRunId` / `requestId`，只取消调用方看到的代次，过期目标不会误取消新运行。`fleet_evidence_file` 不传 `path` 时返回文件与行数清单，传 `path` + `offset` / `limit` 读取该文件补丁的逐行分页；传入 `fleet_evidence` 返回的 `expectedEvidenceDigest` 可以拒绝漂移，它不运行宿主命令或模型。
 
 用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。
+
+也可以用 `fleet_pending({})` 或同源 `GET /fleet/api/pending?session=...` 查看[本会话待决事项](docs/OPERATOR.md#统一待决事项)。待回答、失败未确认、就绪报告未读和待核查的阻塞工单一起按最旧优先列出。读取不标记已读，动作提示仅用于导航。团队审批仍由宿主签发并核验一次性回执。
 
 `ready` 表示实现者已提交结果。可调用 `fleet_verify` 自动取证并委托独立只读 Verifier，或手动调用 `fleet_evidence` 和 `fleet_review`。两条路径均检查增量反作弊信号和实际模型家族。高置信发现阻断通过，中置信发现交审查者复核。生产验收须核对当前代次与证据，并要求 `productionAccepted: true`。调试降级和缺少模型证明的旧记录均不计入。
 
@@ -58,7 +60,7 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 DSH 0.3.0-rc.3 的 `dsh-agent-team` 为共享检出目录的子代理提供任务板和任务归属更新。Fleet 静态团队还要协调独立工作树、路径租约、审批、恢复和验收。审批回执、建队与工单尝试绑定依赖同一 SQLite v15 事务，变更通知在提交后发布，旧 v1/v2 账本只读导入。
 
-暂不拆出 `dsh-fleet-team`。后续可把 Foreman 的启动、等待、报告和取消作为可选接口，核心保留事务、调度与证据校验，默认仍注册十个工具。M6 讨论室后续按独立插件或脚本推进，本阶段不创建 `dsh-discussion-room`，也不接入核心审批和租约。
+暂不拆出 `dsh-fleet-team`。后续可把 Foreman 的启动、等待、报告和取消作为可选接口，核心保留事务、调度与证据校验。M6 讨论室后续按独立插件或脚本推进，本阶段不创建 `dsh-discussion-room`，也不接入核心审批和租约。
 
 ### 升级到 P2-B
 

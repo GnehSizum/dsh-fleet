@@ -2,19 +2,24 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { AgentKind } from '../contracts.ts'
 import type { WriteScope } from '../executors/adapter.ts'
 import type { ReviewSummary } from '../app/review.ts'
+import { redact } from '../app/redact.ts'
 import { tokenSums, type TokenSummary } from './cost.ts'
 import {
   stateGroups, defaultTicketLimit, maxTicketLimit, ticketStages, type TicketStage, type TicketQuery,
   type Ticket, reviewMetadata,
 } from './types.ts'
 
-export function ticketTeamId(db: DatabaseSync, ticketId: string): string | null {
-  const row = db.prepare(`SELECT team_id FROM team_attempts WHERE ticket_id = ?
+function teamIdQuery(id: '$id' | 'tickets.id') {
+  return `SELECT team_id FROM team_attempts WHERE ticket_id = ${id}
     UNION ALL SELECT d.team_id FROM team_denied d LEFT JOIN runs r ON r.run_id = d.run_id
-      WHERE d.ticket_id = ? OR r.ticket_id = ?
+      WHERE d.ticket_id = ${id} OR r.ticket_id = ${id}
     UNION ALL SELECT json_extract(detail, '$.teamId') FROM audit
-      WHERE ticket_id = ? AND actor = 'foreman' AND action = 'team_dispatch' AND json_valid(detail)
-    LIMIT 1`).get(ticketId, ticketId, ticketId, ticketId)
+      WHERE ticket_id = ${id} AND actor = 'foreman' AND action = 'team_dispatch' AND json_valid(detail)
+    LIMIT 1`
+}
+
+export function ticketTeamId(db: DatabaseSync, ticketId: string): string | null {
+  const row = db.prepare(teamIdQuery('$id')).get({ $id: ticketId })
   return typeof row?.team_id === 'string' ? row.team_id : null
 }
 
@@ -50,6 +55,47 @@ const stagePriority = `CASE
   WHEN state = 'blocked' THEN 4
   ELSE 0
 END`
+
+const pendingActions = {
+  attention: 'askUser', failedUnreviewed: 'reviewFailure', readyUnreviewed: 'readReport', blockedLegacy: 'inspectBlock',
+} as const
+
+export function queryPending(db: DatabaseSync, session: string) {
+  // One snapshot, one row per ticket. The pending attention index is unique per ticket.
+  const rows = db.prepare(`
+    WITH staged AS (
+      SELECT id, title, state, generation, current_run_id, updated_at, ${stagePriority} AS priority
+      FROM tickets WHERE initiator_session = ?
+    )
+    SELECT tickets.id AS ticketId, tickets.title, tickets.generation, priority,
+      COALESCE(tickets.current_run_id, reports.run_id) AS runId, (${teamIdQuery('tickets.id')}) AS teamId,
+      CAST(reports.id AS TEXT) AS reportId, json_extract(reports.payload, '$.summary') AS summary,
+      attention.attention_id AS attentionId, attention.question, attention.options,
+      COALESCE(attention.created_at, reports.created_at, tickets.updated_at) AS createdAt
+    FROM staged AS tickets
+    LEFT JOIN attention ON tickets.state = 'blocked' AND ${pendingAttention}
+    LEFT JOIN reports ON reports.id = ${latestReportId}
+      AND (reports.generation = tickets.generation OR (reports.generation IS NULL AND tickets.generation = 0))
+      AND (tickets.current_run_id IS NULL OR reports.run_id = tickets.current_run_id)
+    WHERE priority > 0 ORDER BY createdAt, tickets.id
+  `).all(session) as {
+    ticketId: string; title: string; generation: number; priority: number; runId: string | null; teamId: string | null
+    reportId: string | null; summary: string | null; attentionId: string | null; question: string | null; options: string | null; createdAt: number
+  }[]
+  const items = rows.map(row => {
+    const kind = ticketStages[row.priority]!
+    const { ticketId, generation, runId, createdAt, attentionId } = row
+    const teamId = typeof row.teamId === 'string' ? redact(row.teamId) : null
+    return {
+      kind, id: attentionId ?? `${kind}:${ticketId}:${generation}:${row.reportId ?? ''}`, attentionId, ticketId, teamId,
+      title: redact(row.title), summary: row.summary === null ? null : redact(row.summary),
+      question: row.question === null ? null : redact(row.question),
+      options: row.options === null ? [] : (JSON.parse(row.options) as string[]).map(redact),
+      createdAt, generation, runId, action: teamId === null ? pendingActions[kind] : 'viewTeam' as const,
+    }
+  })
+  return { total: items.length, items }
+}
 
 export function toTicket(row: unknown): Ticket {
   const ticket = row as Omit<Ticket, 'context' | 'externalId' | 'fallbackFrom' | 'writeScope' | 'initiatorSession' | 'policyRevision' | 'currentRunId' | 'acknowledged'> & {

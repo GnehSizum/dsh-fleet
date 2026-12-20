@@ -9,7 +9,7 @@ import { controlUpdateSchema } from './control.ts'
 import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
-type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'events' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
+type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'events' | 'pending' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
   'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota' | 'modelDefaultsView' | 'setModelDefaults' | 'modelOptions'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const teamCancelBody = z.strictObject({ reason: trimmedText.optional() })
@@ -19,6 +19,7 @@ const batchReadBody = z.strictObject({
   ticketIds: z.array(trimmedText.max(128)).min(1).max(maxBatchReadSize),
 })
 const redeliverBody = z.strictObject({ runKey: trimmedText.max(256) })
+const sessionId = z.string().min(1).max(128).regex(/^[^\s\p{Cc}\uFFFD]+$/u)
 const ticketQuery = z.object({
   state: z.enum(ticketStateFilters).optional(),
   /** @deprecated Session preview compatibility only. */
@@ -30,7 +31,7 @@ const ticketQuery = z.object({
   repo: z.string().min(1).max(4096).startsWith('/').regex(/^[^\0]+$/).optional(),
   includeRepos: z.literal('true').transform(() => true as const).optional(),
   q: z.string().max(200).optional(),
-  session: z.string().min(1).max(128).regex(/^[^\s\p{Cc}\uFFFD]+$/u).optional(),
+  session: sessionId.optional(),
   offset: z.string().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).default(0),
   limit: z.string().regex(/^0*[1-9]\d*$/).transform((limit) => Math.min(Number(limit), maxTicketLimit))
     .default(defaultTicketLimit),
@@ -162,6 +163,14 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           const { session, ...filters } = query.data
           const { offset, limit } = filters
           json(res, 200, { ...fleet.status(session === undefined ? filters : { ...filters, initiatorSession: session }), offset, limit })
+        } else if (req.method === 'GET' && pathname === '/fleet/api/pending') {
+          const sessions = url.searchParams.getAll('session')
+          const session = sessionId.safeParse(sessions[0])
+          if (!session.success || sessions.length !== 1) {
+            json(res, 400, { error: 'Invalid Fleet pending query' })
+            return
+          }
+          json(res, 200, fleet.pending(session.data))
         } else if (req.method === 'GET' && pathname === '/fleet/api/events') {
           const after = Number(url.searchParams.get('after') ?? '0')
           const limit = Number(url.searchParams.get('limit') ?? '100')

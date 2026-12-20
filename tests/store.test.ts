@@ -440,6 +440,86 @@ it('derives and prioritizes needs before pagination and tracks the report that w
   expect(store.getRun(originalRun)?.outcome).toBe('blocked')
 })
 
+it('lists one current pending item per session ticket by decision time without changing needs or receipts', () => {
+  const initiatorSession = 'root'
+  const now = vi.spyOn(Date, 'now').mockReturnValue(100)
+  try {
+    const question = insert('question', { initiatorSession })
+    block(question, 'Previous question?')
+    const previous = store.pendingAttention(question.id)!
+    store.answer(question.id, { attentionId: previous.attentionId, requestId: 'first', answer: 'Previous answer' })
+    block(insert('foreign', { initiatorSession: 'other' }), 'Foreign question?')
+    block(insert('unscoped'), 'Unscoped question?')
+    insert('ready', { initiatorSession })
+    store.updateTicket('ready', { state: 'ready' })
+    store.appendReport('ready', { state: 'ready', summary: 'Superseded' })
+    now.mockReturnValue(200)
+    store.appendReport('ready', { state: 'ready', summary: 'Latest' })
+    now.mockReturnValue(300)
+    store.updateTicket(insert('legacy', { initiatorSession }).id, { state: 'blocked' })
+    const failed = store.finishQueued(insert('failed', { initiatorSession }), 'host', 'failed',
+      { state: 'failed', summary: 'Failed' }, 'failed')!
+    now.mockReturnValue(400)
+    const runId = block(store.getTicket(question.id)!, 'Current question?')
+    const { attentionId } = store.pendingAttention(question.id)!
+
+    const needs = () => store.queryTickets({ initiatorSession, needs: true }).items.map(row => row.id)
+    const changes = () => store.teamTransaction(db => db.prepare('SELECT total_changes() AS count').get()!.count, 'read')
+    const before = changes()
+    const snapshot = store.pending(initiatorSession)
+    expect(snapshot).toMatchObject({ total: 4, items: [
+      { ticketId: 'ready', kind: 'readyUnreviewed', action: 'readReport', summary: 'Latest', createdAt: 200 },
+      { ticketId: 'failed', kind: 'failedUnreviewed', action: 'reviewFailure', runId: failed.runId, createdAt: 300 },
+      { ticketId: 'legacy', kind: 'blockedLegacy', action: 'inspectBlock', runId: null, question: null, options: [], createdAt: 300 },
+      { ticketId: 'question', kind: 'attention', id: attentionId, question: 'Current question?', generation: 2, runId, createdAt: 400 },
+    ] })
+    expect(new Set(snapshot.items.map(item => item.id)).size).toBe(4)
+    expect(store.pending(initiatorSession)).toEqual(snapshot)
+    expect(changes()).toBe(before)
+    expect(needs()).toEqual(['question', 'failed', 'ready', 'legacy'])
+    expect(store.pending('missing')).toEqual({ total: 0, items: [] })
+    store.markRead('ready')
+    store.acknowledge('failed', true)
+    store.answer(question.id, { attentionId, requestId: 'second', answer: 'Yes' })
+    expect(store.pending(initiatorSession)).toMatchObject({ total: 1, items: [{ ticketId: 'legacy' }] })
+  } finally {
+    now.mockRestore()
+  }
+})
+
+it('keeps the oldest question beyond the first needs page without reordering that page', () => {
+  const initiatorSession = 'root'
+  const now = vi.spyOn(Date, 'now')
+  try {
+    for (let i = 1; i <= 51; i++) {
+      now.mockReturnValue(i)
+      block(insert(String(i), { initiatorSession }), 'Continue?')
+    }
+    const { items, total } = store.pending(initiatorSession)
+    expect(total).toBe(51)
+    expect(items.map(item => item.ticketId)).toEqual(Array.from({ length: 51 }, (_, i) => String(i + 1)))
+    expect(store.queryTickets({ initiatorSession, needs: true }).items.map(ticket => ticket.id))
+      .toEqual(Array.from({ length: 50 }, (_, i) => String(51 - i)))
+  } finally {
+    now.mockRestore()
+  }
+})
+
+it('allows only redacted display fields and current identifiers in pending items', () => {
+  const ticket = insert('display', { initiatorSession: 'private-session', title: 'secret=fixture',
+    context: { ownedPaths: ['private-path'] } })
+  const runId = store.beginRun(ticket, 'host')!
+  store.updateRun(runId, { externalId: 'private-thread' })
+  store.finishRun(runId, 'blocked', { state: 'blocked', summary: 'secret=fixture', body: 'private body',
+    question: { text: 'Check secret=fixture', options: ['secret=fixture', 'Skip'] }, next: 'private next' }, 'private detail')
+  const { attentionId } = store.pendingAttention(ticket.id)!
+  expect(store.pending('private-session')).toEqual({ total: 1, items: [{
+    kind: 'attention', id: attentionId, attentionId, ticketId: ticket.id, teamId: null, generation: 1, runId,
+    title: 'secret=[REDACTED]', summary: 'secret=[REDACTED]', question: 'Check secret=[REDACTED]',
+    options: ['secret=[REDACTED]', 'Skip'], createdAt: expect.any(Number), action: 'askUser',
+  }] })
+})
+
 it('acknowledges only the failed generation without changing the ticket or its execution history', () => {
   const ticket = insert('failure', { initiatorSession: 'session' })
   const needs = () => store.queryTickets({ needs: true, initiatorSession: 'session' })
