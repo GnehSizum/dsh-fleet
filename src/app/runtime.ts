@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -53,6 +53,28 @@ function ticketTimes({ state, createdAt, updatedAt }: Pick<Ticket, 'state' | 'cr
     elapsedMs: Math.max(0, end - createdAt),
     runElapsedMs: run?.startedAt == null ? null : Math.max(0, (run.finishedAt ?? end) - run.startedAt),
   }
+}
+
+export interface DelegationConflict {
+  status: 409
+  code: 'request_conflict'
+  message: string
+}
+
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue)
+  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalJsonValue((value as Record<string, unknown>)[key])]))
+  return value
+}
+
+function delegationFingerprint(input: Delegation) {
+  const title = input.title ?? input.brief.trim().split(/\r?\n/, 1)[0].slice(0, 80)
+  const normalized = {
+    kind: input.kind, mode: input.mode ?? 'implement', brief: input.brief, repo: input.repo, title,
+    note: input.note ?? null, context: input.context === undefined ? null : canonicalJsonValue(input.context),
+    model: input.model?.trim() ?? null, effort: input.kind === 'agy' ? null : input.effort ?? null,
+  }
+  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex')
 }
 
 export class FleetRuntime {
@@ -412,18 +434,28 @@ export class FleetRuntime {
     }
   }
 
+  delegate(input: Delegation & { requestId: string }, signal: AbortSignal, initiatorSession: string): { ticketId: string } | DelegationConflict
   delegate(input: Delegation & { kind: 'codex' | 'ds' }, signal: AbortSignal, initiatorSession: string): { ticketId: string }
   delegate(input: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } | typeof agyDisabled
   delegate(input: Delegation, signal: AbortSignal, initiatorSession: string) {
     signal.throwIfAborted()
+    const requestId = input.requestId?.trim()
+    const fingerprint = requestId ? delegationFingerprint(input) : undefined
+    if (requestId) {
+      const previous = this.store.delegationRequest(initiatorSession, requestId)
+      if (previous) {
+        if (previous.fingerprint === fingerprint) return { ticketId: previous.ticketId }
+        return { status: 409 as const, code: 'request_conflict' as const, message: 'requestId 已被另一份不同的派工输入使用；请用新的 requestId 重试。' }
+      }
+    }
     if (input.kind === 'agy' && !this.agyEnabled) return agyDisabled
-    const ticket = this.createTicket(randomUUID(), input, initiatorSession)
+    const ticket = this.createTicket(randomUUID(), input, initiatorSession, undefined, requestId ? { initiatorSession, requestId, fingerprint: fingerprint! } : undefined)
     this.enqueue(ticket)
     return { ticketId: ticket.id }
   }
 
   private createTicket(id: string, { brief, kind, mode = 'implement', repo, title, note, context, model, effort }: Delegation,
-    initiatorSession: string, binding?: TeamBinding) {
+    initiatorSession: string, binding?: TeamBinding, request?: { initiatorSession: string; requestId: string; fingerprint: string }) {
     title ??= brief.trim().split(/\r?\n/, 1)[0].slice(0, 80)
     const { dir, branch } = this.worktrees.location({ ticketId: id, slug: ticketSlug(title) })
     const ticket = this.store.createTicket({
@@ -431,7 +463,7 @@ export class FleetRuntime {
       model: model?.trim(), effort: kind === 'agy' && !binding ? undefined : effort,
       writeScope: this.scheduler.writeScope(kind, mode), initiatorSession,
       policyRevision: this.policyRevision,
-    }, note, binding)
+    }, note, binding, request)
     if (!binding) this.recordTrace(id, { event: 'delegate', kind, mode, attempt: ticket.attempts })
     if (kind === 'agy' && effort) {
       this.recordTrace(id, { event: 'warning', message: 'effort ignored for agy', kind, attempt: ticket.attempts })

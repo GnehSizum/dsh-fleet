@@ -51,6 +51,7 @@ const delegateSchema = z.strictObject({
   title: z.string().min(1).optional(),
   note: z.string().optional(),
   context: contextSchema.optional().describe('Concise single-line facts only, up to 6000 rendered characters. Never include raw conversation, tool output or credentials.'),
+  requestId: z.string().trim().min(1).optional().describe('Optional idempotency key for this delegation request.'),
   model: modelNameSchema.optional(),
   effort: effortSchema.optional(),
 }).refine(({ kind, mode }) => mode !== 'plan' || kind === 'codex', {
@@ -72,7 +73,7 @@ export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
   const disposers: (() => void)[] = []
   const detach = () => { for (const dispose of disposers.splice(0).reverse()) dispose() }
   try {
-    disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, DeepSeek and optionally Antigravity (requires agy.enabled=true). Use mode="plan" with Codex for read-only planning. Optionally override the model and, for Codex or DeepSeek, reasoning effort. If the executor is in recommended mode (global or this session), no model/effort default is applied: as the main agent you must choose the best model (and effort for Codex/DeepSeek) for the task and pass them explicitly. A call without them returns recommendation_required plus candidates instead of creating a ticket.',
+    disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, DeepSeek and optionally Antigravity (requires agy.enabled=true). Use mode="plan" with Codex for read-only planning. Optionally override the model and, for Codex or DeepSeek, reasoning effort. If the executor is in recommended mode (global or this session), no model/effort default is applied: as the main agent you must choose the best model (and effort for Codex/DeepSeek) for the task and pass them explicitly. A call without them returns recommendation_required plus candidates instead of creating a ticket. Pass an optional requestId to make retries idempotent: the same initiator, requestId and normalized input returns the original ticket; reusing the ID for different input returns 409 request_conflict.',
       delegateSchema, async (args, signal) => {
         const gate = await fleet.recommendationGate(args, agent.id)
         return gate ?? fleet.delegate(args, signal, agent.id)
@@ -99,7 +100,8 @@ export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
     disposers.push(register(agent, 'fleet_trace', 'Read structured ticket events, newest first. Defaults to 50, up to 500.',
       z.strictObject({ ticketId: z.string(), global, limit: z.number().int().optional() }),
       ({ ticketId, limit, global }) => fleet.trace(ticketId, limit, session(global))))
-    const cancelTicket = z.strictObject({ ticketId, global, reason: z.string().min(1) })
+    const cancelTicket = z.strictObject({ ticketId, global, reason: z.string().min(1),
+      expectedGeneration: z.int().nonnegative().optional(), expectedRunId: z.string().trim().min(1).nullable().optional(), requestId: z.string().trim().min(1).optional() })
     if (fleet.teams) {
       disposers.push(register(agent, 'fleet_team_start', 'Prefer the host-issued approvalId and expectedPlanDigest for this session, or supply the exact approved DAG with approval.approvalId. Never infer approval, expand scope, or split tasks. Only approved verificationPolicy retries and reworks are allowed. Use fleet_evidence or fleet_verify for waiting tasks.',
         startSchema, (args, signal) => fleet.startTeam(args, signal, agent.id), 'Expected host-issued approvalId and expectedPlanDigest or the full approved team plan.'))
@@ -113,11 +115,11 @@ export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
       const cancel = cancelTicket.partial({ ticketId: true }).extend({ teamId: teamIdSchema.optional() })
         .refine(args => args.ticketId ? !args.teamId : !!args.teamId && args.global === undefined && !!args.reason.trim())
       disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running ticket, or cancel this session’s team and stop its active tickets.',
-        cancel, ({ ticketId, teamId, reason, global }) => teamId ? fleet.cancelTeam(teamId, reason, agent.id)
-          : fleet.cancel(ticketId!, reason, undefined, session(global)), 'Expected ticketId or session-local teamId and reason.'))
+        cancel, ({ ticketId, teamId, reason, global, ...request }) => teamId ? fleet.cancelTeam(teamId, reason, agent.id)
+          : fleet.cancel(ticketId!, reason, request, session(global)), 'Expected ticketId or session-local teamId and reason.'))
     } else {
-      disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running fleet ticket.',
-        cancelTicket, ({ ticketId, reason, global }) => fleet.cancel(ticketId, reason, undefined, session(global))))
+      disposers.push(register(agent, 'fleet_cancel', 'Cancel a queued or running fleet ticket. Optional expectedGeneration, expectedRunId and requestId fence stale or duplicate cancellation.',
+        cancelTicket, ({ ticketId, reason, global, ...request }) => fleet.cancel(ticketId, reason, request, session(global))))
     }
   } catch (error) {
     detach()

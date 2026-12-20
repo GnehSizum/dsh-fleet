@@ -291,10 +291,20 @@ function addTeams(db: DatabaseSync): void {
   }
 }
 
+function addDelegationRequests(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS delegation_requests (
+      initiator_session TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+      ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE, created_at INTEGER NOT NULL,
+      PRIMARY KEY (initiator_session, request_id)
+    );
+  `)
+}
+
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
   addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
-  addPathLeases, addReviewModels, addCostEvents, addTeams,
+  addPathLeases, addReviewModels, addCostEvents, addTeams, addDelegationRequests,
 ]
 
 function version(db: DatabaseSync): number {

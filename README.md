@@ -25,7 +25,7 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
    ```
 
 4. 重新加载插件（插件管理器会重建插件行，客户端 HMR 会推送新的前端资源），然后从侧边栏进入 **Agent Fleet**。新的状态目录应显示空派工台。
-5. 在 Web 根会话中给助手发送一条包含执行器和 Git 仓库绝对路径的请求。例如，把路径换成已至少有一次提交的测试仓库，然后发送：「用 `fleet_delegate` 将查看 README 并摘要的任务派给已登录的 Codex，仓库是 `/absolute/path/to/repo`，返回工单 ID。」在侧边栏 **Agent Fleet → 工单 → 全部** 查看结果，也可点击会话顶栏的「派工」计数打开本会话工单。无 Web 时可让助手调用 `fleet_status` 和 `fleet_collect`。
+5. 在 Web 根会话中给助手发送一条包含执行器和 Git 仓库绝对路径的请求。例如，把路径换成已至少有一次提交的测试仓库，然后发送：「用 `fleet_delegate` 将查看 README 并摘要的任务派给已登录的 Codex，仓库是 `/absolute/path/to/repo`，返回工单 ID。」在侧边栏 **Agent Fleet → 工单 → 全部** 查看结果，也可在右侧栏「派工」标签查看本会话工单。无 Web 时可让助手调用 `fleet_status` 和 `fleet_collect`。
 
 ## 核心工具与审批
 
@@ -35,6 +35,8 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 | --- | --- |
 | 派工、查询、收取报告 | `fleet_delegate`、`fleet_status`、`fleet_collect` |
 | 回答、暂停或调整并发、取消 | `fleet_answer`、`fleet_control`、`fleet_cancel` |
+
+`fleet_delegate` 可带可选的 `requestId`：同一会话、同一 `requestId` 和相同规范化输入返回原 `ticketId`；复用该 ID 但输入不同返回 409 `request_conflict`。`fleet_cancel` 可带 `expectedGeneration` / `expectedRunId` / `requestId`，只取消调用方看到的代次，过期目标不会误取消新运行。
 | 查事件、取证、记录审查、自动验证 | `fleet_trace`、`fleet_evidence`、`fleet_review`、`fleet_verify` |
 
 用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。

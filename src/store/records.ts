@@ -167,7 +167,12 @@ export abstract class TicketRecords {
     this.write(() => this.insertAudit(ticketId, actor, action, detail))
   }
 
-  createTicket(input: NewTicket, note?: string, team?: TeamBinding): Ticket {
+  delegationRequest(initiatorSession: string, requestId: string) {
+    return this.db.prepare('SELECT fingerprint, ticket_id AS ticketId FROM delegation_requests WHERE initiator_session = ? AND request_id = ?')
+      .get(initiatorSession, requestId) as { fingerprint: string; ticketId: string } | undefined
+  }
+
+  createTicket(input: NewTicket, note?: string, team?: TeamBinding, request?: { initiatorSession: string; requestId: string; fingerprint: string }): Ticket {
     const mode = input.mode ?? 'implement'
     if (mode === 'plan' && input.kind !== 'codex') throw new Error('mode="plan" requires kind="codex"')
     return this.write(() => {
@@ -184,6 +189,8 @@ export abstract class TicketRecords {
       this.insertAudit(input.id, 'main', 'delegate', mode === 'plan' ? JSON.stringify({ mode, note }) : note ?? '')
       // Publish the immutable team marker in the same transaction as the ticket.
       if (team) this.insertAudit(input.id, 'foreman', 'team_dispatch', JSON.stringify(team))
+      if (request) this.db.prepare('INSERT INTO delegation_requests (initiator_session, request_id, fingerprint, ticket_id, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(request.initiatorSession, request.requestId, request.fingerprint, input.id, now)
       return this.requireTicket(input.id)
     })
   }

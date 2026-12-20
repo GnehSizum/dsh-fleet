@@ -6,6 +6,8 @@
 
 ### Added
 
+- 按 2026-12-20 三方复盘启动 P0 实验 B：`fleet_delegate` 支持可选 `requestId`，同会话 + requestId + 规范化输入指纹幂等重放，同 ID 异内容返回 409 `request_conflict`；`fleet_cancel` 支持 `expectedGeneration` / `expectedRunId` / `requestId` 围栏，拒绝过期取消。SQLite schema v16 新增 `delegation_requests`（与建票同事务）。
+- 更新 ROADMAP 的 2026-12-20 三方复盘新计划，并校正 OPERATOR 中 P2-B「额度/模型目录已移除」的过时描述。
 - 恢复左侧栏下方的执行器额度/余额 footer：重新接入 `sidebar.footer.action`，恢复 `/fleet/api/quota` 与 Codex/Agy/DeepSeek 的额度探测服务。
 - 顶栏“派工”入口迁移到右侧边栏：新增 `fleetDispatch` tab 与 Guide 入口，紧凑视图优先适配窄栏（容器查询、自动换行、单列操作）。
 - 右侧栏派工页增加内部滚动条：高度受 tabBody 约束，列表溢出时纵向滚动，并补充细滚动条样式。

@@ -1,6 +1,6 @@
 # dsh-fleet 集群架构实施路线图
 
-> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-19 三方复盘更新后续阶段），基于 dsh-fleet 0.29.15、DSH 0.3.x。M1–M4、M5、插件精简 P0–P3、M6-A、M6-B 离线准备、成本策略 P0/P1 已完成；阶段 0 已完成证据截断防护与讨论室修复，阶段 1 离线角色闭环已完成（默认 dsh 兼容的多后端 Gate 1、Codex 只读与 Agy bwrap 空笼 Verifier、auto 跨家族路由、Agy bwrap 工作树写笼与静态团队双重显式授权、讨论室 Agy 空笼适配器/自检、根提示词模板与 E2E 清单）。余项仅剩宿主准备专用 ADC 并单独授权的真实成果 E2E；随后大型项目体验与按需 M7。团队/Agy/fallback 默认关闭，真实认证/模型调用待宿主单独授权，旧 M6-Pilot 成本比试点降级封存。
+> 状态：当前实施路线（2026-12-16 DeepSeek / Codex / Agy 三方收敛；2026-12-19、2026-12-20 三方复盘更新后续阶段），基于 dsh-fleet 0.29.28、DSH 0.3.x。**2026-12-20 已按 [架构复盘](reviews/2026-12-20-architecture-review.md) 启动 P0（实验 B 幂等派工与取消围栏；SQLite v16）。**M1–M4、M5、插件精简 P0–P3、M6-A、M6-B 离线准备、成本策略 P0/P1 已完成；阶段 0 已完成证据截断防护与讨论室修复，阶段 1 离线角色闭环已完成（默认 dsh 兼容的多后端 Gate 1、Codex 只读与 Agy bwrap 空笼 Verifier、auto 跨家族路由、Agy bwrap 工作树写笼与静态团队双重显式授权、讨论室 Agy 空笼适配器/自检、根提示词模板与 E2E 清单）。余项仅剩宿主准备专用 ADC 并单独授权的真实成果 E2E；随后大型项目体验与按需 M7。团队/Agy/fallback 默认关闭，真实认证/模型调用待宿主单独授权，旧 M6-Pilot 成本比试点降级封存。
 > 历史：Stage 0 已冻结（2026-12-13）；Stage 1 / MVP-A 实现与固定评测已完成。
 > 架构层名称：**Durable Execution Plane（DEP，持久执行平面）**；**dsh-fleet** 是当前实现。
 > 关联文档：[集群协作架构](CLUSTER-ARCHITECTURE.md)、[子代理协作计划](archive/PLAN-subagent-collaboration.md)、[验收流程](VERIFIER.md)、[Stage 1 评测](archive/EVAL-stage1.md)。
@@ -125,7 +125,17 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 - **P0（`326aa91`）**：订阅制成果优先：单票默认不限 token、低配额不暂停；生产验收与 `metering` 观测解耦；静态团队预算字段支持显式 `null`（无上限），正整数旧语义与旧计划摘要/批准/M5/M6 冻结 hash 不变。M2.5 旧 1.5×/No-Go 仅保留为历史证据，不再作为日常门禁。
 - **P1（`7aadc03`、`6ecb7a9`）**：讨论室默认不限 token、缺测继续，轮次 1–6、输出/超时/墙钟上限放宽但保留安全边界；订阅限流/额度错误改为中文人话提示，HostQuota 默认仅警告不阻断，保留显式暂停、熔断与不自动切换。角色闭环与真实适配器验证列为 P2/待宿主验证。
 
-### 后续计划（2026-12-19 三方复盘）
+### 2026-12-20 三方复盘新计划（当前，替代下方 12-19 排序）
+
+见 [架构复盘报告](reviews/2026-12-20-architecture-review.md)。**不推倒重来**：保留 DEP 单一执行主权、1 + 1 + N + 3 Gates 与宿主审批的静态 Foreman。先补操作一致性 / 证据完整性 / 可恢复观察，不从 dsh-go 照搬自由群聊、动态派活、多写者任务板或 crdt 裁决。
+
+- **P0（已启动）**：实验 B 首次派工幂等（可选 `requestId`，同会话 + requestId + 规范化输入指纹原票重放，同 ID 异内容 409 `request_conflict`；`fleet_cancel` 增加 `expectedGeneration` / `expectedRunId` / `requestId` 围栏；SQLite v16 `delegation_requests` 与建票同事务）。随后实验 A：补齐只读团队视图（等待原因、依赖、运行、证据、production/metering）与精确 Agy 审计查询；能力/隔离矩阵和文档校正。
+- **P1（阶段 2 / E1）**：`fleet_evidence_file` 分页 + 覆盖证明、分片取证 / 快照与可配置上限、node_modules 安全挂载、长命令 `doing`/`still` 宽限、长产出只读载体；轻量多语言反作弊。3–4 并发只有真实瓶颈数据后作为实验 D（默认仍 2）。macOS/Linux 隔离分级由宿主拍板，不能把 host 等同 bwrap 生产验收。
+- **P2（有测量再启动）**：SQLite 可恢复事件游标 / SSE（保留轮询回退，不从事件流重放命令）、统一待决事项/轻审批（宿主签发与一次性回执不变）、DEP/UX 窄接口边界。
+- **P3（触发式）**：M7-A 持久化集成 worktree / 人工交付摘要；M7-B Success Auditor 仅在可复现跨票语义漏检后启用。仍永不自 merge/push。
+- **明确不做**：无隔离并发写、自由 add/take/drop、失联自动转派、无锁 CRDT 结果裁决、成员自报完成 + 首成员复核、bypass 自动批准、跨设备 Relay / AgentHub、把证据绑定的工单退化为常驻聊天会话。
+
+### 后续计划（2026-12-19 三方复盘，历史）
 
 - **阶段 0（已完成）**：截断/二进制证据不得 passed（409 `evidence_truncated`、团队 `truncated_evidence`）；讨论室适配器代理/技术文本/DS 登录态/受审版本修复；Agy bwrap 空笼帮助探测见 [AGY-BWRAP-PROBE](AGY-BWRAP-PROBE.md)。
 - **阶段 1（离线角色闭环已完成 2026-12-19，`03fa54d`、`1f443f9`、`e86bbcf`、`b8a1a47`）**：多后端 Gate 1（默认 dsh 兼容；Codex 只读、Agy bwrap 空笼只读、auto 跨家族路由）；Agy bwrap 工作树写笼与双重授权团队执行（`agy.isolation: bwrap`）；模型身份/隔离审计；团队生产报告 `agy_isolation_unproven`；讨论室显式 Agy 空笼适配器与 `scripts/check-agy-cage.mjs` 自检；`docs/PRESETS.md` 根会话协调提示词与 `docs/STAGE1-E2E-SMOKE.md` 真实 E2E 清单。余项仅剩宿主准备专用 ADC 并单独授权的成果导向真实 E2E 冒烟；真实 ADC/认证/网络/模型未验证。

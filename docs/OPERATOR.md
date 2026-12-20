@@ -107,7 +107,7 @@ prompt:
 - 在「待处理」或「工单」选中一项后，宽屏在列表右侧显示详情。面板宽度小于 47rem 时进入单栏详情，可返回原列表并保留筛选、分页、滚动位置和键盘焦点。详情可回答阻塞问题、核查旧运行、取消、重试或追加说明，并查看报告、diff 产物及摘要、审查结论、权限、投递状态、审计和 trace。模型、推理强度及各自来源只读。
 - 三页顶部均显示负载和健康，正常时只显示绿点。通知投递终止、仍待补发且已失败至少三次、执行器不可用、熔断或排队超过 5 分钟均会触发告警。最多显示三条，投递告警优先。可点击执行器、熔断、排队和近期失败告警跳到「工单」并应用对应筛选。
 - 会话顶栏的「派工」按钮显示本会话工单总数，悬停可查看运行数。每 15 秒按 `session` 和 `limit=1` 读取统计。点击后在同一面板查看该会话全部工单。「待处理」计数、搜索、筛选和分页沿用会话范围。点击「查看全部会话」解除限制。健康告警跳转使用全局范围。
-- 面板每 3 秒刷新控制、列表与所选详情，每 30 秒刷新健康。页面隐藏时暂停轮询。主客户端不查询额度、模型目录或高级设置，不修改宿主标签栏。
+- 面板每 3 秒刷新控制、列表与所选详情，每 30 秒刷新健康。页面隐藏时暂停轮询。主客户端不修改宿主标签栏；派工台「设置」与右侧栏可查询模型目录、全局/会话模型默认与推荐模式（`/fleet/api/model-options`、`/fleet/api/model-defaults`），右侧栏额度 footer 读取 `/fleet/api/quota`。
 - 团队启用时，设置页显示极简只读团队列表/详情：状态、任务 DAG、已知/预算上限、冻结、集成与生产验收、取消团队；单票详情显示只读 `teamId`。团队禁用时不显示入口、不发起团队请求。
 
 Web 接口要求 loopback、同源及 `x-fleet-request: 1`。`GET /fleet/api/health` 提供 `status`、`checkedAt`、`executors`、`circuit`、`queue`、`pendingDeliveries`、`stuckDeliveries`、`droppedDeliveries` 及可选的 `lastFailure`。工单操作位于 `POST /fleet/api/tickets/:id/` 下，`answer` 接收 `{ attentionId, requestId, answer }`，`retry` 接收 `{ requestId }`，`input` 接收 `{ requestId, text }`，说明最多 4000 字符且须含非空白字符。重复提交相同请求返回首次接受的代次，重启后仍然有效。请求 ID 冲突或当前状态不允许返回 409，未知工单或问题返回 404，非法请求体返回 400。
@@ -153,9 +153,11 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 
 ### 升级到 P2-B
 
+> 2026-12-20 口径校正：以下 P2-B 条目是历史记录。0.29.24 起已恢复 `/fleet/api/quota`、`/fleet/api/model-options`、`/fleet/api/model-defaults`、右侧栏额度 footer 与派工视图；模型默认值/推荐模式见下文「模型默认值」。额度/模型目录只作观测与界面选择，不改变调度、验收或默认关闭边界。
+
 - `/fleet/api/` 下的 `quota`、`models`、`session/models`、`prompt`、`judge` 和旧重置路径已移除。通过来源校验的请求返回 404。工单、`batch/read`、`control`、`health` 继续使用原有访问校验。没有 `webServer` 时仍可用根会话工具派工、收集、验收和调整调度。
 - 旧 SQLite 的 `fleet.models`、`fleet.prompt`、`fleet.judge` 和 `session_models` 原样保留。发现旧记录时启动告警，后续执行忽略这些覆盖。如需沿用，请先核对并将需要的值写入部署配置，重启插件生效。既有报告、权限快照及 `panel`、`session` 来源仍可查看。调度控制继续持久化。此次不升级 schema。
-- Fleet 不再读取额度凭据、执行 CLI 用量或模型目录命令、发起余额查询。调度器可通过可选的 [HostQuota](../src/app/quota.ts) 读取宿主提供的即时快照。当前 DSH 入口未接入该适配器，额度视为不可用。缺失、异常或无效数据不会阻止派工，也不会被当作零余额。启用低额度暂停或调整默认阈值却没有适配器时，启动会告警。单票 token 上限和供应商错误熔断继续生效。
+- 当前（0.29.28）：额度 footer 通过 `/fleet/api/quota` 只读探测并缓存展示；模型目录通过 `/fleet/api/model-options` 读取并用于设置表单；全局/会话模型默认与推荐模式通过 `/fleet/api/model-defaults` 读写。上述数据均为观测/设置，不绕过调度、预算、隔离或验收。调度器仍可选[HostQuota](../src/app/quota.ts) 适配器作为观测来源；额度缺失、异常或无效不会阻止派工，也不会被当作零余额；单票 token 上限与供应商错误熔断继续生效。
 
 ### DSH 宿主能力
 

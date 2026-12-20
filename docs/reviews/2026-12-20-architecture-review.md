@@ -3,7 +3,9 @@
 > 参与：DeepSeek 主循环（综合）、Codex 工单 `37f69091-a8ed-44f1-98de-ca3c6dff2eca`（report 305，plan / `gpt-6.3-astra` xhigh）、Agy 工单 `4cec7154-1fe2-4237-aa0e-b3b439c8bf58`（report 304，`gemini-4-neon-xhigh`）。
 > 基线：dsh-fleet 0.29.27（`ee0c01e`）、DSH 0.3.0-rc.4、macOS host 模式；参考 dsh-go `c6b58d3`。
 > 方式：相同问题清单的独立评审 → DeepSeek 汇总裁决。评审仅读文档/源码，未运行测试、未改产品代码。评审简报见 [2026-12-20-architecture-review-brief.md](2026-12-20-architecture-review-brief.md)，dsh-go 快照见 [reference-dsh-go-2026-12-20](reference-dsh-go-2026-12-20/README.md)。
-> 状态：建议稿，待宿主拍板；当前 ROADMAP 的门禁与默认关闭边界不因此自动放宽。
+> 状态：**宿主已采纳并启动（2026-12-20）**；当前 ROADMAP 的门禁与默认关闭边界不因此自动放宽。
+
+**执行状态（2026-12-20）**：P0 实验 B 已落地在 0.29.28（`fleet_delegate` 可选 requestId 幂等 + 同 ID 异内容 409 `request_conflict`；`fleet_cancel` expectedGeneration / expectedRunId / requestId 围栏；SQLite v16 `delegation_requests`）。实验 A（只读团队视图）与能力矩阵待做。
 
 ## 0. 一句话结论
 
