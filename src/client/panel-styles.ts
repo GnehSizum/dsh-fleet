@@ -1036,4 +1036,8 @@ button.fleet-session-badge {
 .fleet-model-option svg { inline-size: 16px; block-size: 16px; }
 .fleet-model-menu-empty { margin: 0; padding: 8px; color: light-dark(#585f6b, #b0b6bf); }
 
+
+.fleet-model-recommended { display: flex; align-items: center; gap: 6px; font-size: .75rem; cursor: pointer; }
+.fleet-model-recommended input[type="checkbox"] { inline-size: 14px; block-size: 14px; margin: 0; flex: none; accent-color: var(--fleet-accent, var(--fleet-sidebar-accent)); }
+
 `

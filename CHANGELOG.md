@@ -12,6 +12,7 @@
 - 右侧栏每条工单左侧加入对应执行器 agent logo（Codex / Antigravity / DeepSeek），采用 logo + 文本两列、窄栏可换行布局。
 - 放大右栏工单 logo 至 28px，并让它与标题+状态整块文字垂直居中，成为所有文字左侧的标识。
 - 新增全局默认模型/推理强度设置（派工台设置页，默认展开）和会话级默认模型覆盖（右侧栏，默认收起、默认继承全局）；解析优先级：ticket → session → 全局 → 部署配置。
+- 新增可选的「推荐模式」：每个 agent 可在全局或会话级勾选推荐模式，不固定模型/effort；`fleet_delegate` 会要求主 agent 根据任务显式选择模型（及 Codex/DeepSeek effort）后重试，并返回候选目录。原具体模型/effort 选择完整保留。
 - 模型默认值的模型输入加入动态选择列表：恢复 model catalog（Codex `debug models`、Agy `models`、DSH `listModels`），经 `/fleet/api/model-options` 提供 datalist 候选，并保留自定义输入。
 - 模型选择列表 UI 优化：以自定义 portal 下拉替代原生 datalist，支持输入过滤、模型名称/ID、数量提示、选中勾、键盘上下/Enter/Esc 与点击外关闭；菜单不再被窄栏裁剪。
 - 修复模型菜单在滚动滚轮或点击滚动条时被关闭：移除 scroll 时关闭菜单的监听，改用 onBlur/点击外部关闭。

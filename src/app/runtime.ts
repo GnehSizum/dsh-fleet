@@ -392,6 +392,26 @@ export class FleetRuntime {
     }
   }
 
+  async recommendationGate(input: Delegation, initiatorSession: string) {
+    if (!this.modelDefaultsView(initiatorSession).recommended[input.kind]) return
+    const missing = [
+      ...(!input.model?.trim() ? ['model'] : []),
+      ...(input.kind !== 'agy' && !input.effort ? ['effort'] : []),
+    ]
+    if (missing.length === 0) return
+    await this.modelCatalog.refresh()
+    return {
+      status: 409 as const,
+      code: 'recommendation_required' as const,
+      message: '推荐模式已启用：请由主 agent 根据任务选择最合适的模型与推理强度，并在 fleet_delegate 中显式传入 model 和 effort 后重试。',
+      kind: input.kind,
+      missing,
+      candidates: this.modelCatalog.current()[input.kind].map(model => ({
+        model: model.id, name: model.name, ...(model.efforts?.length ? { efforts: model.efforts } : {}),
+      })),
+    }
+  }
+
   delegate(input: Delegation & { kind: 'codex' | 'ds' }, signal: AbortSignal, initiatorSession: string): { ticketId: string }
   delegate(input: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } | typeof agyDisabled
   delegate(input: Delegation, signal: AbortSignal, initiatorSession: string) {

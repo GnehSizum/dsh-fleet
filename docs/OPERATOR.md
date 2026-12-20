@@ -172,7 +172,7 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 
 ### 模型默认值
 
-普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析模型和推理强度。全局默认在派工台「设置」中配置（默认展开），会话默认在右侧栏「本会话模型默认」中配置（默认收起、留空即继承全局）。配置入口为 `codex.model/effort`、`agy.model`、`ds.model/reasoningEffort`。Agy 忽略推理强度。静态团队按经审批的计划冻结模型和档位。Fleet 保留参数格式及枚举校验，具体组合由执行器判定，不再预查目录。Gate 1 仍按实际模型身份检查跨家族验收。
+普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析模型和推理强度。全局默认在派工台「设置」中配置（默认展开），会话默认在右侧栏「本会话模型默认」中配置（默认收起、留空即继承全局）。配置入口为 `codex.model/effort`、`agy.model`、`ds.model/reasoningEffort`。每个 agent 还可选「推荐模式」：该层不固定模型和 effort，`fleet_delegate` 会要求主 agent 按任务显式选择 model（及 Codex/DeepSeek effort）后重试。Agy 忽略推理强度。静态团队按经审批的计划冻结模型和档位。Fleet 保留参数格式及枚举校验，具体组合由执行器判定，不再预查目录。Gate 1 仍按实际模型身份检查跨家族验收。
 
 面板「重试」沿用本票覆盖。需修正单次模型时，可通过 `POST /fleet/api/tickets/:id/retry` 同时发送 `requestId`、`expectedGeneration`、`expectedRunId` 和 `overrides: {model, effort?}`。字段传 `null` 表示清除对应单次覆盖。
 

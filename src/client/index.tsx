@@ -130,6 +130,8 @@ const zh = {
   resetModelDefaults: '恢复为继承全局', modelDefaultsSaveError: '模型默认值保存失败；请检查模型名称和推理强度。',
   agyEffortModelOnly: 'Antigravity 的推理档位由模型 ID 决定，不使用推理强度。',
   modelMenuCount: '共 {count} 个模型', modelMenuNoMatch: '没有匹配的模型，可直接使用当前输入。', modelMenuToggle: '展开模型列表',
+  recommendedMode: '推荐模式（由主 agent 按任务选择）', recommendedModeShort: '推荐模式 · 主 agent 按任务选择',
+  recommendedModeHelp: '此层不固定模型和推理强度。主 agent 派工时需按任务明确选择 model（和 Codex/DeepSeek 的 effort）后重试。',
   ticket: '单次', panelSource: '全局覆盖', sessionSource: '会话', config: '配置', warning: '警告', model_reported: '执行器报告模型',
   revision: '修订号 {revision}', runGeneration: '代次',
   agyBoundary: 'Antigravity 在独立 worktree 中运行，但没有可验证的强制只读隔离；越界写入告警可能晚于落盘。合并或采纳前请检查 diff。',
@@ -246,6 +248,8 @@ const en: Record<keyof typeof zh, string> = {
   resetModelDefaults: 'Reset to inherited', modelDefaultsSaveError: 'Could not save model defaults; check the model name and reasoning effort.',
   agyEffortModelOnly: 'Antigravity selects its reasoning level through the model ID; effort is not used.',
   modelMenuCount: '{count} models', modelMenuNoMatch: 'No matching model. The current input is still usable.', modelMenuToggle: 'Open model list',
+  recommendedMode: 'Recommended mode (main agent chooses per task)', recommendedModeShort: 'Recommended · chosen by main agent',
+  recommendedModeHelp: 'No model or effort is fixed at this level. When delegating, the main agent must choose the best model (and effort for Codex/DeepSeek) for the task and pass them explicitly.',
   ticket: 'Dispatch', panelSource: 'Global override', sessionSource: 'Session', config: 'Configuration', warning: 'Warning', model_reported: 'Executor reported model',
   revision: 'Revision {revision}', runGeneration: 'Generation',
   agyBoundary: 'Antigravity runs in an isolated worktree but has no enforced read-only sandbox. Out-of-scope writes can land before the warning; inspect the diff before merging.',
@@ -1675,7 +1679,7 @@ function ticketCountPath(sessionId?: string, needs = false) {
   return `${api}?${query}`
 }
 
-type ModelDraft = Record<AgentKind, { model: string; effort: string }>
+type ModelDraft = Record<AgentKind, { model: string; effort: string; recommended: boolean }>
 type ModelPlaceholderData = ModelDefaultsView
 
 function modelDefaultsPath(sessionId?: string) {
@@ -1684,9 +1688,9 @@ function modelDefaultsPath(sessionId?: string) {
 
 function draftFromModelOverrides(overrides?: ModelOverrides): ModelDraft {
   return {
-    codex: { model: overrides?.codex?.model ?? '', effort: overrides?.codex?.effort ?? '' },
-    agy: { model: overrides?.agy?.model ?? '', effort: '' },
-    ds: { model: overrides?.ds?.model ?? '', effort: overrides?.ds?.effort ?? '' },
+    codex: { model: overrides?.codex?.model ?? '', effort: overrides?.codex?.effort ?? '', recommended: overrides?.codex?.recommended === true },
+    agy: { model: overrides?.agy?.model ?? '', effort: '', recommended: overrides?.agy?.recommended === true },
+    ds: { model: overrides?.ds?.model ?? '', effort: overrides?.ds?.effort ?? '', recommended: overrides?.ds?.recommended === true },
   }
 }
 
@@ -1697,19 +1701,24 @@ function modelOverridesFromDraft(draft: ModelDraft): ModelOverrides {
   const agyModel = draft.agy.model.trim()
   const codexEffort = draft.codex.effort as ReasoningEffort | ''
   const dsEffort = draft.ds.effort as ReasoningEffort | ''
-  if (codexModel || codexEffort) result.codex = { ...(codexModel ? { model: codexModel } : {}), ...(codexEffort ? { effort: codexEffort } : {}) }
-  if (agyModel) result.agy = { model: agyModel }
-  if (dsModel || dsEffort) result.ds = { ...(dsModel ? { model: dsModel } : {}), ...(dsEffort ? { effort: dsEffort } : {}) }
+  if (draft.codex.recommended) result.codex = { recommended: true }
+  else if (codexModel || codexEffort) result.codex = { ...(codexModel ? { model: codexModel } : {}), ...(codexEffort ? { effort: codexEffort } : {}) }
+  if (draft.agy.recommended) result.agy = { recommended: true }
+  else if (agyModel) result.agy = { model: agyModel }
+  if (draft.ds.recommended) result.ds = { recommended: true }
+  else if (dsModel || dsEffort) result.ds = { ...(dsModel ? { model: dsModel } : {}), ...(dsEffort ? { effort: dsEffort } : {}) }
   return result
 }
 
-function modelPlaceholder(data: ModelPlaceholderData, kind: AgentKind, t: T) {
+function modelPlaceholder(data: ModelPlaceholderData, kind: AgentKind, t: T, inheritedRecommended = false) {
+  if (inheritedRecommended) return t('recommendedModeShort')
   const value = data.global[kind]?.model ?? data.defaults[kind].model
   return value || (kind === 'codex' ? t('modelCliDefault') : '')
 }
 
-function effortPlaceholder(data: ModelPlaceholderData, kind: AgentKind): string {
+function effortPlaceholder(data: ModelPlaceholderData, kind: AgentKind, t: T, inheritedRecommended = false): string {
   if (kind === 'agy') return ''
+  if (inheritedRecommended) return t('recommendedModeShort')
   const global = data.global[kind] as { effort?: string } | undefined
   const fallback = kind === 'codex' ? data.defaults.codex.effort : data.defaults.ds.effort
   return global?.effort ?? fallback ?? ''
@@ -1851,19 +1860,28 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
     <div className="fleet-model-grid">
       {executorKinds.map(kind => <fieldset key={kind} className="fleet-model-group" disabled={saving}>
         <legend><img className="fleet-model-group-logo" src={agentLogos[kind].src} alt="" aria-hidden="true" />{agentLogos[kind].name}</legend>
-        <label className="fleet-field">{t('model')}
-          <ModelField t={t} value={draft[kind].model} options={modelOptions.data?.models[kind] ?? []}
-            placeholder={modelPlaceholder(data, kind, t)} disabled={saving}
-            onChange={(model) => setDraft(current => ({ ...current, [kind]: { ...current[kind], model } }))} />
+        <label className="fleet-model-recommended">
+          <input type="checkbox" checked={draft[kind].recommended} disabled={saving}
+            onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], recommended: event.currentTarget.checked } }))} />
+          {t('recommendedMode')}
         </label>
-        {kind === 'agy'
-          ? <p className="fleet-muted fleet-model-note">{t('agyEffortModelOnly')}</p>
-          : <label className="fleet-field">{t('effort')}
-              <select value={draft[kind].effort} onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], effort: event.currentTarget.value } }))}>
-                <option value="">{t(sessionId === undefined ? 'inheritDeployment' : 'inheritGlobal')}{' · ' + effortPlaceholder(data, kind)}</option>
-                {reasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
-              </select>
-            </label>}
+        {draft[kind].recommended
+          ? <p className="fleet-muted fleet-model-note">{t('recommendedModeHelp')}</p>
+          : <>
+              <label className="fleet-field">{t('model')}
+                <ModelField t={t} value={draft[kind].model} options={modelOptions.data?.models[kind] ?? []}
+                  placeholder={modelPlaceholder(data, kind, t, sessionId !== undefined && data.recommended[kind])} disabled={saving}
+                  onChange={(model) => setDraft(current => ({ ...current, [kind]: { ...current[kind], model } }))} />
+              </label>
+              {kind === 'agy'
+                ? <p className="fleet-muted fleet-model-note">{t('agyEffortModelOnly')}</p>
+                : <label className="fleet-field">{t('effort')}
+                    <select value={draft[kind].effort} onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], effort: event.currentTarget.value } }))}>
+                      <option value="">{t(sessionId === undefined ? 'inheritDeployment' : 'inheritGlobal')}{' · ' + effortPlaceholder(data, kind, t, sessionId !== undefined && data.recommended[kind])}</option>
+                      {reasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+                    </select>
+                  </label>}
+            </>}
       </fieldset>)}
     </div>
     <div className="fleet-form-actions">

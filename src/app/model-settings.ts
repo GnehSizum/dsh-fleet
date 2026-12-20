@@ -42,9 +42,9 @@ export function resolveExecutionConfig(
 }
 
 export const modelOverridesSchema = z.strictObject({
-  codex: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional() }).optional(),
-  agy: z.strictObject({ model: modelNameSchema.optional() }).optional(),
-  ds: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional() }).optional(),
+  codex: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional(), recommended: z.boolean().optional() }).optional(),
+  agy: z.strictObject({ model: modelNameSchema.optional(), recommended: z.boolean().optional() }).optional(),
+  ds: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional(), recommended: z.boolean().optional() }).optional(),
 })
 export type ModelOverrides = z.output<typeof modelOverridesSchema>
 export interface ModelDefaultsView {
@@ -52,6 +52,7 @@ export interface ModelDefaultsView {
   global: ModelOverrides
   session?: ModelOverrides
   effective: Record<AgentKind, ExecutionConfig>
+  recommended: Record<AgentKind, boolean>
 }
 
 export const modelDefaultsKey = 'fleet.model.defaults'
@@ -67,9 +68,17 @@ export function parseModelOverrides(raw: string | undefined): ModelOverrides {
   }
 }
 
+export function recommendedMode(kind: AgentKind, global?: ModelOverrides, session?: ModelOverrides): boolean {
+  const own = session?.[kind] as { model?: string; effort?: string; recommended?: boolean } | undefined
+  if (own?.recommended === true) return true
+  if (own?.model?.trim() || own?.effort) return false
+  return global?.[kind]?.recommended === true
+}
+
 export function modelDefaultsView(defaults: ModelDefaults, global: ModelOverrides, session?: ModelOverrides): ModelDefaultsView {
   const effective = Object.fromEntries(executorKinds.map(kind => [
     kind, resolveExecutionConfig(kind, defaults[kind], global[kind], session?.[kind]),
   ])) as Record<AgentKind, ExecutionConfig>
-  return { defaults, global, ...(session === undefined ? {} : { session }), effective }
+  const recommended = Object.fromEntries(executorKinds.map(kind => [kind, recommendedMode(kind, global, session)])) as Record<AgentKind, boolean>
+  return { defaults, global, ...(session === undefined ? {} : { session }), effective, recommended }
 }
