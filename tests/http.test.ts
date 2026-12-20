@@ -45,6 +45,8 @@ function fixture(server = endpoint) {
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
     health: vi.fn<Parameters<typeof fleetRoute>[1]['health']>(),
     quota: vi.fn<Parameters<typeof fleetRoute>[1]['quota']>() as unknown as FleetRuntime['quota'],
+    modelDefaultsView: vi.fn<FleetRuntime['modelDefaultsView']>() as unknown as FleetRuntime['modelDefaultsView'],
+    setModelDefaults: vi.fn<FleetRuntime['setModelDefaults']>() as unknown as FleetRuntime['setModelDefaults'],
   }
   const route = fleetRoute(server, fleet)
   return {
@@ -755,4 +757,25 @@ it('serves the restored quota endpoint and validates source and method', async (
   quotaMock.mockClear()
   expect((await call('/fleet/api/quota?source=invalid')).status).toBe(400)
   expect(fleet.quota).not.toHaveBeenCalled()
+})
+
+it('serves and updates global or per-session model defaults', async () => {
+  const { fleet, call } = fixture()
+  const view = { defaults: {}, global: {}, effective: {} }
+  const viewMock = fleet.modelDefaultsView as unknown as ReturnType<typeof vi.fn>
+  const setMock = fleet.setModelDefaults as unknown as ReturnType<typeof vi.fn>
+  viewMock.mockReturnValue(view)
+  setMock.mockReturnValue(view)
+
+  expect(await call('/fleet/api/model-defaults')).toEqual({ status: 200, payload: view })
+  expect(fleet.modelDefaultsView).toHaveBeenCalledWith(undefined)
+  expect(await call('/fleet/api/model-defaults?session=root')).toEqual({ status: 200, payload: view })
+  expect(fleet.modelDefaultsView).toHaveBeenCalledWith('root')
+  expect((await call('/fleet/api/model-defaults?session=')).status).toBe(400)
+
+  const update = { codex: { model: 'gpt-test', effort: 'high' } }
+  const result = await call('/fleet/api/model-defaults?session=root', { method: 'POST', body: JSON.stringify(update), headers: { ...headers, 'content-type': 'application/json' } })
+  expect(result).toEqual({ status: 200, payload: view })
+  expect(fleet.setModelDefaults).toHaveBeenCalledWith(update, 'root')
+  expect((await call('/fleet/api/model-defaults', { method: 'POST', body: JSON.stringify({ codex: { model: '  ' } }) })).status).toBe(400)
 })

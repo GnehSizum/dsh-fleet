@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { maxModelLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
+import { executorKinds, maxModelLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
 
 export const modelNameSchema = z.string().min(1).max(maxModelLength).regex(/\S/, 'Model must contain nonblank text')
 export const effortSchema = z.enum(reasoningEfforts)
@@ -26,13 +26,50 @@ export interface ExecutionConfig {
 }
 
 export function resolveExecutionConfig(
-  kind: AgentKind, defaults: { model?: string | null; effort?: ReasoningEffort }, ticket?: ModelOptions,
+  kind: AgentKind, defaults: { model?: string | null; effort?: ReasoningEffort },
+  panel?: ModelOptions, session?: ModelOptions, ticket?: ModelOptions,
 ): ExecutionConfig {
   const ticketModel = ticket?.model?.trim()
-  const effort = kind === 'agy' ? null : ticket?.effort ?? defaults.effort ?? null
+  const sessionModel = session?.model?.trim()
+  const panelModel = panel?.model?.trim()
+  const model = ticketModel || sessionModel || panelModel || defaults.model?.trim() || null
+  const effort = kind === 'agy' ? null : ticket?.effort ?? session?.effort ?? panel?.effort ?? defaults.effort ?? null
   return {
-    model: ticketModel || defaults.model?.trim() || null, effort,
-    modelSource: ticketModel ? 'ticket' : 'config',
-    effortSource: effort === null ? null : ticket?.effort ? 'ticket' : 'config',
+    model, effort,
+    modelSource: ticketModel ? 'ticket' : sessionModel ? 'session' : panelModel ? 'panel' : 'config',
+    effortSource: effort === null ? null : ticket?.effort ? 'ticket' : session?.effort ? 'session' : panel?.effort ? 'panel' : 'config',
   }
+}
+
+export const modelOverridesSchema = z.strictObject({
+  codex: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional() }).optional(),
+  agy: z.strictObject({ model: modelNameSchema.optional() }).optional(),
+  ds: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional() }).optional(),
+})
+export type ModelOverrides = z.output<typeof modelOverridesSchema>
+export interface ModelDefaultsView {
+  defaults: ModelDefaults
+  global: ModelOverrides
+  session?: ModelOverrides
+  effective: Record<AgentKind, ExecutionConfig>
+}
+
+export const modelDefaultsKey = 'fleet.model.defaults'
+export function sessionModelDefaultsKey(sessionId: string) { return `${modelDefaultsKey}.session.${sessionId}` }
+
+export function parseModelOverrides(raw: string | undefined): ModelOverrides {
+  if (!raw) return {}
+  try {
+    const parsed = modelOverridesSchema.safeParse(JSON.parse(raw))
+    return parsed.success ? parsed.data : {}
+  } catch {
+    return {}
+  }
+}
+
+export function modelDefaultsView(defaults: ModelDefaults, global: ModelOverrides, session?: ModelOverrides): ModelDefaultsView {
+  const effective = Object.fromEntries(executorKinds.map(kind => [
+    kind, resolveExecutionConfig(kind, defaults[kind], global[kind], session?.[kind]),
+  ])) as Record<AgentKind, ExecutionConfig>
+  return { defaults, global, ...(session === undefined ? {} : { session }), effective }
 }

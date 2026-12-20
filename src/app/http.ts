@@ -4,12 +4,13 @@ import { z } from 'zod'
 import { defaultTicketLimit, maxTicketLimit, ticketStateFilters } from '../store/db.ts'
 import { maxBatchReadSize } from '../contracts.ts'
 import { teamIdSchema } from '../team/plan.ts'
+import { modelOverridesSchema } from './model-settings.ts'
 import { controlUpdateSchema } from './control.ts'
 import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
 type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
-  'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota'>
+  'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota' | 'modelDefaultsView' | 'setModelDefaults'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const teamCancelBody = z.strictObject({ reason: trimmedText.optional() })
 const readReceiptBody = z.strictObject({ reportId: z.string().max(20).regex(/^-?(0|[1-9]\d*)$/) }).partial()
@@ -121,6 +122,22 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           }
           const force = req.method === 'POST'
           json(res, 200, source ? await fleet.quota(force, source.data) : await fleet.quota(force))
+        } else if ((req.method === 'GET' || req.method === 'POST') && pathname === '/fleet/api/model-defaults') {
+          const session = url.searchParams.get('session') ?? undefined
+          if (session !== undefined && (!session.trim() || session.length > 512)) {
+            json(res, 400, { error: 'Invalid Fleet session' })
+            return
+          }
+          if (req.method === 'GET') {
+            json(res, 200, fleet.modelDefaultsView(session))
+          } else {
+            const parsed = modelOverridesSchema.safeParse(await readBody(req))
+            if (!parsed.success) {
+              json(res, 400, { error: 'Invalid Fleet model defaults' })
+              return
+            }
+            json(res, 200, fleet.setModelDefaults(parsed.data, session))
+          }
         } else if (req.method === 'GET' && pathname === '/fleet/api/control') {
           json(res, 200, fleet.control())
         } else if (req.method === 'POST' && pathname === '/fleet/api/control') {

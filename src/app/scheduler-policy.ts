@@ -4,7 +4,7 @@ import type { AgentKind } from '../contracts.ts'
 import type { RunResult, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
 import type { Ticket, TicketStore } from '../store/db.ts'
-import { resolveExecutionConfig, ticketOverrides, type ExecutionConfig } from './model-settings.ts'
+import { modelDefaultsKey, parseModelOverrides, resolveExecutionConfig, sessionModelDefaultsKey, ticketOverrides, type ExecutionConfig } from './model-settings.ts'
 import type { Job, AdapterDefaults, SchedulerOptions } from './scheduler-job.ts'
 
 // Never infer retry permission from worker summaries or diagnostic text.
@@ -85,10 +85,12 @@ export class DispatchPolicy {
     // Approved tasks are pinned, including any legacy null model. Never re-resolve them on restart.
     // Preserve the plan field for ledger equality. ACP selects effort via model ID only.
     if (approved && ticket.kind === 'agy') {
-      return { ...resolveExecutionConfig(ticket.kind, {}, ticket), effort: ticket.effort ?? null }
+      return { ...resolveExecutionConfig(ticket.kind, {}, undefined, undefined, ticket), effort: ticket.effort ?? null }
     }
-    return approved ? resolveExecutionConfig(ticket.kind, {}, ticket)
-      : resolveExecutionConfig(ticket.kind, settings, ticketOverrides(ticket))
+    if (approved) return resolveExecutionConfig(ticket.kind, {}, undefined, undefined, ticket)
+    const global = parseModelOverrides(this.store.getSetting(modelDefaultsKey))
+    const session = ticket.initiatorSession === undefined ? undefined : parseModelOverrides(this.store.getSetting(sessionModelDefaultsKey(ticket.initiatorSession)))
+    return resolveExecutionConfig(ticket.kind, settings, global[ticket.kind], session?.[ticket.kind], ticketOverrides(ticket))
   }
 
   tokenLimit(ticketId: string) {

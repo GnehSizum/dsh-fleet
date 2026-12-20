@@ -9,13 +9,13 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import type { FleetControlUpdate } from '../app/control.ts'
 import type { ReviewSummary } from '../app/review.ts'
 import type { FleetHealth } from '../app/health.ts'
-import type { ExecutionConfig } from '../app/model-settings.ts'
+import type { ExecutionConfig, ModelDefaultsView, ModelOverrides } from '../app/model-settings.ts'
 import type { AnswerRequest, AppendInputRequest, RetryRequest } from '../app/requests.ts'
 import type { FleetQuota } from '../app/quota-probe.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 import { QuotaFooter, quotaEn, quotaZh } from './quota.tsx'
 import type { TraceEvent } from '../app/trace.ts'
-import { executorKinds, maxInputLength, type AgentKind } from '../contracts.ts'
+import { executorKinds, maxInputLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
 import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
 import {
   teamListPath, adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
@@ -120,8 +120,14 @@ const zh = {
   deliveryAttempts: '失败计数 {count}', deliveryLastError: '末次错误',
   controlLoadError: '无法加载派工控制。',
   controlSaveError: '无法更新派工控制。', invalidLimits: '并发上限须为大于等于 1 的整数。',
-  settings: '设置', settingsIntro: '暂停和并发上限对所有会话生效。模型、提示词和审查策略请通过部署配置管理。', dispatchControl: '派工控制', saved: '已保存',
+  settings: '设置', settingsIntro: '暂停和并发上限对所有会话生效。默认模型可在下方全局配置；提示词和审查策略仍通过部署配置管理。', dispatchControl: '派工控制', saved: '已保存',
   model: '模型', effort: '推理强度', modelDefault: '执行器默认', executionConfig: '执行配置', noExecutionConfig: '暂无记录',
+  modelDefaultsGlobal: '全局默认模型与推理强度', modelDefaultsSession: '本会话模型默认', saveDefaults: '保存默认模型',
+  modelDefaultsGlobalHelp: '留空时使用部署配置默认。此处修改全局生效；已有工单的显式覆盖仍优先。',
+  modelDefaultsSessionHelp: '默认继承全局配置；填写后仅覆盖当前会话，不影响其他会话。',
+  inheritGlobal: '继承全局', inheritDeployment: '继承部署默认', modelCliDefault: 'Codex CLI 默认',
+  resetModelDefaults: '恢复为继承全局', modelDefaultsSaveError: '模型默认值保存失败；请检查模型名称和推理强度。',
+  agyEffortModelOnly: 'Antigravity 的推理档位由模型 ID 决定，不使用推理强度。',
   ticket: '单次', panelSource: '全局覆盖', sessionSource: '会话', config: '配置', warning: '警告', model_reported: '执行器报告模型',
   revision: '修订号 {revision}', runGeneration: '代次',
   agyBoundary: 'Antigravity 在独立 worktree 中运行，但没有可验证的强制只读隔离；越界写入告警可能晚于落盘。合并或采纳前请检查 diff。',
@@ -229,8 +235,14 @@ const en: Record<keyof typeof zh, string> = {
   deliveryAttempts: '{count} recorded failures', deliveryLastError: 'Last error',
   controlLoadError: 'Could not load dispatch controls.',
   controlSaveError: 'Could not update dispatch controls.', invalidLimits: 'Limits must be whole numbers of at least 1.',
-  settings: 'Settings', settingsIntro: 'Pause and concurrency limits apply to all sessions. Manage models, prompts and review policies through the deployment configuration.', dispatchControl: 'Dispatch controls', saved: 'Saved',
+  settings: 'Settings', settingsIntro: 'Pause and concurrency limits apply to all sessions. Default models are configured below; prompts and review policies still use deployment configuration.', dispatchControl: 'Dispatch controls', saved: 'Saved',
   model: 'Model', effort: 'Reasoning effort', modelDefault: 'Executor default', executionConfig: 'Execution configuration', noExecutionConfig: 'No launch data',
+  modelDefaultsGlobal: 'Global default models and reasoning effort', modelDefaultsSession: 'Session model defaults', saveDefaults: 'Save model defaults',
+  modelDefaultsGlobalHelp: 'Leave blank to use deployment defaults. Changes apply globally; explicit per-ticket overrides still win.',
+  modelDefaultsSessionHelp: 'Inherits global defaults by default; a value set here overrides only this session.',
+  inheritGlobal: 'Inherit global', inheritDeployment: 'Inherit deployment default', modelCliDefault: 'Codex CLI default',
+  resetModelDefaults: 'Reset to inherited', modelDefaultsSaveError: 'Could not save model defaults; check the model name and reasoning effort.',
+  agyEffortModelOnly: 'Antigravity selects its reasoning level through the model ID; effort is not used.',
   ticket: 'Dispatch', panelSource: 'Global override', sessionSource: 'Session', config: 'Configuration', warning: 'Warning', model_reported: 'Executor reported model',
   revision: 'Revision {revision}', runGeneration: 'Generation',
   agyBoundary: 'Antigravity runs in an isolated worktree but has no enforced read-only sandbox. Out-of-scope writes can land before the warning; inspect the diff before merging.',
@@ -282,7 +294,7 @@ class FleetHttpError extends Error {
 }
 
 async function request<T>(path: string, signal: AbortSignal, method = 'GET',
-  body?: { reason: string } | FleetControlUpdate | TicketActionBody | { ticketIds: string[] },
+  body?: { reason: string } | FleetControlUpdate | TicketActionBody | { ticketIds: string[] } | ModelOverrides,
 ): Promise<T> {
   const headers: Record<string, string> = { 'x-fleet-request': '1' }
   if (body !== undefined) headers['content-type'] = 'application/json'
@@ -1646,6 +1658,7 @@ function Panel({ t, initialSession }: { t: T; initialSession?: string }) {
         aria-labelledby={tabId('settings')} hidden={activeTab !== 'settings'} tabIndex={0}>
         <TeamPanel tab={activeTab} team={control.data?.team} revision={revision} t={t} onChange={refresh} />
         <DispatchSettings t={t} control={control} />
+        <GlobalModelDefaults t={t} />
         <DispatchHelp t={t} />
       </div>
     </div>
@@ -1659,11 +1672,127 @@ function ticketCountPath(sessionId?: string, needs = false) {
   return `${api}?${query}`
 }
 
+type ModelDraft = Record<AgentKind, { model: string; effort: string }>
+type ModelPlaceholderData = ModelDefaultsView
+
+function modelDefaultsPath(sessionId?: string) {
+  return '/fleet/api/model-defaults' + (sessionId === undefined ? '' : '?session=' + encodeURIComponent(sessionId))
+}
+
+function draftFromModelOverrides(overrides?: ModelOverrides): ModelDraft {
+  return {
+    codex: { model: overrides?.codex?.model ?? '', effort: overrides?.codex?.effort ?? '' },
+    agy: { model: overrides?.agy?.model ?? '', effort: '' },
+    ds: { model: overrides?.ds?.model ?? '', effort: overrides?.ds?.effort ?? '' },
+  }
+}
+
+function modelOverridesFromDraft(draft: ModelDraft): ModelOverrides {
+  const result: ModelOverrides = {}
+  const codexModel = draft.codex.model.trim()
+  const dsModel = draft.ds.model.trim()
+  const agyModel = draft.agy.model.trim()
+  const codexEffort = draft.codex.effort as ReasoningEffort | ''
+  const dsEffort = draft.ds.effort as ReasoningEffort | ''
+  if (codexModel || codexEffort) result.codex = { ...(codexModel ? { model: codexModel } : {}), ...(codexEffort ? { effort: codexEffort } : {}) }
+  if (agyModel) result.agy = { model: agyModel }
+  if (dsModel || dsEffort) result.ds = { ...(dsModel ? { model: dsModel } : {}), ...(dsEffort ? { effort: dsEffort } : {}) }
+  return result
+}
+
+function modelPlaceholder(data: ModelPlaceholderData, kind: AgentKind, t: T) {
+  const value = data.global[kind]?.model ?? data.defaults[kind].model
+  return value || (kind === 'codex' ? t('modelCliDefault') : '')
+}
+
+function effortPlaceholder(data: ModelPlaceholderData, kind: AgentKind): string {
+  if (kind === 'agy') return ''
+  const global = data.global[kind] as { effort?: string } | undefined
+  const fallback = kind === 'codex' ? data.defaults.codex.effort : data.defaults.ds.effort
+  return global?.effort ?? fallback ?? ''
+}
+
+function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
+  t: T; data: ModelDefaultsView; sessionId?: string; onSaved: (view: ModelDefaultsView) => void
+}) {
+  const [draft, setDraft] = useState<ModelDraft>(() => draftFromModelOverrides(sessionId === undefined ? data.global : data.session))
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState(false)
+  const [saved, showSaved] = useSavedNotice()
+  const path = modelDefaultsPath(sessionId)
+
+  async function persist(value: ModelOverrides) {
+    if (saving) return
+    setSaving(true); setError(false)
+    try {
+      const view = await request<ModelDefaultsView>(path, new AbortController().signal, 'POST', value)
+      setDraft(draftFromModelOverrides(sessionId === undefined ? view.global : view.session))
+      onSaved(view)
+      showSaved()
+    } catch {
+      setError(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <form className="fleet-model-defaults" onSubmit={(event) => { event.preventDefault(); void persist(modelOverridesFromDraft(draft)) }}>
+    <div className="fleet-model-grid">
+      {executorKinds.map(kind => <fieldset key={kind} className="fleet-model-group" disabled={saving}>
+        <legend><img className="fleet-model-group-logo" src={agentLogos[kind].src} alt="" aria-hidden="true" />{agentLogos[kind].name}</legend>
+        <label className="fleet-field">{t('model')}
+          <input value={draft[kind].model} maxLength={120} placeholder={modelPlaceholder(data, kind, t)}
+            onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], model: event.currentTarget.value } }))} />
+        </label>
+        {kind === 'agy'
+          ? <p className="fleet-muted fleet-model-note">{t('agyEffortModelOnly')}</p>
+          : <label className="fleet-field">{t('effort')}
+              <select value={draft[kind].effort} onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], effort: event.currentTarget.value } }))}>
+                <option value="">{t(sessionId === undefined ? 'inheritDeployment' : 'inheritGlobal')}{' · ' + effortPlaceholder(data, kind)}</option>
+                {reasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+              </select>
+            </label>}
+      </fieldset>)}
+    </div>
+    <div className="fleet-form-actions">
+      <button className="fleet-primary" type="submit" disabled={saving}>{t('saveDefaults')}</button>
+      {sessionId !== undefined && <button type="button" disabled={saving} onClick={() => { setDraft(draftFromModelOverrides(undefined)); void persist({}) }}>{t('resetModelDefaults')}</button>}
+      <SavedNotice saved={saved} t={t} />
+    </div>
+    {error && <p className="fleet-error" role="alert">{t('modelDefaultsSaveError')}</p>}
+  </form>
+}
+
+function GlobalModelDefaults({ t }: { t: T }) {
+  const [open, setOpen] = useState(true)
+  const { data, error, replaceData } = usePolling<ModelDefaultsView>('/fleet/api/model-defaults', 0, 30_000)
+  return <section className="fleet-settings-section">
+    <details className="fleet-model-defaults-details" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{t('modelDefaultsGlobal')}</summary>
+      <p className="fleet-muted">{t('modelDefaultsGlobalHelp')}</p>
+      {error ? <p className="fleet-error" role="alert">{t('loadError')}</p> : !data ? <p role="status">{t('loading')}</p>
+        : <ModelDefaultsForm t={t} data={data} onSaved={replaceData} />}
+    </details>
+  </section>
+}
+
+function SessionModelDefaults({ sessionId, t }: { sessionId: string; t: T }) {
+  const [open, setOpen] = useState(false)
+  const { data, error, replaceData } = usePolling<ModelDefaultsView>(modelDefaultsPath(sessionId), 0, 30_000)
+  return <details className="fleet-sidebar-model-defaults" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>{t('modelDefaultsSession')}</summary>
+    <p className="fleet-sidebar-model-help">{t('modelDefaultsSessionHelp')}</p>
+    {error ? <p role="alert">{t('loadError')}</p> : !data ? <p role="status">{t('loading')}</p>
+      : <ModelDefaultsForm t={t} data={data} sessionId={sessionId} onSaved={replaceData} />}
+  </details>
+}
+
 function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openPanel: () => void; t: T }) {
   const path = `${api}?${new URLSearchParams({ session: sessionId, limit: '50' })}`
   const { data, error, refresh } = usePolling<TicketList>(path, 0, 15_000)
   const status = error ? t('loadError') : data ? t('sessionCount', { total: data.total, running: data.running ?? 0 }) : t('loading')
   return <div className="fleet-sidebar-shell"><section className="fleet-sidebar-dispatch" aria-label={t('sessionFleet')}>
+    <SessionModelDefaults sessionId={sessionId} t={t} />
     <header className="fleet-sidebar-head">
       <div>
         <h2>{t('sessionFleet')}</h2>

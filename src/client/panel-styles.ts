@@ -987,4 +987,32 @@ button.fleet-session-badge {
   .fleet-sidebar-ticket-meta { font-size: .6875rem; }
 }
 
+
+/* Global and per-session model default editors. */
+.fleet-model-defaults { display: grid; gap: 8px; min-inline-size: 0; }
+.fleet-model-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-inline-size: 0; }
+.fleet-model-group { min-inline-size: 0; margin: 0; padding: 8px 10px 10px; border: 1px solid var(--fleet-line, var(--fleet-sidebar-line, rgb(128 128 128 / 25%))); border-radius: 10px; }
+.fleet-model-group legend { display: flex; align-items: center; gap: 6px; padding-inline: 4px; font-size: .8125rem; font-weight: 600; }
+.fleet-model-group-logo { inline-size: 16px; block-size: 16px; object-fit: contain; }
+.fleet-model-group .fleet-field { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: .75rem; }
+.fleet-model-group :is(input, select) { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; }
+.fleet-model-group .fleet-model-note { font-size: .72rem; line-height: 1.35; }
+.fleet-model-defaults .fleet-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.fleet-model-defaults-details > summary { cursor: pointer; font-weight: 600; }
+.fleet-model-defaults-details > summary:focus-visible { outline: 2px solid var(--fleet-accent); outline-offset: 2px; }
+.fleet-panel .fleet-model-defaults { margin-block-start: .5rem; }
+@container fleet-panel (width < 46rem) { .fleet-panel .fleet-model-grid { grid-template-columns: minmax(0, 1fr); } }
+.fleet-sidebar-model-defaults { padding: 6px 8px; border: 1px solid var(--fleet-sidebar-line); border-radius: 8px; background: var(--fleet-sidebar-card); font-size: .75rem; }
+.fleet-sidebar-model-defaults > summary { display: flex; align-items: center; min-block-size: 28px; font-weight: 600; cursor: pointer; }
+.fleet-sidebar-model-help { margin: 4px 0 8px; color: var(--fleet-sidebar-muted); font-size: .72rem; }
+.fleet-sidebar-model-defaults .fleet-model-grid { grid-template-columns: minmax(0, 1fr); }
+.fleet-sidebar-model-defaults .fleet-model-group { border-color: var(--fleet-sidebar-line); }
+.fleet-sidebar-model-defaults .fleet-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fleet-sidebar-model-defaults .fleet-field { display: grid; gap: 4px; min-inline-size: 0; }
+.fleet-sidebar-model-defaults .fleet-muted { color: var(--fleet-sidebar-muted); }
+.fleet-sidebar-model-defaults :is(input, select) { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; min-block-size: 28px; padding: 0 6px; border: 1px solid var(--fleet-sidebar-line); border-radius: 6px; background: var(--fleet-sidebar-card); color: inherit; font: inherit; }
+.fleet-sidebar-model-defaults :is(button) { font: inherit; max-inline-size: 100%; }
+.fleet-sidebar-model-defaults .fleet-primary { border-color: transparent; background: var(--fleet-sidebar-accent); color: light-dark(#fff, #151936); }
+.fleet-sidebar-model-defaults .fleet-error { color: var(--fleet-sidebar-danger); }
+
 `

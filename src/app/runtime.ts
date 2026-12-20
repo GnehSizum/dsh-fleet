@@ -25,7 +25,7 @@ import { probeExecutors } from './health.ts'
 import { fleetRoute } from './http.ts'
 import { Judge, judgeRevision, type ToolJudge } from './judge.ts'
 import { modelIdentity } from './model-identity.ts'
-import { resolveExecutionConfig, ticketOverrides, type ModelDefaults } from './model-settings.ts'
+import { modelDefaultsKey, modelDefaultsView, modelOverridesSchema, parseModelOverrides, resolveExecutionConfig, sessionModelDefaultsKey, ticketOverrides, type ModelDefaults, type ModelDefaultsView, type ModelOverrides } from './model-settings.ts'
 import { createQuotaService } from './quota-probe.ts'
 import type { HostQuota } from './quota.ts'
 import { redact } from './redact.ts'
@@ -140,7 +140,7 @@ export class FleetRuntime {
     })
     if (config.team?.enabled) this.teams = new Foreman({ ...config, agy: { ...agy } }, this.store, this.scheduler, {
       resolve: task => {
-        const { model, effort } = resolveExecutionConfig(task.executor, this.modelDefaults[task.executor], task)
+        const { model, effort } = resolveExecutionConfig(task.executor, this.modelDefaults[task.executor], undefined, undefined, task)
         if (task.executor === 'agy') return { model, effort: task.effort }
         if (!effort) throw new Error('Unsupported team model effort')
         return { model, effort }
@@ -468,7 +468,7 @@ export class FleetRuntime {
       teamId: this.store.teamTransaction(db => ticketTeamId(db, ticketId), 'read'),
       action, ...ticketTimes(ticket, run),
       ...(action?.kind === 'retry' && { retryModel: {
-        settings: ticketOverrides(ticket), inherited: resolveExecutionConfig(ticket.kind, this.modelDefaults[ticket.kind]),
+        settings: ticketOverrides(ticket), inherited: this.modelDefaultsView(ticket.initiatorSession).effective[ticket.kind],
       } }),
       ticket, cost: this.store.costSummary(ticketId), usage: this.store.ticketUsage(ticketId), usageByRun: this.store.usageByRun(ticketId),
       ...(run && {
@@ -510,6 +510,18 @@ export class FleetRuntime {
     if (answer.status !== 200) return answer
     if (answer.queued) this.enqueue(answer.queued)
     return { status: 200 as const, result: answer.result }
+  }
+
+  modelDefaultsView(session?: string): ModelDefaultsView {
+    const global = parseModelOverrides(this.store.getSetting(modelDefaultsKey))
+    const scoped = session === undefined ? undefined : parseModelOverrides(this.store.getSetting(sessionModelDefaultsKey(session)))
+    return modelDefaultsView(this.modelDefaults, global, scoped)
+  }
+
+  setModelDefaults(value: ModelOverrides, session?: string): ModelDefaultsView {
+    const parsed = modelOverridesSchema.parse(value)
+    this.store.setSetting(session === undefined ? modelDefaultsKey : sessionModelDefaultsKey(session), JSON.stringify(parsed))
+    return this.modelDefaultsView(session)
   }
 
   retry(ticketId: string, request: string | RetryRequest) {
