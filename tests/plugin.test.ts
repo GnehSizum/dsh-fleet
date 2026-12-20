@@ -59,7 +59,7 @@ it('registers ten fleet tools with lossless JSON schemas for PTC projection', ()
   const { agent, tools } = hostAgent()
   const detach = attachTools(agent as unknown as Agent, {} as FleetRuntime)
   try {
-    expect(tools.size).toBe(10)
+    expect(tools.size).toBe(11)
     expect(tools.get('fleet_answer')?.parameters).toMatchObject({
       additionalProperties: false, required: expect.arrayContaining(['ticketId', 'attentionId', 'requestId', 'answer']),
     })
@@ -133,7 +133,7 @@ it('validates model and effort before creating tickets and traces ignored agy ef
   try {
     const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true } }))
     runtime.mount()
-    expect(root.tools.size).toBe(10)
+    expect(root.tools.size).toBe(11)
     expect(runtime).not.toHaveProperty('externalRuns')
     runtime.control({ paused: true })
     const delegate = (override: object) => root.call('fleet_delegate', { kind: 'codex', repo: stateDir, brief: 'Read', ...override })
@@ -257,7 +257,7 @@ it('rebinds the policy to a replacement DS agent and releases it on unload', asy
     expect(replacement.tools.size).toBe(0)
     orphan.agent.session.header = {}
     listeners.get('agent/created')?.({ agent: headless.agent })
-    expect(orphan.tools.size).toBe(10)
+    expect(orphan.tools.size).toBe(11)
   } finally {
     await close?.()
     await rm(dir, { recursive: true, force: true })
@@ -488,7 +488,7 @@ it('attaches to root agents and delegates and collects through the registered to
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
     await apply(ctx, Config({ stateDir }))
-    expect(existing.tools.size).toBe(10)
+    expect(existing.tools.size).toBe(11)
     listeners.get('agent/created')?.({ agent: root.agent })
     listeners.get('agent/created')?.({ agent: child.agent })
     expect(child.tools.size).toBe(0)
@@ -575,7 +575,7 @@ it('runs headless with legacy options, ignores DB overrides and traces the deplo
     })
     const runtime = new FleetRuntime(ctx, Config(config))
     runtime.mount()
-    expect(root.tools.size).toBe(10)
+    expect(root.tools.size).toBe(11)
     expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Ignoring legacy Fleet'))
     expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Host quota unavailable'))
     const delegate = async (brief: string, model?: string) => (await root.call('fleet_delegate', {

@@ -20,12 +20,12 @@ export class EvidenceCollector {
     private readonly verification: DeploymentConfig['verification'], private readonly modelDefaults: ModelDefaults,
     private readonly dsProvider: string, private readonly cleanup: AbortSignal) {}
 
-  async readEvidence(ticket: Ticket, signal?: AbortSignal, requestedChecks?: AcceptanceCheck[], requestId?: string) {
+  async readEvidence(ticket: Ticket, signal?: AbortSignal, requestedChecks?: AcceptanceCheck[], requestId?: string, fullPatch?: { value?: string }) {
     const metrics: Pick<CostEvent, 'cacheHit' | 'snapshotHit'> = {}
     const startedAt = Date.now()
     let result: Awaited<ReturnType<EvidenceCollector['collectEvidence']>> | undefined
     try {
-      result = await this.collectEvidence(ticket, signal, requestedChecks, metrics)
+      result = await this.collectEvidence(ticket, signal, requestedChecks, metrics, fullPatch)
       return result
     } finally {
       if (ticket.currentRunId && !this.cleanup.aborted) {
@@ -51,7 +51,7 @@ export class EvidenceCollector {
   }
 
   async collectEvidence(ticket: Ticket, signal?: AbortSignal, requestedChecks?: AcceptanceCheck[],
-    metrics: Pick<CostEvent, 'cacheHit' | 'snapshotHit'> = {}) {
+    metrics: Pick<CostEvent, 'cacheHit' | 'snapshotHit'> = {}, fullPatch?: { value?: string }) {
     const source = readySource(this.store, ticket)
     if (!source) {
       return { status: 409 as const, error: '工单未就绪或缺少对应代次的运行、报告和工作树基准' }
@@ -59,7 +59,7 @@ export class EvidenceCollector {
     const { ticketId, generation, runId, baseCommit, run, view } = source
     const active = signal ? AbortSignal.any([signal, this.cleanup]) : this.cleanup
     const readTree = async () => {
-      const tree = await this.worktrees.evidence(ticket, active)
+      const tree = await this.worktrees.evidence(ticket, active, undefined, fullPatch)
       active.throwIfAborted()
       const current = this.store.getTicket(ticketId)
       if (current?.state !== 'ready' || current.generation !== generation || current.currentRunId !== runId ||

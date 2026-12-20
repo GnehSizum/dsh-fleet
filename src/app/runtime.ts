@@ -628,6 +628,7 @@ export class FleetRuntime {
   }
 
   evidence(...args: Parameters<RuntimeReview['evidence']>) { return this.reviews.evidence(...args) }
+  evidenceFile(...args: Parameters<RuntimeReview['evidenceFile']>) { return this.reviews.evidenceFile(...args) }
   verify(...args: Parameters<RuntimeReview['verify']>) { return this.reviews.verify(...args) }
   review(...args: Parameters<RuntimeReview['review']>) { return this.reviews.review(...args) }
 

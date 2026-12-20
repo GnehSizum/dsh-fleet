@@ -13,6 +13,7 @@ import { runAgyVerifier } from './verifier-agy.ts'
 import { runCodexVerifier } from './verifier-codex.ts'
 import { runVerifier, selectVerifier, scopeTier, verifierPayload } from './verifier.ts'
 import { evidenceViolations } from './evidence-binding.ts'
+import { evidenceFilePage, evidenceFileSummary, splitEvidencePatch } from './evidence-files.ts'
 import type { Evidence, EvidenceCollector } from './evidence.ts'
 import type { RuntimeOperations } from './runtime-operations.ts'
 
@@ -55,6 +56,30 @@ export class RuntimeReview {
       if (this.seenEvidence.size > 256) this.seenEvidence.delete(this.seenEvidence.keys().next().value!)
     }
     return result
+  }
+
+  async evidenceFile(input: { ticketId: string; path?: string; offset?: number; limit?: number; expectedEvidenceDigest?: string },
+    session?: string, signal?: AbortSignal) {
+    const ticket = this.scopedTicket(input.ticketId, session)
+    if (!ticket) return { status: 404 as const, error: '工单不存在' }
+    const fullPatch: { value?: string } = {}
+    const evidence = await this.collector.collectEvidence(ticket, signal, undefined, undefined, fullPatch)
+    if (evidence.status !== 200) return evidence
+    if (input.expectedEvidenceDigest !== undefined && evidence.evidenceDigest !== input.expectedEvidenceDigest) {
+      return { status: 409 as const, code: 'evidence_stale' as const, error: '证据已变化，请重新取证后再读取文件' }
+    }
+    const files = splitEvidencePatch(fullPatch.value ?? '', evidence.files)
+    const base = { status: 200 as const, ticketId: evidence.ticketId, generation: evidence.generation, runId: evidence.runId,
+      reportId: evidence.reportId, baseCommit: evidence.baseCommit, head: evidence.head, evidenceDigest: evidence.evidenceDigest }
+    if (input.path === undefined) {
+      return { ...base, files: files.map(evidenceFileSummary), hint: '传入 path 与 offset/limit 读取单文件补丁的逐行分页；只读，不执行宿主命令。' }
+    }
+    const file = files.find(item => item.path === input.path)
+    if (!file) return { ...base, status: 404 as const, code: 'evidence_file_not_found' as const, error: '证据中没有该文件' }
+    const offset = input.offset ?? 0
+    const limit = input.limit ?? 400
+    if (offset > file.content.split('\n').length) return { status: 416 as const, code: 'evidence_offset_out_of_range' as const, error: 'offset 超出文件补丁行数' }
+    return { ...base, ...evidenceFileSummary(file), ...evidenceFilePage(file.content, offset, limit) }
   }
 
   private markReplay(runId: string, requestId: string, stage: 'verifier' | 'review') {

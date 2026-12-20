@@ -99,7 +99,7 @@ export function checkScope(files: string[], ownedPaths: string[] = [], added?: R
 export type SnapshotFiles = Map<string, { data: Buffer; mode: number; untracked: boolean } | null>
 
 export async function readPatch(dir: string, baseCommit: string, signal?: AbortSignal, ownedPaths?: string[],
-  capture?: SnapshotFiles) {
+  capture?: SnapshotFiles, fullPatch?: { value?: string }) {
   const run = (...args: string[]) => readGit(dir, args, signal)
   // --no-textconv does not disable clean/process filters on unstaged files.
   if (await run('config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$')) {
@@ -178,6 +178,7 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   hash.update(patch)
   if ((await run('rev-parse', '--verify', 'HEAD')).trim() !== head) throw new Error('取证期间 HEAD 变化')
   const safe = Buffer.from(redact(patch))
+  if (fullPatch) fullPatch.value = safe.toString()
   const truncated = safe.length > maxPatch || /^Binary files .*differ$/m.test(patch)
   return { head, files: [...files].map(redact), scope: checkScope([...files], ownedPaths, added), fingerprint: hash.digest('hex'), truncated,
     scan: () => scanChanges(dir, changes, blobs, signal),
@@ -193,10 +194,10 @@ export function samePatch(a: Patch, b: Patch | null) {
 // Check the worktree registration on both sides. Only the second pass can
 // supply captured bytes, ownership and the incremental scan for this fingerprint.
 export async function readStablePatch(dir: string, base: string, verify: () => Promise<void>,
-  signal?: AbortSignal, ownedPaths?: string[], capture?: SnapshotFiles) {
+  signal?: AbortSignal, ownedPaths?: string[], capture?: SnapshotFiles, fullPatch?: { value?: string }) {
   await verify()
   const before = await readPatch(dir, base, signal)
-  const { scan, ...after } = await readPatch(dir, base, signal, ownedPaths, capture)
+  const { scan, ...after } = await readPatch(dir, base, signal, ownedPaths, capture, fullPatch)
   await verify()
   if (!samePatch(before, after)) throw new Error('取证期间工作树内容变化，请重新取证')
   return { ...after, antiCheat: await scan() }

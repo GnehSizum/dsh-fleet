@@ -29,15 +29,16 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 ## 核心工具与审批
 
-默认向用户根会话注册十个工具。完整参数与返回值见[工具参考](docs/OPERATOR.md#工具与报告参考)。
+默认向用户根会话注册十一个工具。完整参数与返回值见[工具参考](docs/OPERATOR.md#工具与报告参考)。
 
 | 操作 | 工具 |
 | --- | --- |
 | 派工、查询、收取报告 | `fleet_delegate`、`fleet_status`、`fleet_collect` |
 | 回答、暂停或调整并发、取消 | `fleet_answer`、`fleet_control`、`fleet_cancel` |
-
-`fleet_delegate` 可带可选的 `requestId`：同一会话、同一 `requestId` 和相同规范化输入返回原 `ticketId`；复用该 ID 但输入不同返回 409 `request_conflict`。`fleet_cancel` 可带 `expectedGeneration` / `expectedRunId` / `requestId`，只取消调用方看到的代次，过期目标不会误取消新运行。
 | 查事件、取证、记录审查、自动验证 | `fleet_trace`、`fleet_evidence`、`fleet_review`、`fleet_verify` |
+| 只读分段读取证据补丁 | `fleet_evidence_file` |
+
+`fleet_delegate` 可带可选的 `requestId`：同一会话、同一 `requestId` 和相同规范化输入返回原 `ticketId`；复用该 ID 但输入不同返回 409 `request_conflict`。`fleet_cancel` 可带 `expectedGeneration` / `expectedRunId` / `requestId`，只取消调用方看到的代次，过期目标不会误取消新运行。`fleet_evidence_file` 不传 `path` 时返回文件与行数清单，传 `path` + `offset` / `limit` 读取该文件补丁的逐行分页；传入 `fleet_evidence` 返回的 `expectedEvidenceDigest` 可以拒绝漂移，它不运行宿主命令或模型。
 
 用 `fleet_status({needs: true})` 找到 `stage: "attention"` 的工单，再用 `fleet_collect` 读取问题和 `attentionId`。授权由用户决定，根会话只能通过 `fleet_answer` 转交用户明确给出的答案，worker 和 Verifier 不能自行授权。每次新回答使用唯一的 `requestId`。重试时原样提交全部参数可取回首次成功的代次，不会重复排队。复用请求 ID 更换工单、问题或答案，或对已失效、已回答的问题发起新请求，均返回 409。
 

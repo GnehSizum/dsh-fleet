@@ -66,7 +66,7 @@ export class WorktreeManager {
   async evidence(ticket: {
     id: string; title: string; repo: string; cwd: string; branch: string; baseCommit?: string | null
     context?: { ownedPaths?: string[] }
-  }, signal?: AbortSignal, capture?: SnapshotFiles) {
+  }, signal?: AbortSignal, capture?: SnapshotFiles, fullPatch?: { value?: string }) {
     const expected = this.location({ ticketId: ticket.id, slug: ticket.title })
     if (ticket.cwd !== expected.dir || ticket.branch !== expected.branch || !ticket.baseCommit) {
       throw new Error('工作树路径、分支或基准提交与工单绑定不符')
@@ -80,7 +80,7 @@ export class WorktreeManager {
         throw new Error('工作树根目录不匹配')
       }
     }
-    return readStablePatch(ticket.cwd, ticket.baseCommit, verify, signal, ticket.context?.ownedPaths, capture)
+    return readStablePatch(ticket.cwd, ticket.baseCommit, verify, signal, ticket.context?.ownedPaths, capture, fullPatch)
   }
 
   private async existing(repo: string, location: Worktree, baseCommit?: string | null, signal?: AbortSignal, run = git) {
