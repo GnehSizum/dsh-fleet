@@ -1870,14 +1870,14 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
           : <>
               <label className="fleet-field">{t('model')}
                 <ModelField t={t} value={draft[kind].model} options={modelOptions.data?.models[kind] ?? []}
-                  placeholder={modelPlaceholder(data, kind, t, sessionId !== undefined && data.recommended[kind])} disabled={saving}
+                  placeholder={modelPlaceholder(data, kind, t, sessionId !== undefined && data.recommended?.[kind] === true)} disabled={saving}
                   onChange={(model) => setDraft(current => ({ ...current, [kind]: { ...current[kind], model } }))} />
               </label>
               {kind === 'agy'
                 ? <p className="fleet-muted fleet-model-note">{t('agyEffortModelOnly')}</p>
                 : <label className="fleet-field">{t('effort')}
                     <select value={draft[kind].effort} onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], effort: event.currentTarget.value } }))}>
-                      <option value="">{t(sessionId === undefined ? 'inheritDeployment' : 'inheritGlobal')}{' · ' + effortPlaceholder(data, kind, t, sessionId !== undefined && data.recommended[kind])}</option>
+                      <option value="">{t(sessionId === undefined ? 'inheritDeployment' : 'inheritGlobal')}{' · ' + effortPlaceholder(data, kind, t, sessionId !== undefined && data.recommended?.[kind] === true)}</option>
                       {reasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
                     </select>
                   </label>}
