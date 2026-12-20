@@ -46,6 +46,10 @@ const zh = {
   teamUnlimited: '未设 token 上限', teamMetering: '计量观测（不影响验收）',
   teamFrozen: '冻结', teamIntegration: '集成', teamProduction: '生产验收', teamCancel: '取消团队', teamConfirm: '确认取消团队',
   teamKeep: '返回', teamCancelError: '取消未完成，请刷新查看团队状态。',
+  teamWaitReason: '等待原因', teamNextResponsible: '下一步责任方', teamDependencies: '依赖', teamLatestRun: '最近运行',
+  teamEvidenceState: '证据状态', teamEvidenceGaps: '逐票证据缺口', teamNoRun: '尚无运行',
+  teamResponsibilityHost: '宿主', teamResponsibilityScheduler: '调度器', teamResponsibilityExecutor: '执行器', teamResponsibilityGate0: 'Gate 0 宿主检查',
+  teamResponsibilityVerifier: '独立 Verifier', teamResponsibilityDependency: '等待依赖', teamResponsibilityNone: '无',
   ...ticketReportZh,
   review: '审查', unreviewed: '未审查', passed: '通过', changes_requested: '需修改', insufficient_evidence: '证据不足',
   debugPass: '调试降级通过（非生产）', legacyPass: '历史通过（未核实模型）',
@@ -163,6 +167,10 @@ const en: Record<keyof typeof zh, string> = {
   teamUnlimited: 'No token limit', teamMetering: 'Metering (informational only)',
   teamFrozen: 'Frozen', teamIntegration: 'Integration', teamProduction: 'Production acceptance', teamCancel: 'Cancel team',
   teamConfirm: 'Confirm cancellation', teamKeep: 'Back', teamCancelError: 'Cancellation incomplete. Refresh to check team status.',
+  teamWaitReason: 'Wait reason', teamNextResponsible: 'Next responsible', teamDependencies: 'Dependencies', teamLatestRun: 'Latest run',
+  teamEvidenceState: 'Evidence', teamEvidenceGaps: 'Per-task evidence gaps', teamNoRun: 'No run yet',
+  teamResponsibilityHost: 'Host', teamResponsibilityScheduler: 'Scheduler', teamResponsibilityExecutor: 'Executor', teamResponsibilityGate0: 'Gate 0 host checks',
+  teamResponsibilityVerifier: 'Independent verifier', teamResponsibilityDependency: 'Waiting on dependency', teamResponsibilityNone: 'None',
   ...ticketReportEn,
   review: 'Review', unreviewed: 'Not reviewed', passed: 'Passed', changes_requested: 'Changes requested', insufficient_evidence: 'Insufficient evidence',
   debugPass: 'Debug override (non-production)', legacyPass: 'Historical pass (models unverified)',
@@ -638,12 +646,28 @@ function TeamDetail({ path, revision, t, onChange }: { path: string; revision: n
   return <div className="fleet-team-detail">
     <p>{data.repo} · {data.state}</p>
     <p>{t('teamBudget')} · {data.knownTokens ?? '—'} tokens / {data.totalBudgetTokens ?? t('teamUnlimited')}</p>
-    {data.tasks.map(task => <div key={task.taskKey}>
-      <strong>{task.taskKey}</strong> · {task.title} · {task.state}
-      {task.budgetTokens !== undefined && <> · {task.budgetTokens === null ? t('teamUnlimited') : `${task.budgetTokens} tokens`}</>}
-      {!!task.dependsOn?.length && <> ← {task.dependsOn.join(', ')}</>}
-      {task.frozenReason && <span className="fleet-error"> · {t('teamFrozen')} · {task.frozenReason}</span>}
-    </div>)}
+    {data.tasks.map(task => {
+      const lastAttempt = task.attempts.at(-1)
+      const responsibility = task.nextResponsible === 'host' ? t('teamResponsibilityHost')
+        : task.nextResponsible === 'scheduler' ? t('teamResponsibilityScheduler')
+          : task.nextResponsible === 'executor' ? t('teamResponsibilityExecutor')
+            : task.nextResponsible === 'gate0' ? t('teamResponsibilityGate0')
+              : task.nextResponsible === 'verifier' ? t('teamResponsibilityVerifier')
+                : task.nextResponsible === 'dependency' ? t('teamResponsibilityDependency') : t('teamResponsibilityNone')
+      const states = new Map(data.tasks.map(item => [item.taskKey, item.state]))
+      return <div key={task.taskKey}>
+        <strong>{task.taskKey}</strong> · {task.title} · {task.state}
+        {task.budgetTokens !== undefined && <> · {task.budgetTokens === null ? t('teamUnlimited') : `${task.budgetTokens} tokens`}</>}
+        {task.frozenReason && <span className="fleet-error"> · {t('teamFrozen')} · {task.frozenReason}</span>}
+        {!!task.dependsOn?.length && <div className="fleet-muted">{t('teamDependencies')}: {task.dependsOn.map(key => `${key}=[${states.get(key) ?? '?'}]`).join(', ')}</div>}
+        <div className="fleet-muted">{t('teamNextResponsible')}: {responsibility}{task.waitReason && ` · ${t('teamWaitReason')}: ${task.waitReason}`}</div>
+        {lastAttempt
+          ? <div className="fleet-muted">{t('teamLatestRun')}: {lastAttempt.runId ?? '—'} · {lastAttempt.state}{lastAttempt.generation !== null ? ` · gen ${lastAttempt.generation}` : ''}{lastAttempt.reportId ? ` · report ${lastAttempt.reportId}` : ''}</div>
+          : <div className="fleet-muted">{t('teamNoRun')}</div>}
+        <div className="fleet-muted">{t('teamEvidenceState')}: {task.evidenceDigest ? task.evidenceDigest.slice(0, 12) : '—'}{task.verificationLevel ? ` · ${task.verificationLevel}` : ''}{task.reviewVerdict ? ` · ${task.reviewVerdict}` : ''}{lastAttempt?.gate0Passed !== undefined ? ` · Gate 0 ${lastAttempt.gate0Passed ? '✓' : '✗'}` : ''}{task.agyIsolationConfirmed !== null ? ` · Agy receipt ${task.agyIsolationConfirmed ? '✓' : '✗'}` : ''}</div>
+        {task.productionReasons.length > 0 && <div className="fleet-muted">{t('teamEvidenceGaps')}: {task.productionReasons.join(', ')}</div>}
+      </div>
+    })}
     <p>{t('teamIntegration')} · {data.integration.status} {data.integration.reason}</p>
     <p>{t('teamProduction')} · {data.production.status}</p>
     <p className="fleet-muted">{data.production.reasons.join(', ')}</p>

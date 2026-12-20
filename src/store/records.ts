@@ -157,6 +157,11 @@ export abstract class TicketRecords {
     }))
   }
 
+  hasAgyIsolationReceipt(ticketId: string, runId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM audit WHERE ticket_id = ? AND actor = 'agy' AND action = 'bwrap-worktree' AND detail = ? LIMIT 1`)
+      .get(ticketId, runId)
+  }
+
   protected insertAudit(ticketId: string, actor: string, action: string, detail: string): void {
     this.db.prepare(`INSERT INTO audit (ticket_id, actor, action, detail, created_at, generation)
       SELECT id, ?, ?, ?, ?, generation FROM tickets WHERE id = ?`)

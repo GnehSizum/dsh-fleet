@@ -6,6 +6,7 @@
 
 ### Added
 
+- P0 实验 A：`teamReport` 增加逐票 `nextResponsible` 与 `agyIsolationConfirmed`；团队详情展示等待原因、依赖状态、最近运行、证据摘要/等级、逐票证据缺口。Agy 隔离回执改为按 ticketId+runId 精确查询（不再依赖 1000 条 audit 窗口）。
 - 按 2026-12-20 三方复盘启动 P0 实验 B：`fleet_delegate` 支持可选 `requestId`，同会话 + requestId + 规范化输入指纹幂等重放，同 ID 异内容返回 409 `request_conflict`；`fleet_cancel` 支持 `expectedGeneration` / `expectedRunId` / `requestId` 围栏，拒绝过期取消。SQLite schema v16 新增 `delegation_requests`（与建票同事务）。
 - 更新 ROADMAP 的 2026-12-20 三方复盘新计划，并校正 OPERATOR 中 P2-B「额度/模型目录已移除」的过时描述。
 - 恢复左侧栏下方的执行器额度/余额 footer：重新接入 `sidebar.footer.action`，恢复 `/fleet/api/quota` 与 Codex/Agy/DeepSeek 的额度探测服务。

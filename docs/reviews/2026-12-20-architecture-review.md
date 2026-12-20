@@ -5,7 +5,7 @@
 > 方式：相同问题清单的独立评审 → DeepSeek 汇总裁决。评审仅读文档/源码，未运行测试、未改产品代码。评审简报见 [2026-12-20-architecture-review-brief.md](2026-12-20-architecture-review-brief.md)，dsh-go 快照见 [reference-dsh-go-2026-12-20](reference-dsh-go-2026-12-20/README.md)。
 > 状态：**宿主已采纳并启动（2026-12-20）**；当前 ROADMAP 的门禁与默认关闭边界不因此自动放宽。
 
-**执行状态（2026-12-20）**：P0 实验 B 已落地在 0.29.28（`fleet_delegate` 可选 requestId 幂等 + 同 ID 异内容 409 `request_conflict`；`fleet_cancel` expectedGeneration / expectedRunId / requestId 围栏；SQLite v16 `delegation_requests`）。实验 A（只读团队视图）与能力矩阵待做。
+**执行状态（2026-12-20）**：P0 实验 B 已落地在 0.29.28（`fleet_delegate` 可选 requestId 幂等 + 同 ID 异内容 409 `request_conflict`；`fleet_cancel` expectedGeneration / expectedRunId / requestId 围栏；SQLite v16 `delegation_requests`）。实验 A 已落地在 0.29.29（teamReport 逐票 nextResponsible / agyIsolationConfirmed，团队详情只读展示等待原因、依赖状态、最近运行、证据状态与逐票缺口；Agy 回执按 ticketId+runId 精确查询）。能力/隔离矩阵待做。
 
 ## 0. 一句话结论
 

@@ -39,9 +39,8 @@ function ticketReasons(team: Team, task: Task, store: TicketStore, tree: ReturnT
       store.teamBinding(ticketId, generation) !== JSON.stringify(bindingFor(team, task, attempt))) reasons.push('binding_mismatch')
   if (!evidenceDigest || store.teamAudit(ticketId, 'team_evidence', generation) !== evidenceDigest ||
       store.teamAudit(ticketId, 'team_accepted', generation) !== acceptanceFor(attempt)) reasons.push('stale_evidence')
-  // Fail closed if the run-specific handshake is missing or outside the audit window.
-  if (task.executor === 'agy' && !store.listAudit(ticketId, 1000).some(entry =>
-    entry.actor === 'agy' && entry.action === 'bwrap-worktree' && entry.detail === runId)) {
+  // Fail closed unless the exact run has its own isolation receipt; do not rely on a rolling audit window.
+  if (task.executor === 'agy' && !store.hasAgyIsolationReceipt(ticketId, runId)) {
     reasons.push('agy_isolation_unproven')
   }
   if (!attempt.gate0Passed) reasons.push('gate0_unproven')
@@ -91,6 +90,23 @@ function productionDecision(team: Team, store: TicketStore, tasks: { productionR
   const status = failed || result?.status === 'failed' || reasons.has('task_failed') ? 'rejected' as const
     : reasons.size ? 'unproven' as const : 'accepted' as const
   return { status, reasons: [...reasons] }
+}
+
+export type NextResponsible = 'host' | 'scheduler' | 'executor' | 'gate0' | 'verifier' | 'dependency' | 'none'
+
+function nextResponsible(team: Team, task: Task): NextResponsible {
+  if (task.frozenReason || team.stopReason) return 'host'
+  if (task.state === 'succeeded') return 'none'
+  if (task.state === 'running') return 'executor'
+  if (task.state === 'waiting') {
+    if (task.waitReason === 'gate0') return 'gate0'
+    if (task.waitReason === 'verifier') return 'verifier'
+    return 'host'
+  }
+  if (task.state !== 'queued') return 'host'
+  const byKey = new Map(team.tasks.map(item => [item.taskKey, item.state]))
+  if (task.dependsOn?.some(key => byKey.get(key) !== 'succeeded')) return 'dependency'
+  return 'scheduler'
 }
 
 export function teamReport(team: Team, store: TicketStore) {
@@ -147,6 +163,9 @@ export function teamReport(team: Team, store: TicketStore) {
     const durations = sumKnown(attempts.map(a => a.elapsedMs))
     return {
       productionReasons: ticketReasons(team, task, store, tree),
+      nextResponsible: nextResponsible(team, task),
+      agyIsolationConfirmed: task.executor === 'agy' && last?.ticketId && last.runId
+        ? store.hasAgyIsolationReceipt(last.ticketId, last.runId) : null,
       waitReason: task.waitReason ?? null, taskKey: task.taskKey, title: task.title, state: task.state, ownedPaths: task.ownedPaths,
       executor: task.executor, dependsOn: task.dependsOn ?? null, mode: task.mode, model: task.model, effort: task.effort,
       budgetTokens: task.budgetTokens, frozenReason: task.frozenReason ?? null, ticketId: last?.ticketId ?? null,

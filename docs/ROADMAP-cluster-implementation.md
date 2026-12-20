@@ -129,7 +129,7 @@ M4  Phase 1B 受限 Foreman 试点（静态审批派发器，首轮最多两个�
 
 见 [架构复盘报告](reviews/2026-12-20-architecture-review.md)。**不推倒重来**：保留 DEP 单一执行主权、1 + 1 + N + 3 Gates 与宿主审批的静态 Foreman。先补操作一致性 / 证据完整性 / 可恢复观察，不从 dsh-go 照搬自由群聊、动态派活、多写者任务板或 crdt 裁决。
 
-- **P0（已启动）**：实验 B 首次派工幂等（可选 `requestId`，同会话 + requestId + 规范化输入指纹原票重放，同 ID 异内容 409 `request_conflict`；`fleet_cancel` 增加 `expectedGeneration` / `expectedRunId` / `requestId` 围栏；SQLite v16 `delegation_requests` 与建票同事务）。随后实验 A：补齐只读团队视图（等待原因、依赖、运行、证据、production/metering）与精确 Agy 审计查询；能力/隔离矩阵和文档校正。
+- **P0（进行中）**：实验 B 已完成（0.29.28）— 首次派工幂等（可选 `requestId`，同会话 + requestId + 规范化输入指纹原票重放，同 ID 异内容 409 `request_conflict`；`fleet_cancel` 增加 `expectedGeneration` / `expectedRunId` / `requestId` 围栏；SQLite v16 `delegation_requests` 与建票同事务）。实验 A 已完成（0.29.29）— 团队报告逐票 `nextResponsible` / `agyIsolationConfirmed`，团队详情展示等待原因、依赖状态、最近运行、证据状态与逐票生产缺口；Agy 隔离回执按 ticketId+runId 精确查询。待做：能力/隔离矩阵。
 - **P1（阶段 2 / E1）**：`fleet_evidence_file` 分页 + 覆盖证明、分片取证 / 快照与可配置上限、node_modules 安全挂载、长命令 `doing`/`still` 宽限、长产出只读载体；轻量多语言反作弊。3–4 并发只有真实瓶颈数据后作为实验 D（默认仍 2）。macOS/Linux 隔离分级由宿主拍板，不能把 host 等同 bwrap 生产验收。
 - **P2（有测量再启动）**：SQLite 可恢复事件游标 / SSE（保留轮询回退，不从事件流重放命令）、统一待决事项/轻审批（宿主签发与一次性回执不变）、DEP/UX 窄接口边界。
 - **P3（触发式）**：M7-A 持久化集成 worktree / 人工交付摘要；M7-B Success Auditor 仅在可复现跨票语义漏检后启用。仍永不自 merge/push。
