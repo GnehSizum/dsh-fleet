@@ -20,7 +20,7 @@ export const reportContract = `[报告] 完成或停下后，最后一条消息�
   failed 表示尝试后失败、测试未通过或产出不可用，在 summary 写明失败原因和已尝试的做法。
   dropped 表示任务不成立、已过时或与现有改动重复，在 summary 写明理由。
 - summary：最多 400 字符，使用任务要求的语言，说明做了什么及结果。
-- body：可选的长文产出或评审正文（例如逐条发现、证据说明），不受 summary 的 400 字限制；没有可较长说明时省略或填 null。
+- body：可选长文；无则 null（字数不限）。
 - tests：由 {"command":"...","exitCode":0} 对象组成的数组，只列实际执行过的命令与真实退出码。没有运行测试则填 null，禁止编造或推测。
 - question：仅在 blocked 时填 {"text":"...","options":["..."]}，给出可选项，没有可选项就省略 options。其他状态填 null。
 - next：给后续执行者的建议，没有就填 null。

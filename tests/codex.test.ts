@@ -11,7 +11,7 @@ import { tempDir } from './support.ts'
 const ready = await readFile(new URL('./fixtures/codex/ready.jsonl', import.meta.url), 'utf8')
 const error = await readFile(new URL('./fixtures/codex/error.jsonl', import.meta.url), 'utf8')
 const planningReport = {
-  state: 'ready', summary: 'Plan ready',
+  state: 'ready', summary: 'Plan ready', body: null,
   plan: { goal: 'Improve dispatch', steps: ['List callers'], files: ['src/index.ts'], risks: [], verification: ['pnpm check'] },
   question: null, next: null,
 }
@@ -59,7 +59,7 @@ it.each([undefined, null, { text: '' }, { text: ' \t\n' }])('rejects a new block
 })
 
 it('validates the complete planning contract and normalizes nullable fields', () => {
-  const { question, next, ...normalized } = planningReport
+  const { question, next, body, ...normalized } = planningReport
   expect(codexResult(JSON.stringify(planningReport), undefined, 'plan'))
     .toMatchObject({ ok: true, report: normalized })
   const blocked = { ...planningReport, state: 'blocked', question: { text: 'Which API?', options: null } }
@@ -117,7 +117,7 @@ it.each([false, true])('enforces read-only and writes the strict plan schema (re
       const schema = JSON.parse(fs.readFileSync(option('--output-schema')))
       assert.equal(schema.additionalProperties, false)
       assert.deepEqual(schema.properties.state.enum, ['ready', 'blocked', 'failed'])
-      assert.deepEqual(schema.required.sort(), ['next', 'plan', 'question', 'state', 'summary'])
+      assert.deepEqual(schema.required.sort(), ['body', 'next', 'plan', 'question', 'state', 'summary'])
       assert.equal(schema.properties.plan.additionalProperties, false)
       assert.deepEqual(schema.properties.plan.required.sort(), ['files', 'goal', 'risks', 'steps', 'verification'])
       const question = schema.properties.question.anyOf.find((entry) => entry.type === 'object')

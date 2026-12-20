@@ -42,7 +42,7 @@ const structuredQuestionSchema = z.strictObject({ text: z.string(), options: z.a
 export const codexReportSchema = z.toJSONSchema(z.strictObject({
   state: z.enum(['ready', 'waiting', 'blocked', 'failed', 'dropped']),
   summary: reportSchema.shape.summary,
-  body: z.string().nullable().optional(),
+  body: z.string().nullable(),
   tests: z.array(z.strictObject(testSchema.shape)).nullable(),
   question: structuredQuestionSchema,
   next: z.string().nullable(),
@@ -51,7 +51,7 @@ export const codexReportSchema = z.toJSONSchema(z.strictObject({
 export const codexPlanReport = z.strictObject({
   state: z.enum(['ready', 'blocked', 'failed']),
   summary: reportSchema.shape.summary,
-  body: z.string().nullable().optional(),
+  body: z.string().nullable(),
   plan: planSchema,
   question: structuredQuestionSchema,
   next: z.string().nullable(),

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 修复 Codex structured-output JSON schema：`report.body` 改为 required nullable（OpenAI strict schema 要求所有 properties 出现在 required），同时压缩 prompt 的 body 说明以守住 1200 字上限；旧记录仍由 parseReport 可选 body 兼容。
+
 ### Added
 
 - P2 事件游标：SQLite v17 `change_events`（`write()` 提交前对 changedTickets 追加 seq/state/generation/time，保留最近 500 条）；`TicketStore.changeEvents(after,limit,session)` 与同源 `GET /fleet/api/events` 返回 cursor/latest/oldest/resetRequired/events；按 session 过滤；过期游标 resetRequired 要求重取快照；只读，不重放命令。
