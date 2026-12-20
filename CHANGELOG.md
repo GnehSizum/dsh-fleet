@@ -6,6 +6,7 @@
 
 ### Added
 
+- P2 事件游标：SQLite v17 `change_events`（`write()` 提交前对 changedTickets 追加 seq/state/generation/time，保留最近 500 条）；`TicketStore.changeEvents(after,limit,session)` 与同源 `GET /fleet/api/events` 返回 cursor/latest/oldest/resetRequired/events；按 session 过滤；过期游标 resetRequired 要求重取快照；只读，不重放命令。
 - P1/E1：单票 Gate 0 的 node_modules 安全挂载——`context.dependencyPaths`（≤20 仓库相对目录）校验后用 fd 只读 bind 到 bwrap `/work/<path>`，不改 worktree、重叠/非法路径拒绝，结束关闭 handle；mac host 仅校验。P1 工程项自此完成。
 - P1/E1：`fleet_status` 的 running 工单新增 `doing`（最新 tool 事件的 in_progress/pending name+status）与 `stillAt`（最新 trace 事件超过 90 秒未更新时给时间戳）；读取最近 50 条 trace，失败不影响 state。
 - P1/E1：`config.evidence.maxSnapshotBytes`（默认 128MiB）可配，透传到 baseEntries/verifyBase/compose/prepareBaseline 与 Foreman。

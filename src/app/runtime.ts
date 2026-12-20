@@ -516,6 +516,8 @@ export class FleetRuntime {
       runId: view.runId, generation: view.generation }
   }
 
+  events(after: number, limit = 100, session?: string) { return this.store.changeEvents(after, limit, session) }
+
   trace(ticketId: string, limit?: number, session?: string) {
     return { events: this.operations.scopedTicket(ticketId, session) ? this.traces.read(ticketId, limit) : [] }
   }

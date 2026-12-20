@@ -9,7 +9,7 @@ import { controlUpdateSchema } from './control.ts'
 import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
-type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
+type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'events' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
   'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota' | 'modelDefaultsView' | 'setModelDefaults' | 'modelOptions'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const teamCancelBody = z.strictObject({ reason: trimmedText.optional() })
@@ -162,6 +162,18 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           const { session, ...filters } = query.data
           const { offset, limit } = filters
           json(res, 200, { ...fleet.status(session === undefined ? filters : { ...filters, initiatorSession: session }), offset, limit })
+        } else if (req.method === 'GET' && pathname === '/fleet/api/events') {
+          const after = Number(url.searchParams.get('after') ?? '0')
+          const limit = Number(url.searchParams.get('limit') ?? '100')
+          const session = url.searchParams.get('session') ?? undefined
+          const invalidSession = session !== undefined && (!session || /[\s\p{Cc}\uFFFD]/u.test(session))
+          if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200 ||
+              url.searchParams.getAll('after').length > 1 || url.searchParams.getAll('limit').length > 1 ||
+              url.searchParams.getAll('session').length > 1 || invalidSession) {
+            json(res, 400, { error: 'Invalid Fleet events query' })
+            return
+          }
+          json(res, 200, fleet.events(after, limit, session))
         } else if (req.method === 'POST' && pathname === '/fleet/api/batch/read') {
           let body: z.output<typeof batchReadBody>
           try {

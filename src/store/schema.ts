@@ -291,6 +291,16 @@ function addTeams(db: DatabaseSync): void {
   }
 }
 
+function addChangeEvents(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS change_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, state TEXT NOT NULL,
+      generation INTEGER NOT NULL, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS change_events_ticket ON change_events (ticket_id);
+  `)
+}
+
 function addDelegationRequests(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS delegation_requests (
@@ -304,7 +314,7 @@ function addDelegationRequests(db: DatabaseSync): void {
 const migrations = [
   migrateUnversioned, addReportRunIdentity, addDsTurn, addTicketBindings, addCheckpointAndUsage, addRunContext,
   addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
-  addPathLeases, addReviewModels, addCostEvents, addTeams, addDelegationRequests,
+  addPathLeases, addReviewModels, addCostEvents, addTeams, addDelegationRequests, addChangeEvents,
 ]
 
 function version(db: DatabaseSync): number {

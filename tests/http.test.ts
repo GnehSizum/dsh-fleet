@@ -32,6 +32,7 @@ function fixture(server = endpoint) {
     hostTeams: vi.fn<FleetRuntime['hostTeams']>(),
     status: vi.fn<Parameters<typeof fleetRoute>[1]['status']>(() => ({ tickets: [], total: 0 })),
     evidence: vi.fn<FleetRuntime['evidence']>(),
+    events: vi.fn<FleetRuntime['events']>(() => ({ cursor: 0, latest: 0, oldest: 0, resetRequired: false, events: [] })),
     detail: vi.fn<Parameters<typeof fleetRoute>[1]['detail']>(),
     cancel: vi.fn<FleetRuntime['cancel']>(async () => ({ cancelled: true })),
     answer: vi.fn<Parameters<typeof fleetRoute>[1]['answer']>(),

@@ -69,6 +69,7 @@ export abstract class TicketRecords {
     try {
       result = operation()
       if (result instanceof Promise) throw new Error('Expected synchronous SQLite transaction')
+      if (mode === 'write' && tickets.size) this.recordChangeEvents(tickets)
       this.db.exec('COMMIT')
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK')
@@ -76,6 +77,32 @@ export abstract class TicketRecords {
     }
     for (const id of tickets) this.changes.publish(id)
     return result
+  }
+
+  private recordChangeEvents(ids: Set<string>): void {
+    const select = this.db.prepare('SELECT id, state, generation FROM tickets WHERE id = ?')
+    const insert = this.db.prepare('INSERT INTO change_events (ticket_id, state, generation, created_at) VALUES (?, ?, ?, ?)')
+    const now = Date.now()
+    for (const id of ids) {
+      const row = select.get(id) as { id: string; state: string; generation: number } | undefined
+      if (row) insert.run(row.id, row.state, row.generation, now)
+    }
+    this.db.prepare(`DELETE FROM change_events WHERE seq <= (
+      SELECT seq FROM change_events ORDER BY seq DESC LIMIT 1 OFFSET 500)`).run()
+  }
+
+  changeEvents(after: number, limit = 100, session?: string) {
+    const range = this.db.prepare('SELECT COALESCE(MIN(seq), 0) AS oldest, COALESCE(MAX(seq), 0) AS latest FROM change_events')
+      .get() as { oldest: number; latest: number }
+    const resetRequired = after < 0 || after > range.latest || (range.oldest > 0 && after < range.oldest - 1)
+    if (resetRequired) return { cursor: range.latest, latest: range.latest, oldest: range.oldest, resetRequired: true, events: [] }
+    const rows = this.db.prepare(`SELECT e.seq, e.ticket_id AS ticketId, e.state, e.generation, e.created_at AS at,
+        t.initiator_session AS initiatorSession FROM change_events e LEFT JOIN tickets t ON t.id = e.ticket_id
+        WHERE e.seq > ? ORDER BY e.seq LIMIT ?`).all(after, Math.max(1, Math.min(200, Math.trunc(limit)))) as
+      { seq: number; ticketId: string; state: string; generation: number; at: number; initiatorSession: string | null }[]
+    return { cursor: rows.at(-1)?.seq ?? after, latest: range.latest, oldest: range.oldest, resetRequired: false,
+      events: rows.filter(row => session === undefined || row.initiatorSession === session)
+        .map(({ initiatorSession: _, ...event }) => event) }
   }
 
   getSetting(key: string): string | undefined {
