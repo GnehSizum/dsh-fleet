@@ -50,6 +50,13 @@
 - 提高 `maxReadBytes` 允许更大的只读取证窗口，但不会绕过 `truncated`、证据 digest、路径租约或独立验收。
 - 示例：`evidence: { maxPatchBytes: 262144, maxReadBytes: 33554432 }`。
 
+## 依赖目录（node_modules）安全挂载
+
+- 单票 `context.dependencyPaths`（数组 ≤20，仓库相对路径，同一个 `dependencyPaths` schema）可声明宿主已准备好的依赖目录（例如 `node_modules`）。
+- 校验：拒绝绝对路径、穿越、敏感路径、目录别名/覆盖、链接逃逸；路径不得与 worktree 顶层挂载冲突。
+- Linux bwrap Gate 0：校验后用 fd 只读 bind 到 `/work/<path>`（不复制，不写入 worktree）；结束后关闭 handle。macOS `host` 模式只做校验，不产生独立挂载（`unisolated`）。
+- 依赖目录仍由宿主管理；未声明目录在隔离环境不可见。
+
 ## 待宿主决策
 
 1. macOS `host` 结果是否可以作为带 **显式 `host-attested` 标记**的本地验收？当前默认不将它与 Linux bwrap 的 `isolated` 等同。

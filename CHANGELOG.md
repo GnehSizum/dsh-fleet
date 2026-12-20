@@ -6,6 +6,7 @@
 
 ### Added
 
+- P1/E1：单票 Gate 0 的 node_modules 安全挂载——`context.dependencyPaths`（≤20 仓库相对目录）校验后用 fd 只读 bind 到 bwrap `/work/<path>`，不改 worktree、重叠/非法路径拒绝，结束关闭 handle；mac host 仅校验。P1 工程项自此完成。
 - P1/E1：`fleet_status` 的 running 工单新增 `doing`（最新 tool 事件的 in_progress/pending name+status）与 `stillAt`（最新 trace 事件超过 90 秒未更新时给时间戳）；读取最近 50 条 trace，失败不影响 state。
 - P1/E1：`config.evidence.maxSnapshotBytes`（默认 128MiB）可配，透传到 baseEntries/verifyBase/compose/prepareBaseline 与 Foreman。
 - P1/E1：轻量多语言反作弊 — Python（pytest.mark.skip/skipif/xfail、unittest.skip、pytest.skip、self.skipTest）、Go（t.Skip/Skipf/SkipNow）、Rust（#[ignore] / #[ignore = "..."]）新增 skip/ignore 检测；仅对测试路径生效，token-only excerpt；JS focus/todo 规则继续仅对 JS 类语言启用。

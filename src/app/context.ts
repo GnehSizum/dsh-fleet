@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { dependencyPaths } from '../team/dependencies.ts'
 import { ownedPathSchema } from '../worktree/path-leases.ts'
 import { redact } from './redact.ts'
 
@@ -21,6 +22,7 @@ const pack = z.strictObject({
   ownedPaths: z.array(ownedPath).max(50).optional().describe('Repository-relative exclusive leases and scope checks. Empty reserves the repository. Shared configs require explicit coverage.'),
   nonGoals: list,
   commands: list.describe('Host verification may execute up to five allowlisted test commands in the completed worktree.'),
+  dependencyPaths: dependencyPaths.max(20).optional().describe('Repository-relative prepared dependency directories (e.g. node_modules), mounted read-only for Gate 0 without writing into the worktree.'),
   pitfalls: list,
   openQuestions: list,
 })

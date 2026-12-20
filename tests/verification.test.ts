@@ -192,3 +192,10 @@ it('distinguishes missing tests, differing exits and command sets from skipped v
     })
   }
 })
+
+it('validates context dependencyPaths for read-only Gate 0 dependency mounts', () => {
+  expect(contextSchema.parse({ dependencyPaths: ['node_modules'] }).dependencyPaths).toEqual(['node_modules'])
+  for (const path of ['../node_modules', '/node_modules', 'C:/node_modules', '.env', 'node_modules\n', 'node_modules/../x']) {
+    expect(contextSchema.safeParse({ dependencyPaths: [path] }).success, path).toBe(false)
+  }
+})

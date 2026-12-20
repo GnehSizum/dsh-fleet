@@ -12,6 +12,7 @@ import { checksHash, type AcceptanceCheck } from './review.ts'
 import { runVerification, verificationMode, type HostTest } from './verification.ts'
 import { scopeTier } from './verifier.ts'
 import { bindEvidence, evidenceViolations, readySource, publicCommands, evidenceIdentity } from './evidence-binding.ts'
+import { openDependencyMounts, type DependencyMount } from '../team/dependencies.ts'
 
 export class EvidenceCollector {
   private readonly verifying = new Map<string, Promise<HostTest[]>>()
@@ -117,8 +118,15 @@ export class EvidenceCollector {
             // A host script may invalidate the worktree before a result can be saved.
             if (mode.isolation === 'host') this.store.appendAudit(ticketId, 'host', 'gate0_host_requested',
               JSON.stringify({ runId, reportId: view.reportId, ...mode }))
-            const task = runVerification(ticket.cwd, commands, { ...settings, isolation: mode.isolation }, active, checkTree)
-              .then(tests => this.store.saveVerifiedTests(key, hash, tests))
+            const task = (async () => {
+              const mounts: DependencyMount[] = []
+              try {
+                await openDependencyMounts(ticket.repo, ticket.context?.dependencyPaths ?? [], mounts)
+                return await runVerification(ticket.cwd, commands, { ...settings, isolation: mode.isolation }, active, checkTree, mounts)
+              } finally {
+                await Promise.all(mounts.map(({ handle }) => handle.close())).catch(() => {})
+              }
+            })().then(tests => this.store.saveVerifiedTests(key, hash, tests))
               .finally(() => this.verifying.delete(id))
             this.verifying.set(id, task)
             hostTests = await task

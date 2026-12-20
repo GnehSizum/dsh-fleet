@@ -40,7 +40,7 @@ export async function validateDependencies(repo: string, paths: string[]) {
 
 export interface DependencyMount { path: string; handle: FileHandle }
 
-export async function mountDependencies(repo: string, paths: string[], snapshot: string, mounts: DependencyMount[]) {
+export async function openDependencyMounts(repo: string, paths: string[], mounts: DependencyMount[]) {
   if (process.platform !== 'linux') return validateDependencies(repo, paths)
   for (const path of dependencyPaths.parse(paths)) {
     const dir = join(repo, path)
@@ -51,6 +51,11 @@ export async function mountDependencies(repo: string, paths: string[], snapshot:
     if (await realpath(pinned) !== dir) throw new Error('Dependency changed')
     await validateDirectory(dir)
     if (await realpath(pinned) !== dir) throw new Error('Dependency changed')
-    await mkdir(join(snapshot, path), { recursive: true, mode: 0o700 })
   }
+}
+
+export async function mountDependencies(repo: string, paths: string[], snapshot: string, mounts: DependencyMount[]) {
+  if (process.platform !== 'linux') return validateDependencies(repo, paths)
+  await openDependencyMounts(repo, paths, mounts)
+  for (const path of dependencyPaths.parse(paths)) await mkdir(join(snapshot, path), { recursive: true, mode: 0o700 })
 }

@@ -186,9 +186,12 @@ export async function runVerification(cwd: string, commands: string[], config: S
     try {
       if (isolated && process.platform !== 'linux') throw new Error('Unsupported platform')
       const links = isolated && checkTree !== 'isolated' ? await worktreeMounts(cwd, entries) : undefined
+      if (links && mounts.some(mount => entries.some(entry => entry.path === mount.path))) {
+        throw new Error('Dependency path overlaps a worktree entry')
+      }
       signal.throwIfAborted()
       const test = await execute(cwd, command, Math.min(config.timeoutMs, remaining), config.maxOutputBytes, signal,
-        isolated, links ? entries : mounts, links)
+        isolated, links ? [...entries, ...mounts] : mounts, links)
       results.push({ ...test, ...mode })
     } catch (error) {
       if (!isolated || signal.aborted) throw error
