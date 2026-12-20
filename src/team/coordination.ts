@@ -67,7 +67,7 @@ export class TeamCoordinator extends TeamService {
 
   constructor(config: DeploymentConfig, store: TicketStore, protected readonly scheduler: Scheduler) {
     super(config, store)
-    this.worktrees = new WorktreeManager(config.stateDir, config.baseRef)
+    this.worktrees = new WorktreeManager(config.stateDir, config.baseRef, config.evidence)
   }
 
   private ticketId(attempt: Attempt) {

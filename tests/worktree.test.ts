@@ -1,6 +1,7 @@
 import { mkdir, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { Config } from '../src/index.ts'
 import { WorktreeManager, git } from '../src/worktree/manager.ts'
 import { makeRepo, tempDir } from './support.ts'
 
@@ -132,4 +133,23 @@ it('omits binary bodies, refuses links, sensitive paths and oversized files, and
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+it('uses configurable evidence limits while defaulting to the existing 64 KiB / 8 MiB caps', async () => {
+  const dir = await tempDir('worktree-evidence-limits')
+  try {
+    expect(Config({ stateDir: dir }).evidence).toEqual({ maxPatchBytes: 64 * 1024, maxReadBytes: 8 * 1024 * 1024 })
+    const config = Config({ stateDir: dir, evidence: { maxPatchBytes: 1024, maxReadBytes: 64 * 1024 } })
+    expect(config.evidence).toEqual({ maxPatchBytes: 1024, maxReadBytes: 64 * 1024 })
+    const repo = await makeRepo(dir)
+    const manager = new WorktreeManager(dir, 'HEAD', config.evidence)
+    const tree = await manager.create({ repo, ticketId: 'limits', slug: 'limits' })
+    const ticket = { ...tree, id: 'limits', title: 'limits', cwd: tree.dir, repo }
+    await writeFile(join(tree.dir, 'big.txt'), 'x'.repeat(10_000))
+    const evidence = await manager.evidence(ticket)
+    expect(evidence.truncated).toBe(true)
+    expect(Buffer.byteLength(evidence.patch)).toBeLessThanOrEqual(1024)
+    const smallRead = new WorktreeManager(dir, 'HEAD', { maxPatchBytes: 1024, maxReadBytes: 1024 })
+    await expect(smallRead.evidence(ticket)).rejects.toThrow('只读限制')
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

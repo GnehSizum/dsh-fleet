@@ -38,6 +38,17 @@
 
 `isolation_unproven`、`agy_isolation_unproven`、`gate0_unproven`、`missing_verifier`、`review_mismatch`、`review_not_accepted`、`cross_family_unproven`、`stale_evidence`、`truncated_evidence`、`usage_mismatch`、`missing_usage`。
 
+## 取证上限（`config.evidence`）
+
+| 配置 | 默认 | 作用 |
+| --- | --- | --- |
+| `evidence.maxPatchBytes` | `65536`（64 KiB） | `fleet_evidence` 返回的 `patch` 展示/截断阈值；超过即 `truncated: true`。完整补丁用 `fleet_evidence_file` 分页读取 |
+| `evidence.maxReadBytes` | `8388608`（8 MiB） | 单次只读取证的文件总量/补丁与 git 输出上限；超过则拒绝取证 |
+
+- 默认值与原硬编码一致，不改变既有行为；`maxPatchBytes` 实际按不超过 `maxReadBytes` 夹紧。
+- 提高 `maxReadBytes` 允许更大的只读取证窗口，但不会绕过 `truncated`、证据 digest、路径租约或独立验收。
+- 示例：`evidence: { maxPatchBytes: 262144, maxReadBytes: 33554432 }`。
+
 ## 待宿主决策
 
 1. macOS `host` 结果是否可以作为带 **显式 `host-attested` 标记**的本地验收？当前默认不将它与 Linux bwrap 的 `isolated` 等同。

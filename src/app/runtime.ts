@@ -103,7 +103,7 @@ export class FleetRuntime {
     if (codex.autoReview && codex.sandbox === 'read-only') {
       throw new Error('codex.sandbox=read-only requires codex.autoReview=false')
     }
-    this.worktrees = new WorktreeManager(stateDir, baseRef)
+    this.worktrees = new WorktreeManager(stateDir, baseRef, config.evidence)
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     const notify = deliver.enabled && deliver.mode !== 'panel'
     this.store = new TicketStore(join(stateDir, 'fleet.sqlite'), notify

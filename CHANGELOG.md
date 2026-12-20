@@ -6,6 +6,7 @@
 
 ### Added
 
+- P1/E1：新增 `config.evidence.maxPatchBytes` / `maxReadBytes`（默认 64KiB / 8MiB 不变），把取证上限透传到 readPatch / git 输出 / 文件读取；`maxPatchBytes` 不超过 `maxReadBytes`。CAPABILITY-MATRIX 增加配置说明。
 - P1/E1：新增 `fleet_evidence_file` 只读工具。不传 path 返回文件清单/行数；传 path+offset/limit 按行分页读取该文件完整 patch，绑定 evidenceDigest，`expectedEvidenceDigest` 漂移返回 409 `evidence_stale`；不运行宿主命令或模型、不记 evidence 成本。同步新增 `docs/CAPABILITY-MATRIX.md` 并补齐 P0 的能力/隔离矩阵。
 - P0 实验 A：`teamReport` 增加逐票 `nextResponsible` 与 `agyIsolationConfirmed`；团队详情展示等待原因、依赖状态、最近运行、证据摘要/等级、逐票证据缺口。Agy 隔离回执改为按 ticketId+runId 精确查询（不再依赖 1000 条 audit 窗口）。
 - 按 2026-12-20 三方复盘启动 P0 实验 B：`fleet_delegate` 支持可选 `requestId`，同会话 + requestId + 规范化输入指纹幂等重放，同 ID 异内容返回 409 `request_conflict`；`fleet_cancel` 支持 `expectedGeneration` / `expectedRunId` / `requestId` 围栏，拒绝过期取消。SQLite schema v16 新增 `delegation_requests`（与建票同事务）。

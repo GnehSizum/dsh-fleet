@@ -1,6 +1,6 @@
 import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
-import { readGit, readStablePatch, type SnapshotFiles } from './evidence.ts'
+import { defaultEvidenceLimits, readGit, readStablePatch, type EvidenceLimits, type SnapshotFiles } from './evidence.ts'
 import { runProcess } from '../executors/process.ts'
 
 export async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
@@ -17,7 +17,7 @@ export function ticketSlug(title: string): string {
 }
 
 export class WorktreeManager {
-  constructor(private readonly stateDir: string, private readonly baseRef = 'HEAD') {
+  constructor(private readonly stateDir: string, private readonly baseRef = 'HEAD', private readonly evidenceLimits: EvidenceLimits = defaultEvidenceLimits) {
     if (!isAbsolute(stateDir)) throw new Error('stateDir must be absolute')
   }
 
@@ -80,7 +80,7 @@ export class WorktreeManager {
         throw new Error('工作树根目录不匹配')
       }
     }
-    return readStablePatch(ticket.cwd, ticket.baseCommit, verify, signal, ticket.context?.ownedPaths, capture, fullPatch)
+    return readStablePatch(ticket.cwd, ticket.baseCommit, verify, signal, ticket.context?.ownedPaths, capture, fullPatch, this.evidenceLimits)
   }
 
   private async existing(repo: string, location: Worktree, baseCommit?: string | null, signal?: AbortSignal, run = git) {

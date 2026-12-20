@@ -10,13 +10,14 @@ import { redact } from '../app/redact.ts'
 import { coversPath, isSharedConfig, normalizeOwnedPath } from './path-leases.ts'
 
 const exec = promisify(execFile)
-const maxPatch = 64 * 1024
-const maxRead = 8 * 1024 * 1024
+export interface EvidenceLimits { maxPatchBytes: number; maxReadBytes: number }
+export const defaultEvidenceLimits: EvidenceLimits = { maxPatchBytes: 64 * 1024, maxReadBytes: 8 * 1024 * 1024 }
+const maxRead = defaultEvidenceLimits.maxReadBytes
 const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--ignore-submodules=dirty']
 const sensitive = /(^|\/)(?:\.env(?:\..*)?|\.npmrc|\.pypirc|\.netrc|\.ssh|\.aws|\.gnupg|\.kube|\.git(?:-credentials)?|credentials(?:\.json)?|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]*\.(?:pem|key|p12|pfx))(?:\/|$)/i
 
 // No inherited Git overrides, optional index writes, lazy fetches, hooks or external diff helpers.
-export async function gitBytes(cwd: string, args: string[], signal?: AbortSignal, input?: string | Buffer, index?: string) {
+export async function gitBytes(cwd: string, args: string[], signal?: AbortSignal, input?: string | Buffer, index?: string, maxBuffer = maxRead) {
   try {
     const command = exec('git', [
       '--no-pager', '--no-replace-objects', '--literal-pathspecs',
@@ -24,7 +25,7 @@ export async function gitBytes(cwd: string, args: string[], signal?: AbortSignal
       '-c', 'core.fileMode=true', '-c', 'core.symlinks=true',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'diff.autoRefreshIndex=false', ...args,
     ], {
-      cwd, signal, timeout: 15_000, maxBuffer: maxRead, encoding: 'buffer',
+      cwd, signal, timeout: 15_000, maxBuffer, encoding: 'buffer',
       env: { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
         GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_INDEX_FILE: index },
     })
@@ -37,16 +38,16 @@ export async function gitBytes(cwd: string, args: string[], signal?: AbortSignal
   }
 }
 
-export async function readGit(cwd: string, args: string[], signal?: AbortSignal) {
-  const data = await gitBytes(cwd, args, signal)
+export async function readGit(cwd: string, args: string[], signal?: AbortSignal, maxBuffer = maxRead) {
+  const data = await gitBytes(cwd, args, signal, undefined, undefined, maxBuffer)
   if (!isUtf8(data)) throw new Error('无法安全读取 Git 证据，请检查编码')
   return data.toString()
 }
 
-export async function readBlobs(dir: string, blobs: Map<string, string>, signal?: AbortSignal) {
+export async function readBlobs(dir: string, blobs: Map<string, string>, signal?: AbortSignal, maxBuffer = maxRead) {
   const result = new Map<string, Buffer>()
   if (!blobs.size) return result
-  const data = await gitBytes(dir, ['cat-file', '--batch'], signal, [...blobs.values()].join('\n') + '\n')
+  const data = await gitBytes(dir, ['cat-file', '--batch'], signal, [...blobs.values()].join('\n') + '\n', undefined, maxBuffer)
   let offset = 0
   for (const [file, id] of blobs) {
     const end = data.indexOf(10, offset)
@@ -59,8 +60,8 @@ export async function readBlobs(dir: string, blobs: Map<string, string>, signal?
   return result
 }
 
-async function scanChanges(dir: string, changes: Map<string, FileChange>, blobs: Map<string, string>, signal?: AbortSignal) {
-  for (const [file, data] of await readBlobs(dir, blobs, signal)) {
+async function scanChanges(dir: string, changes: Map<string, FileChange>, blobs: Map<string, string>, signal?: AbortSignal, maxBuffer = maxRead) {
+  for (const [file, data] of await readBlobs(dir, blobs, signal, maxBuffer)) {
     changes.get(file)!.before = data.toString()
   }
   return scanAntiCheat([...changes.values()])
@@ -99,8 +100,10 @@ export function checkScope(files: string[], ownedPaths: string[] = [], added?: R
 export type SnapshotFiles = Map<string, { data: Buffer; mode: number; untracked: boolean } | null>
 
 export async function readPatch(dir: string, baseCommit: string, signal?: AbortSignal, ownedPaths?: string[],
-  capture?: SnapshotFiles, fullPatch?: { value?: string }) {
-  const run = (...args: string[]) => readGit(dir, args, signal)
+  capture?: SnapshotFiles, fullPatch?: { value?: string }, limits: EvidenceLimits = defaultEvidenceLimits) {
+  const run = (...args: string[]) => readGit(dir, args, signal, limits.maxReadBytes)
+  const maxBytes = limits.maxReadBytes
+  const maxPatchBytes = Math.min(limits.maxPatchBytes, limits.maxReadBytes)
   // --no-textconv does not disable clean/process filters on unstaged files.
   if (await run('config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$')) {
     throw new Error('仓库配置了外部 Git 过滤器，无法只读取证')
@@ -150,7 +153,7 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
       throw new Error('证据路径异常或包含链接，拒绝读取')
     }
     size += stat.size
-    if (size > maxRead) throw new Error('变更文件超过 8 MiB 只读限制，请缩小变更范围')
+    if (size > maxBytes) throw new Error(`变更文件超过 ${maxBytes / 1024 / 1024} MiB 只读限制，请缩小变更范围`)
     const file = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const current = await file.stat()
@@ -171,7 +174,7 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   for (const range of ranges) {
     const part = await run(...diff, '--patch', '--full-index', ...range, '--')
     if (part.includes('\0')) throw new Error('拒绝读取二进制补丁')
-    if (Buffer.byteLength(patch) + Buffer.byteLength(part) > maxRead) throw new Error('补丁超过 8 MiB 只读限制')
+    if (Buffer.byteLength(patch) + Buffer.byteLength(part) > maxBytes) throw new Error(`补丁超过 ${maxBytes / 1024 / 1024} MiB 只读限制`)
     patch += part
   }
   patch += additions
@@ -179,10 +182,10 @@ export async function readPatch(dir: string, baseCommit: string, signal?: AbortS
   if ((await run('rev-parse', '--verify', 'HEAD')).trim() !== head) throw new Error('取证期间 HEAD 变化')
   const safe = Buffer.from(redact(patch))
   if (fullPatch) fullPatch.value = safe.toString()
-  const truncated = safe.length > maxPatch || /^Binary files .*differ$/m.test(patch)
+  const truncated = safe.length > maxPatchBytes || /^Binary files .*differ$/m.test(patch)
   return { head, files: [...files].map(redact), scope: checkScope([...files], ownedPaths, added), fingerprint: hash.digest('hex'), truncated,
-    scan: () => scanChanges(dir, changes, blobs, signal),
-    patch: safe.subarray(0, maxPatch).toString().replace(/\uFFFD$/, '') }
+    scan: () => scanChanges(dir, changes, blobs, signal, limits.maxReadBytes),
+    patch: safe.subarray(0, maxPatchBytes).toString().replace(/\uFFFD$/, '') }
 }
 
 type Patch = { head: string; fingerprint: string }
@@ -194,10 +197,10 @@ export function samePatch(a: Patch, b: Patch | null) {
 // Check the worktree registration on both sides. Only the second pass can
 // supply captured bytes, ownership and the incremental scan for this fingerprint.
 export async function readStablePatch(dir: string, base: string, verify: () => Promise<void>,
-  signal?: AbortSignal, ownedPaths?: string[], capture?: SnapshotFiles, fullPatch?: { value?: string }) {
+  signal?: AbortSignal, ownedPaths?: string[], capture?: SnapshotFiles, fullPatch?: { value?: string }, limits: EvidenceLimits = defaultEvidenceLimits) {
   await verify()
-  const before = await readPatch(dir, base, signal)
-  const { scan, ...after } = await readPatch(dir, base, signal, ownedPaths, capture, fullPatch)
+  const before = await readPatch(dir, base, signal, undefined, undefined, undefined, limits)
+  const { scan, ...after } = await readPatch(dir, base, signal, ownedPaths, capture, fullPatch, limits)
   await verify()
   if (!samePatch(before, after)) throw new Error('取证期间工作树内容变化，请重新取证')
   return { ...after, antiCheat: await scan() }
