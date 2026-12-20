@@ -6,6 +6,7 @@ import type { SidebarPanelIconOwnerProps } from '@deepseek-ai/dsh-client-ui-side
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import type { FleetControlUpdate } from '../app/control.ts'
 import type { ReviewSummary } from '../app/review.ts'
 import type { FleetHealth } from '../app/health.ts'
@@ -128,6 +129,7 @@ const zh = {
   inheritGlobal: '继承全局', inheritDeployment: '继承部署默认', modelCliDefault: 'Codex CLI 默认',
   resetModelDefaults: '恢复为继承全局', modelDefaultsSaveError: '模型默认值保存失败；请检查模型名称和推理强度。',
   agyEffortModelOnly: 'Antigravity 的推理档位由模型 ID 决定，不使用推理强度。',
+  modelMenuCount: '共 {count} 个模型', modelMenuNoMatch: '没有匹配的模型，可直接使用当前输入。', modelMenuToggle: '展开模型列表',
   ticket: '单次', panelSource: '全局覆盖', sessionSource: '会话', config: '配置', warning: '警告', model_reported: '执行器报告模型',
   revision: '修订号 {revision}', runGeneration: '代次',
   agyBoundary: 'Antigravity 在独立 worktree 中运行，但没有可验证的强制只读隔离；越界写入告警可能晚于落盘。合并或采纳前请检查 diff。',
@@ -243,6 +245,7 @@ const en: Record<keyof typeof zh, string> = {
   inheritGlobal: 'Inherit global', inheritDeployment: 'Inherit deployment default', modelCliDefault: 'Codex CLI default',
   resetModelDefaults: 'Reset to inherited', modelDefaultsSaveError: 'Could not save model defaults; check the model name and reasoning effort.',
   agyEffortModelOnly: 'Antigravity selects its reasoning level through the model ID; effort is not used.',
+  modelMenuCount: '{count} models', modelMenuNoMatch: 'No matching model. The current input is still usable.', modelMenuToggle: 'Open model list',
   ticket: 'Dispatch', panelSource: 'Global override', sessionSource: 'Session', config: 'Configuration', warning: 'Warning', model_reported: 'Executor reported model',
   revision: 'Revision {revision}', runGeneration: 'Generation',
   agyBoundary: 'Antigravity runs in an isolated worktree but has no enforced read-only sandbox. Out-of-scope writes can land before the warning; inspect the diff before merging.',
@@ -1712,6 +1715,111 @@ function effortPlaceholder(data: ModelPlaceholderData, kind: AgentKind): string 
   return global?.effort ?? fallback ?? ''
 }
 
+type ModelChoice = { id: string; name: string }
+type ModelMenuStyle = { left: number; width: number; top?: number; bottom?: number; maxHeight: number }
+
+function ModelField({ t, value, options, placeholder, disabled, onChange }: {
+  t: T; value: string; options: readonly ModelChoice[]; placeholder: string; disabled?: boolean; onChange: (value: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState<string | undefined>(undefined)
+  const [active, setActive] = useState(-1)
+  const [menuStyle, setMenuStyle] = useState<ModelMenuStyle>()
+  const inputRef = useRef<HTMLInputElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const pickerRef = useRef<HTMLDivElement>(null)
+  const listboxId = useId()
+  const filtered = query ? options.filter(option => option.id.toLowerCase().includes(query.toLowerCase()) || option.name.toLowerCase().includes(query.toLowerCase())) : options
+
+  function placeMenu() {
+    const rect = inputRef.current?.getBoundingClientRect()
+    if (!rect) return
+    const width = Math.min(window.innerWidth - 16, Math.max(rect.width, 240))
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+    const below = window.innerHeight - rect.bottom
+    if (below >= 160 || below >= rect.top) {
+      setMenuStyle({ left, width, top: rect.bottom + 4, maxHeight: Math.max(120, Math.min(300, below - 8)) })
+    } else {
+      setMenuStyle({ left, width, bottom: window.innerHeight - rect.top + 4, maxHeight: Math.max(120, Math.min(300, rect.top - 8)) })
+    }
+  }
+
+  function openMenu(resetFilter: boolean) {
+    placeMenu()
+    if (resetFilter) setQuery(undefined)
+    setActive(-1)
+    setOpen(true)
+  }
+
+  function choose(id: string) {
+    onChange(id)
+    setQuery(undefined)
+    setOpen(false)
+  }
+
+  useEffect(() => {
+    if (!open) return
+    function onPointerDown(event: PointerEvent) {
+      if (!pickerRef.current?.contains(event.target as Node) && !menuRef.current?.contains(event.target as Node)) setOpen(false)
+    }
+    function onViewportChange() { setOpen(false) }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('resize', onViewportChange)
+    window.addEventListener('scroll', onViewportChange, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('resize', onViewportChange)
+      window.removeEventListener('scroll', onViewportChange, true)
+    }
+  }, [open])
+
+  function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      if (!open) openMenu(true)
+      else setActive(current => Math.min(current + 1, filtered.length - 1))
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (open) setActive(current => Math.max(current - 1, 0))
+    } else if (event.key === 'Enter' && open && active >= 0 && filtered[active]) {
+      event.preventDefault()
+      choose(filtered[active].id)
+    } else if (event.key === 'Escape' && open) {
+      event.stopPropagation()
+      setOpen(false)
+    } else if (event.key === 'Tab') {
+      setOpen(false)
+    }
+  }
+
+  return <div ref={pickerRef} className="fleet-model-picker">
+    <input ref={inputRef} value={value} disabled={disabled} autoComplete="off" placeholder={placeholder}
+      role="combobox" aria-label={t('model')} aria-expanded={open} aria-controls={listboxId} aria-autocomplete="list" aria-haspopup="listbox"
+      onFocus={() => { if (!open) openMenu(true) }}
+      onClick={() => { if (!open) openMenu(true) }}
+      onChange={(event) => { onChange(event.currentTarget.value); setQuery(event.currentTarget.value); setActive(0); setOpen(true) }}
+      onKeyDown={onKeyDown} />
+    <button type="button" className="fleet-model-picker-toggle" disabled={disabled} aria-label={t('modelMenuToggle')} aria-expanded={open}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => { if (open) setOpen(false); else { inputRef.current?.focus(); openMenu(true) } }}>
+      <Icon name="chevron" />
+    </button>
+    {open && menuStyle && createPortal(<div ref={menuRef} id={listboxId} className="fleet-model-menu" style={{ position: 'fixed', zIndex: 1000, ...menuStyle }}>
+      <div className="fleet-model-menu-head">{t('modelMenuCount', { count: filtered.length })}</div>
+      <div className="fleet-model-menu-scroll" role="listbox" aria-label={t('model')}>
+        {filtered.map((option, index) => <button key={option.id} type="button" role="option" className="fleet-model-option"
+          aria-selected={option.id === value} data-active={index === active || undefined}
+          onMouseDown={(event) => event.preventDefault()} onMouseEnter={() => setActive(index)} onClick={() => choose(option.id)}>
+          <span className="fleet-model-option-name">{option.name}</span>
+          <span className="fleet-model-option-id">{option.id}</span>
+          {option.id === value && <Icon name="check" />}
+        </button>)}
+        {filtered.length === 0 && <p className="fleet-model-menu-empty">{t('modelMenuNoMatch')}</p>}
+      </div>
+    </div>, document.body)}
+  </div>
+}
+
 function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
   t: T; data: ModelDefaultsView; sessionId?: string; onSaved: (view: ModelDefaultsView) => void
 }) {
@@ -1719,8 +1827,7 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(false)
   const [saved, showSaved] = useSavedNotice()
-  const modelOptions = usePolling<{ models: Record<AgentKind, { id: string; name: string }[]> }>('/fleet/api/model-options', 0, 600_000)
-  const listBase = useId()
+  const modelOptions = usePolling<{ models: Record<AgentKind, ModelChoice[]> }>('/fleet/api/model-options', 0, 600_000)
   const path = modelDefaultsPath(sessionId)
 
   async function persist(value: ModelOverrides) {
@@ -1743,11 +1850,9 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
       {executorKinds.map(kind => <fieldset key={kind} className="fleet-model-group" disabled={saving}>
         <legend><img className="fleet-model-group-logo" src={agentLogos[kind].src} alt="" aria-hidden="true" />{agentLogos[kind].name}</legend>
         <label className="fleet-field">{t('model')}
-          <input value={draft[kind].model} maxLength={120} placeholder={modelPlaceholder(data, kind, t)} list={listBase + '-' + kind}
-            onChange={(event) => setDraft(current => ({ ...current, [kind]: { ...current[kind], model: event.currentTarget.value } }))} />
-          <datalist id={listBase + '-' + kind}>
-            {modelOptions.data?.models[kind].map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
-          </datalist>
+          <ModelField t={t} value={draft[kind].model} options={modelOptions.data?.models[kind] ?? []}
+            placeholder={modelPlaceholder(data, kind, t)} disabled={saving}
+            onChange={(model) => setDraft(current => ({ ...current, [kind]: { ...current[kind], model } }))} />
         </label>
         {kind === 'agy'
           ? <p className="fleet-muted fleet-model-note">{t('agyEffortModelOnly')}</p>
