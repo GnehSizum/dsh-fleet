@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.tsx'
 import { panelStyles } from '../src/client/panel-styles.ts'
-import { readWhaleFrame, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
+import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
 import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
@@ -32,6 +32,24 @@ it('decodes complete whale grids and clears the reused buffer between breaches',
   expect(topRow(90)).toBe(17)
   readWhaleFrame(110, cells)
   expect(cells.some(Boolean)).toBe(false)
+})
+
+it('keeps the swimming poses inside the school bounds without carrying the breach spray', () => {
+  const poses = swimmingWhaleFrames()
+  expect(poses).toHaveLength(7)
+  const source = new Uint8Array(whaleColumns * whaleRows)
+  for (const [index, cells] of poses.entries()) {
+    readWhaleFrame(48 + index, source)
+    expect(cells.every((level, k) => !level || level === source[k])).toBe(true)
+    const ink = [...cells.keys()].filter(k => cells[k])
+    const columns = ink.map(k => k % whaleColumns)
+    expect(Math.min(...columns)).toBeGreaterThanOrEqual(24)
+    expect(Math.max(...columns)).toBeLessThan(74)
+    expect(ink.every(k => k >= 2 * whaleColumns && k < 22 * whaleColumns)).toBe(true)
+    // Both the snout and the moving flukes survive the foam filter.
+    expect(ink.some(k => k % whaleColumns < 30 && cells[k] >= 5)).toBe(true)
+    expect(ink.some(k => k % whaleColumns >= 68 && cells[k] >= 5)).toBe(true)
+  }
 })
 
 it('registers one panel, its sidebar entry and a right-sidebar dispatch tab', () => {

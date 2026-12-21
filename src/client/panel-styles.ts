@@ -165,7 +165,7 @@ export const panelStyles = `
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  row-gap: clamp(144px, 22cqi, 184px);
+  row-gap: clamp(184px, 28cqi, 244px);
   min-inline-size: 0;
   margin-inline: calc(-1 * var(--fleet-gutter));
   padding: var(--fleet-inset) var(--fleet-gutter);
@@ -719,7 +719,11 @@ export const panelStyles = `
 @container fleet-panel (width < 31rem) {
   .fleet-panel .fleet-chrome { --fleet-inset: .5rem; --fleet-gutter: .75rem; }
   .fleet-panel .fleet-header-main { align-items: flex-start; }
-  .fleet-panel .fleet-header { row-gap: clamp(116px, 34cqi, 144px); }
+  .fleet-panel .fleet-header {
+    min-block-size: 272px;
+    align-content: space-between;
+    row-gap: 144px;
+  }
   .fleet-panel .fleet-tabs button { gap: 4px; padding: 0 4px; line-height: 1.2; }
   .fleet-panel .fleet-fields { grid-template-columns: minmax(0, 1fr); }
   .fleet-panel button { max-inline-size: 100%; white-space: normal; }

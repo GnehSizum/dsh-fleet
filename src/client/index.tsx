@@ -28,7 +28,7 @@ import { useNarrow } from './layout.ts'
 import { AgentLogo, agentLogos } from './agent-logos.tsx'
 import { statusEn, statusLabel, statusZh } from './status.ts'
 import { panelStyles } from './panel-styles.ts'
-import { readWhaleFrame, whaleColumns, whaleRows } from './whale-frames.ts'
+import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from './whale-frames.ts'
 import { executionConfigFields, PlanDetails, ticketModeLabel, ticketReportEn, ticketReportZh } from './ticket-report.tsx'
 
 const ns = 'dshFleet'
@@ -2006,9 +2006,10 @@ const SEA_PERIOD = 9
 const SEA_APEX = 3.1
 const SEA_APEX_FRAME = 51
 const SEA_ATLAS_FPS = 16
-const SEA_SCHOOL = [13, 9, 15, 11, 8, 12].map(size => ({
-  size, font: `600 ${size}px ${SEA_MONO}`,
-}))
+const SEA_SCHOOL = [
+  { scale: 0.35, sizes: [13, 10, 15] },
+  { scale: 0.31, sizes: [12, 11, 13] },
+]
 const SEA_SPRAY = Array.from({ length: 126 }, (_, i) => ({
   glyph: '·°+•*:·'[i % 7],
   delay: (i * 7 % 31) / 44,
@@ -2032,6 +2033,7 @@ function FleetSeaArt() {
     let colors = SEA_DAY
     const ink = new Uint8Array(whaleColumns * whaleRows)
     const nextInk = new Uint8Array(ink.length)
+    const poses = swimmingWhaleFrames()
     let sampled = -1
     let width = 0
     let height = 0
@@ -2046,6 +2048,7 @@ function FleetSeaArt() {
     let sky: string[][] = []
     let controlsBottom = 0
     let whaleFont = ''
+    let school: { step: number; font: string; fish: string[] }[] = []
     let ocean: CanvasGradient
     let frame = 0
     let last = 0
@@ -2060,18 +2063,22 @@ function FleetSeaArt() {
         readWhaleFrame(index + 1, nextInk)
         sampled = index
       }
-      const mix = position - index
       ctx.font = whaleFont
+      paintPose(ink, nextInk, position - index, center, surface, cell, false)
+    }
+
+    function paintPose(from: Uint8Array, to: Uint8Array, mix: number, x: number, y: number, step: number, swimming: boolean) {
       let lastColor = ''
-      // Keep code on a fixed grid. Blend shades between poses and fade the
-      // atlas foam into the moving sea around the waterline at row 22.
+      // Mirror only the column positions. Every glyph stays upright.
       for (let j = 0; j < whaleRows; j++) {
-        const depth = j + 0.5 - 22
-        const y = surface + depth * row
-        const fade = Math.min(1, Math.max(0, (5 - depth) / 9))
+        const depth = j + 0.5 - (swimming ? 12 : 22)
+        const baseline = y + depth * Math.abs(step) * 1.5
+        const fade = swimming ? 1 : Math.min(1, Math.max(0, (5 - depth) / 9))
+        if (!fade) continue
         for (let i = 0; i < whaleColumns; i++) {
           const k = j * whaleColumns + i
-          const level = ink[k] + (nextInk[k] - ink[k]) * mix
+          if (!from[k] && !to[k]) continue
+          const level = from[k] + (to[k] - from[k]) * mix
           const opacity = Math.min(1, (level / 5.2) ** 2) * fade
           if (opacity < 0.06) continue
           const color = level >= 5 ? colors.deep : level >= 4 ? colors.blue : colors.sky
@@ -2080,7 +2087,7 @@ function FleetSeaArt() {
             lastColor = color
           }
           ctx.globalAlpha = opacity
-          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], center + (i + 0.5 - whaleColumns / 2) * cell, y)
+          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], x + (i + 0.5 - whaleColumns / 2) * step, baseline)
         }
       }
     }
@@ -2108,20 +2115,33 @@ function FleetSeaArt() {
       }
     }
 
-    function paintSchool(t: number, direction: 1 | -1) {
-      const near = direction === 1
-      const span = width + 40
-      const gap = Math.min(36, width / 12)
-      const lead = width * 0.26 + gap * 2.5 + (t - SEA_APEX) * span / (near ? 27 : 37)
-      for (let i = 0; i < SEA_SCHOOL.length; i++) {
-        const fish = SEA_SCHOOL[i]
-        const phase = t * 1.3 - i * 0.85
-        const x = (lead - i * gap + span + 20) % span - 20
-        const y = surface + scene * ((near ? 0.14 : 0.34) + (i % 2 - 0.5) * 0.05)
-        ctx.font = fish.font
-        ctx.fillStyle = i === 2 ? colors.violet : ocean
-        ctx.globalAlpha = (near ? 0.84 : 0.65) * (0.86 + 0.14 * Math.sin(phase)) * fish.size / 15
-        ctx.fillText(near ? '><>' : '<><', near ? x : width - x, y)
+    function paintSchool(t: number) {
+      // Keep each group inside its half, including at the ends of the drift.
+      const gap = Math.min(44, width * 0.045)
+      for (let side = 0; side < school.length; side++) {
+        const { step, font, fish } = school[side]
+        const direction = side ? -1 : 1
+        const phase = t * (side ? 1.38 : 1.6) + side * 2
+        const drift = Math.sin(t * (side ? 0.29 : 0.34) - side * 2)
+        // The sampled head extends 24 columns inward, the tail 26 outward.
+        const outer = 26 * step + 2.1 * gap + Math.min(52, width * 0.09)
+        const inner = width * 0.47 - 24 * step
+        const distance = outer + (inner - outer) * (0.45 + 0.4 * drift)
+        const x = side ? width - distance : distance
+        const y = surface + scene * ((side ? 0.16 : 0.153) + 0.006 * Math.sin(phase))
+        const pose = (poses.length - 1) * (0.5 + 0.5 * Math.sin(phase))
+        const index = Math.floor(pose)
+        ctx.font = font
+        paintPose(poses[index], poses[Math.ceil(pose)], pose - index, x, y, -direction * step, true)
+
+        for (let j = 0; j < fish.length; j++) {
+          const offset = 26 * step + gap * ((j === 1 ? 1 : 1.8) + 0.3 * Math.sin(phase + j))
+          const depth = (j - 1) * 0.054 + 0.006 * Math.sin(phase - j)
+          ctx.font = fish[j]
+          ctx.fillStyle = j === 2 ? colors.violet : colors.deep
+          ctx.globalAlpha = 0.84 + 0.12 * Math.sin(phase - j)
+          ctx.fillText(side ? '<><' : '><>', x - direction * offset, y + scene * depth)
+        }
       }
     }
 
@@ -2156,7 +2176,7 @@ function FleetSeaArt() {
           } else {
             const foam = Math.max(0, 1 - Math.abs(depth) * 0.62)
             const ripple = 0.5 + 0.5 * Math.sin(x * 0.052 + 2 * depth + t)
-            ctx.globalAlpha = 0.24 + 0.28 * ripple + 0.47 * foam
+            ctx.globalAlpha = 0.17 + 0.22 * ripple + 0.6 * foam
             ctx.fillText(SEA_WATER[Math.round(light + 2 * ripple + 2 * foam)], x, y)
           }
         }
@@ -2165,8 +2185,7 @@ function FleetSeaArt() {
       paintSpray(launch, rising, 0.72)
       paintSpray(tail, trailing, 0.5)
       paintSpray(landing, falling, 1)
-      if (width > 640) paintSchool(t, -1)
-      paintSchool(t, 1)
+      paintSchool(t)
     }
 
     function schedule(now: number) {
@@ -2222,13 +2241,19 @@ function FleetSeaArt() {
       // Measure both rows after wrapping to keep the jump between them.
       controlsBottom = controls.offsetTop + controls.offsetHeight
       scene = (tabs.offsetTop - controlsBottom) / 0.8
-      surface = controlsBottom + scene * 0.57
-      // The dorsal tip is in row 2. At the other extreme, even the last
-      // row of foam must fit before the tabs, including after controls wrap.
-      cell = Math.min(scene / 55, width / whaleColumns)
+      surface = controlsBottom + scene * 0.537
+      // Leave 20 atlas rows above the surface for the dorsal tip, and
+      // reserve the remaining depth for both swimmers above the tabs.
+      cell = Math.min(scene / 57, width / whaleColumns)
       row = cell * 1.5
-      center = width / 2 + Math.min(width * 0.08, (width - whaleColumns * cell) / 2)
-      whaleFont = `700 ${Math.min(7, cell * 1.72)}px ${SEA_MONO}`
+      // Splash reaches column 0 on the left, but stops at 85 on the right.
+      center = width * 0.56
+      whaleFont = `700 ${cell * 1.72}px ${SEA_MONO}`
+      school = SEA_SCHOOL.map(({ scale, sizes }) => ({
+        step: cell * scale,
+        font: `700 ${cell * scale * 2.1}px ${SEA_MONO}`,
+        fish: sizes.map(size => `600 ${width < 480 ? Math.round(size * 0.8) : size}px ${SEA_MONO}`),
+      }))
       const size = width < 480 ? 7 : 8
       fieldFont = `600 ${size}px ${SEA_MONO}`
       ctx.font = fieldFont

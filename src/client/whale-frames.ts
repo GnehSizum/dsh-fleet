@@ -26,6 +26,23 @@ export function readWhaleFrame(frame: number, cells: Uint8Array) {
   return offset
 }
 
+// Around the apex the head and flukes are level. Exclude the plume below
+// the belly and the waterline so swimming whales carry no surface spray.
+export function swimmingWhaleFrames() {
+  return Array.from({ length: 7 }, (_, index) => {
+    const cells = new Uint8Array(whaleColumns * whaleRows)
+    readWhaleFrame(48 + index, cells)
+    for (let j = 0; j < whaleRows; j++) {
+      for (let i = 0; i < whaleColumns; i++) {
+        const k = j * whaleColumns + i
+        const tail = j >= 15 && i >= 45
+        if (j >= 22 || cells[k] < (tail ? 5 : 3)) cells[k] = 0
+      }
+    }
+    return cells
+  })
+}
+
 const frames = [
   "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB5CBBBB.",
   "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB4CBBACKBB@DBBBB.",
