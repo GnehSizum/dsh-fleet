@@ -167,23 +167,23 @@ export const panelStyles = `
   position: relative;
   overflow: hidden;
   min-inline-size: 0;
-  block-size: 152px;
-  margin-inline: -2px;
-  border: 1px solid color-mix(in srgb, var(--fleet-sea-blue) 12%, transparent);
-  border-radius: 10px;
+  block-size: clamp(144px, 22cqi, 180px);
+  border-radius: 12px;
   background:
-    radial-gradient(130% 180% at 10% 120%, color-mix(in srgb, var(--fleet-sea-sky) 26%, transparent) 0%, transparent 60%),
-    radial-gradient(90% 140% at 95% 110%, color-mix(in srgb, var(--fleet-sea-blue) 18%, transparent) 0%, transparent 65%),
-    linear-gradient(105deg, color-mix(in srgb, var(--fleet-sea-sky) 16%, transparent) 0%, color-mix(in srgb, var(--fleet-sea-blue) 7%, transparent) 55%, transparent 100%);
-  box-shadow: inset 0 1px 0 light-dark(rgb(255 255 255 / 45%), rgb(255 255 255 / 8%));
-  mask-image: linear-gradient(90deg, transparent 0%, #000 4%, #000 96%, transparent 100%);
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 4%, #000 96%, transparent 100%);
+    radial-gradient(80% 75% at 35% 80%, color-mix(in srgb, var(--fleet-sea-sky) 16%, transparent), transparent),
+    linear-gradient(transparent 18%, color-mix(in srgb, var(--fleet-sea-blue) 7%, transparent) 72%,
+      color-mix(in srgb, var(--fleet-sea-deep) 4%, transparent));
+  mask-image:
+    linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent),
+    linear-gradient(#000 93%, transparent);
+  mask-composite: intersect;
   pointer-events: none;
 }
 .fleet-panel .fleet-sea-canvas {
   display: block;
   inline-size: 100%;
   block-size: 100%;
+  filter: drop-shadow(0 0 0 light-dark(transparent, #98d7ff));
 }
 .fleet-panel .fleet-eyebrow {
   color: var(--fleet-muted);
@@ -706,7 +706,7 @@ export const panelStyles = `
 @container fleet-panel (width < 31rem) {
   .fleet-panel .fleet-chrome { padding: .5rem .75rem; gap: .5rem; }
   .fleet-panel .fleet-header-main { align-items: flex-start; }
-  .fleet-panel .fleet-sea { block-size: 112px; margin-inline: -2px; border-radius: 8px; }
+  .fleet-panel .fleet-sea { block-size: clamp(112px, 32cqi, 144px); border-radius: 8px; }
   .fleet-panel .fleet-tabs { justify-self: stretch; }
   .fleet-panel .fleet-tabs button { gap: 4px; min-inline-size: 0; padding: 0 4px; line-height: 1.1; white-space: normal; }
   .fleet-panel .fleet-fields { grid-template-columns: minmax(0, 1fr); }
