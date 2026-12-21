@@ -16,7 +16,7 @@ export const agentLogos = {
 
 export function AgentLogo({ kind, detail = false, empty = false }: { kind: string; detail?: boolean; empty?: boolean }) {
   const logo = Object.hasOwn(agentLogos, kind) ? agentLogos[kind as keyof typeof agentLogos] : undefined
-  const size = empty ? 36 : detail ? 52 : 40
+  const size = empty ? 36 : detail ? 56 : 44
   const width = empty ? size : size * (kind === 'ds' ? 1.2 : 1.05)
   const imageHeight = size * 0.95 * (kind === 'ds' ? 0.85 : 1)
 

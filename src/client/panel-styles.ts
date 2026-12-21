@@ -366,7 +366,7 @@ export const panelStyles = `
 .fleet-panel .fleet-ticket {
   position: relative;
   display: grid;
-  grid-template-columns: 46px minmax(0, 1fr);
+  grid-template-columns: 54px minmax(0, 1fr);
   grid-template-rows: auto auto;
   align-content: center;
   align-items: center;
@@ -451,8 +451,8 @@ export const panelStyles = `
 }
 .fleet-panel :is(.fleet-pill, .fleet-tag, .fleet-executor) {
   flex: none;
-  padding: 2px 8px;
-  border-radius: var(--fleet-radius-pill);
+  padding: 2px 9px;
+  border-radius: 9999px;
   max-inline-size: 100%;
   white-space: normal;
   font-size: .75rem;
@@ -969,13 +969,13 @@ button.fleet-session-badge {
 .fleet-sidebar-open:focus-visible, .fleet-sidebar-retry:focus-visible, .fleet-sidebar-ticket:focus-visible { outline: 2px solid var(--fleet-sidebar-accent); outline-offset: 2px; }
 .fleet-sidebar-tickets { display: grid; gap: 8px; padding: 0; list-style: none; }
 .fleet-sidebar-tickets li { min-inline-size: 0; }
-.fleet-sidebar-ticket { display: grid; grid-template-columns: 28px minmax(0, 1fr); column-gap: 12px; align-items: center; inline-size: 100%; min-inline-size: 0; padding: 10px 12px; text-align: start; border: 1px solid var(--fleet-sidebar-line); border-radius: 8px; background: var(--fleet-sidebar-card); color: inherit; font: inherit; cursor: pointer; }
-.fleet-sidebar-ticket-logo { inline-size: 28px; block-size: 28px; object-fit: contain; }
+.fleet-sidebar-ticket { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 12px; align-items: center; inline-size: 100%; min-inline-size: 0; padding: 10px 12px; text-align: start; border: 1px solid var(--fleet-sidebar-line); border-radius: 8px; background: var(--fleet-sidebar-card); color: inherit; font: inherit; cursor: pointer; }
+.fleet-sidebar-ticket-logo { inline-size: 36px; block-size: 36px; object-fit: contain; }
 .fleet-sidebar-ticket-copy { display: grid; gap: 8px; min-inline-size: 0; }
 .fleet-sidebar-ticket:hover { background: var(--fleet-sidebar-fill); }
 .fleet-sidebar-ticket-title { font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .fleet-sidebar-ticket-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-inline-size: 0; color: var(--fleet-sidebar-muted); font-size: .75rem; }
-.fleet-sidebar-ticket-state, .fleet-sidebar-ticket-model { display: inline-flex; align-items: center; min-inline-size: 0; max-inline-size: 100%; padding: 1px 7px; overflow: hidden; border: 1px solid transparent; border-radius: 999px; font-size: .6875rem; font-weight: 600; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
+.fleet-sidebar-ticket-state, .fleet-sidebar-ticket-model { display: inline-flex; align-items: center; min-inline-size: 0; max-inline-size: 100%; padding: 2px 9px; overflow: hidden; border: 1px solid transparent; border-radius: 9999px; font-size: .6875rem; font-weight: 600; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .fleet-sidebar-ticket-state { --fleet-sidebar-state: var(--fleet-sidebar-muted); border-color: color-mix(in srgb, var(--fleet-sidebar-state) 24%, transparent); background: color-mix(in srgb, var(--fleet-sidebar-state) 12%, transparent); color: var(--fleet-sidebar-state); }
 .fleet-sidebar-ticket-state[data-tone="positive"] { --fleet-sidebar-state: var(--fleet-sidebar-positive); }
 .fleet-sidebar-ticket-state[data-tone="warning"] { --fleet-sidebar-state: var(--fleet-sidebar-warning); }
