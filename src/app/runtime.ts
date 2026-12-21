@@ -8,7 +8,7 @@ import { agyDisabled, builtInModels, defaultLowQuotaPercent, evidenceLimits, typ
 import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter } from '../executors/adapter.ts'
 import { AgyAdapter } from '../executors/agy.ts'
-import { CodexAdapter } from '../executors/codex.ts'
+import { CodexAdapter, codexConfigModel } from '../executors/codex.ts'
 import { DsAdapter, DsBindingError } from '../executors/ds.ts'
 import { AgyCapabilityGuard } from '../executors/guard.ts'
 import { dshUsage, tokens } from '../store/cost.ts'
@@ -91,6 +91,7 @@ export class FleetRuntime {
   private readonly cleanup = new AbortController()
   private readonly deliveries?: ResultDeliveryQueue
   private readonly modelDefaults: ModelDefaults
+  private readonly codexDefaultModel: string | null
   private readonly modelCatalog: ReturnType<typeof createModelCatalog>
   private readonly policyRevision: number
   private readonly reviews: RuntimeReview
@@ -134,6 +135,7 @@ export class FleetRuntime {
       agy: { model: agyModel },
       ds: { model: dsModel, effort: ds.reasoningEffort },
     }
+    this.codexDefaultModel = codex.model ?? codexConfigModel() ?? builtInModels.codex
     const collector = new EvidenceCollector(this.store, this.worktrees, config.verification, this.modelDefaults,
       ds.provider, this.cleanup.signal)
     this.dsHost = new DshHost(ctx, { ...ds, model: dsModel }, audit, judge, (runId) => {
@@ -499,7 +501,7 @@ export class FleetRuntime {
         id, title, repo, kind, mode, state, stage, generation, acknowledged, currentRunId, initiatorSession,
         ...(fallbackFrom && { fallbackFrom, kindLabel: fallbackLabel(kind, fallbackFrom) }),
         ...ticketTimes({ state, createdAt, updatedAt }, { startedAt, finishedAt }),
-        summary, model: runModel, effort: runEffort, usage, review,
+        summary, model: runModel ?? (kind === 'codex' && runEffort ? this.codexDefaultModel : null), effort: runEffort, usage, review,
         ...(state === 'running' ? this.activity(id) : {}),
       })),
     }

@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { maxModelLength } from '../contracts.ts'
 import type { AgentAdapter, AgentEvent, RunHandle, RunResult, StartSpec, TicketMode } from './adapter.ts'
 import { failure } from './adapter.ts'
 import { executorFailure, failureFromStop, resumeUnavailable } from './errors.ts'
@@ -33,6 +36,43 @@ function turnUsage(usage: Usage, previous: TokenSummary): Usage {
     delta[key] = after - before
   }
   return delta
+}
+
+// Resolve the model Codex uses when Fleet does not pin one. The Codex CLI reads
+// this same config; recording it keeps the ticket display honest without
+// changing Fleet's explicit-model selection semantics.
+export function codexConfigModel(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const root = env.CODEX_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.codex')
+  let text: string
+  try {
+    text = readFileSync(join(root, 'config.toml'), 'utf8')
+  } catch {
+    return
+  }
+  let table = ''
+  let profile: string | undefined
+  let topModel: string | undefined
+  const profileModels = new Map<string, string>()
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const header = /^\[([^\]]+)\]$/.exec(line)
+    if (header) {
+      table = header[1].trim()
+      continue
+    }
+    const match = /^([A-Za-z0-9_.-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line)
+    if (!match) continue
+    const value = (match[2] ?? match[3] ?? '').trim()
+    if (!value || value.length > maxModelLength || /\s|[\u0000-\u001f]/.test(value)) continue
+    if (table === '') {
+      if (match[1] === 'model') topModel = value
+      else if (match[1] === 'profile') profile = value
+    } else if (table.startsWith('profiles.') && match[1] === 'model') {
+      profileModels.set(table.slice('profiles.'.length), value)
+    }
+  }
+  return (profile && profileModels.get(profile)) || topModel
 }
 
 export function parseCodexLine(line: string): AgentEvent | undefined {
@@ -141,6 +181,7 @@ export class CodexAdapter implements AgentAdapter {
     let pending = ''
     let usage: Usage | undefined
     const cliErrors: Extract<AgentEvent, { type: 'error' }>[] = []
+    const defaultModel = model ?? codexConfigModel()
 
     function receive(line: string): void {
       let event = parseCodexLine(line)
@@ -162,8 +203,10 @@ export class CodexAdapter implements AgentAdapter {
         }
         case 'usage': {
           const { type: _, ...tokens } = event
-          usage = { ...tokens, model: tokens.model ?? model }
-          break
+          const resolvedModel = tokens.model ?? defaultModel
+          usage = { ...tokens, model: resolvedModel }
+          spec.onEvent(resolvedModel ? { ...event, model: resolvedModel } : event)
+          return
         }
         case 'error': cliErrors.push(event); break
       }

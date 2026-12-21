@@ -2,7 +2,7 @@ import { readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { AgentEvent, StartSpec } from '../src/executors/adapter.ts'
-import { CodexAdapter, codexResult, parseCodexLine } from '../src/executors/codex.ts'
+import { CodexAdapter, codexConfigModel, codexResult, parseCodexLine } from '../src/executors/codex.ts'
 import { ProcessStop } from '../src/executors/process.ts'
 import { parseFinalReport } from '../src/reports/parse.ts'
 import { TicketStore } from '../src/store/db.ts'
@@ -17,6 +17,19 @@ const planningReport = {
 }
 
 afterEach(() => vi.unstubAllEnvs())
+
+it('reads the configured Codex default model without changing explicit selection', async () => {
+  const dir = await tempDir('codex-default-model')
+  try {
+    await writeFile(join(dir, 'config.toml'), 'model = "gpt-6.3-astra"\n[profiles.fast]\nmodel = "gpt-fast"\n')
+    expect(codexConfigModel({ CODEX_HOME: dir })).toBe('gpt-6.3-astra')
+    await writeFile(join(dir, 'config.toml'), 'profile = "fast"\n[profiles.fast]\nmodel = "gpt-fast"\n')
+    expect(codexConfigModel({ CODEX_HOME: dir })).toBe('gpt-fast')
+    expect(codexConfigModel({ CODEX_HOME: join(dir, 'missing') })).toBeUndefined()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 it('normalizes recorded JSONL messages and parses the full ready report', () => {
   const events = ready.trimEnd().split('\n').map(parseCodexLine).filter((event) => event !== undefined)

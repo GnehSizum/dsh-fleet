@@ -1070,7 +1070,10 @@ function TicketDetail({ row, t, onChange, revision }: {
             {current.acknowledged && <Pill tone="neutral">{t('ignored')}</Pill>}
             <Pill tone={stateTones[latestState]}>{t(latestState)}</Pill>
             <span className="fleet-executor fleet-model-tag" title={executorLabel(data?.ticket ?? row)}>
-              {modelEffortText(t, data?.executionConfig ?? row)}
+              {modelEffortText(t, {
+                model: data?.executionConfig?.model ?? row.model,
+                effort: data?.executionConfig?.effort ?? row.effort,
+              })}
             </span>
           </div>
         </div>
