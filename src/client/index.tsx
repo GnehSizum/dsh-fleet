@@ -1984,8 +1984,9 @@ function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openP
 }
 
 function FleetIcon({ size = 16, className }: { size?: number; className?: string }) {
-  return <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-    <path d="M12 4.6v11.5M11 7.6 6.2 15.5H11V7.6ZM13 4.6l4.8 10.9H13V4.6ZM4.8 16.2h14.4L17 20.2H7L4.8 16.2Z" />
+  return <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.24} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M22.12 10.94 C21.44 3.25 13.13 -1.44 7.72 4.2 Q7.14 4.82 6.43 4.69 C4.51 4.31 2.81 5.29 2.16 6.67 Q1.8 7.42 2.7 7.39 Q5.8 7.29 7.6 9.26 Q8.14 9.84 8.56 9.18 Q9.23 8.25 8.81 6.93 Q8.64 6.41 9.31 6.27 Q11.48 5.82 12.63 7.47 Q12.95 7.94 12.51 8.31 L11.28 9.31 Q10.71 9.78 11.4 10.19 Q12.67 10.93 14.31 10.72 Q14.62 10.69 14.83 10.92 C18 14.4 22.43 14.48 22.12 10.94 Z" />
+    <path d="M1.88 13.06 C2.56 20.75 10.87 25.44 16.28 19.8 Q16.86 19.18 17.57 19.31 C19.49 19.69 21.19 18.71 21.84 17.33 Q22.2 16.58 21.3 16.61 Q18.2 16.71 16.4 14.74 Q15.86 14.16 15.44 14.82 Q14.77 15.75 15.19 17.07 Q15.36 17.59 14.69 17.73 Q12.52 18.18 11.37 16.53 Q11.05 16.06 11.49 15.69 L12.72 14.69 Q13.29 14.22 12.6 13.81 Q11.33 13.07 9.69 13.28 Q9.38 13.31 9.17 13.08 C6 9.6 1.57 9.52 1.88 13.06 Z" />
   </svg>
 }
 
