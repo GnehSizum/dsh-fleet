@@ -758,21 +758,35 @@ button.fleet-session-badge {
   }
 }
 .fleet-quota {
+  /* Sidebar footer is outside .fleet-panel, so it must carry its own tokens:
+     the popover renders in the top layer but still inherits these values. */
   --fleet-quota-blue: light-dark(#2563eb, #60a5fa);
   --fleet-quota-blue-text: light-dark(#1d4ed8, #93c5fd);
-}
-.fleet-quota {
+  --fleet-text: light-dark(#1f2328, #f2f3f5);
+  --fleet-muted: light-dark(#5f6672, #a5acb7);
+  --fleet-line: light-dark(rgb(0 0 0 / 10%), rgb(255 255 255 / 12%));
+  --fleet-surface: light-dark(#ffffff, #1e1e20);
+  --fleet-fill: light-dark(#eceef2, #2c2c2f);
+  --fleet-shadow: light-dark(rgb(20 24 32 / 16%), rgb(0 0 0 / 46%));
+  --fleet-radius-control: 10px;
+  --fleet-radius-pill: 999px;
+  --fleet-target-min: 28px;
+  --fleet-accent: light-dark(#405ce8, #a2b0ff);
+  --fleet-positive: light-dark(#18794e, #85dfb1);
+  --fleet-warning: light-dark(#8f5203, #f3c277);
+  --fleet-danger: light-dark(#b22c42, #ff9cac);
+  --fleet-slide: cubic-bezier(.2, .8, .2, 1);
   container-type: inline-size;
   inline-size: 100%;
   min-inline-size: 0;
-  margin: 2px 0;
+  margin: 4px 0;
   color: var(--fleet-muted);
   font: inherit;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .fleet-quota[data-wide="false"] { inline-size: 32px; }
-.fleet-quota[data-wide="false"] .fleet-quota-trigger { padding-inline: 0; }
+.fleet-quota[data-wide="false"] .fleet-quota-trigger { padding-inline: 0; border-inline: 0; background-clip: border-box; }
 .fleet-quota button {
   color: inherit;
   font: inherit;
@@ -780,14 +794,17 @@ button.fleet-session-badge {
   border-radius: var(--fleet-radius-control);
 }
 .fleet-quota-trigger {
+  box-sizing: border-box;
   display: block;
   inline-size: 100%;
   min-inline-size: 0;
   min-block-size: var(--fleet-target-min);
-  padding: 6px 8px;
+  padding: 6px 9px;
   text-align: start;
-  border: 0;
+  border: 0 solid transparent;
+  border-inline: 3px solid transparent;
   background: transparent;
+  background-clip: padding-box;
 }
 .fleet-quota button:is(:hover, :focus-visible) { background: var(--fleet-fill); }
 .fleet-quota button:focus-visible { outline: 2px solid var(--fleet-accent); outline-offset: -2px; }
