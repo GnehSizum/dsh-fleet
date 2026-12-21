@@ -1994,50 +1994,56 @@ function FleetIcon({ size = 16, className }: { size?: number; className?: string
 }
 
 const SEA_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace'
-const SEA_DAY = { sky: '#137FC4', blue: '#104FBE', deep: '#092663', violet: '#5942CB' }
-const SEA_NIGHT = { sky: '#64C7FF', blue: '#549AFF', deep: '#A1CBFF', violet: '#AD99FF' }
+const SEA_DAY = { sky: '#238BD8', blue: '#1D58D8', deep: '#153FA8', violet: '#5B4AD8' }
+const SEA_NIGHT = { sky: '#61CFFF', blue: '#629FFF', deep: '#B2D8FF', violet: '#B59CFF' }
 const SEA_FIELD_FONT = `500 12px ${SEA_MONO}`
 const SEA_AIR = '·:+.01·{}:·<>.·=;'
 const SEA_WATER = '·:-~≈≋'
 const SEA_CODE = 'fleet.run(task)=>await:dispatch(job);async{yield*queue.next()}const:id=ticket.ready();'
 
-// Cross sections in whale space (distance along the spine, back, belly).
-// The swept dorsal fin rises behind the shoulders, ahead of the tail stock.
-const WHALE_SECTIONS = [
-  [-123, 3, 20], [-106, 0, 19], [-84, -6, 18], [-69, -12, 19],
-  [-66, -20, 20], [-65, -32, 20], [-55, -29, 22], [-46, -20, 24],
-  [-15, -29, 30], [18, -35, 36], [48, -37, 40], [79, -35, 40],
-  [110, -30, 36], [136, -23, 29], [156, -16, 18], [167, -10, 7], [169, -5, 1],
-]
-
-// Return ink density, never a path. Sample the moving silhouette at fixed
-// screen cells so even a steep dive leaves every row of code horizontal.
-function whaleInk(x: number, y: number, beat: number) {
-  if (x < -176 || x > 169 || y < -50 || y > 72) return 0
+// Sample a flexing spine in whale space. Only the sampling coordinates
+// move with the pitch of the dive, never the letters on the screen.
+function whaleInk(x: number, y: number, arch: number, beat: number) {
+  if (x < -180 || x >= 171 || y < -92 || y > 92) return 0
+  const spine = Math.max(-123, x)
+  const tail = Math.max(0, -spine / 123)
+  const offset = y + 12 - arch * (spine - 15) ** 2 - beat * tail * tail
   if (x < -123) {
+    // Two swept flukes meet at a notch behind the narrow tail stock.
     const reach = -123 - x
-    const lobe = y - 11 - beat * reach
-    const span = Math.abs(lobe) + (lobe > 0 ? 5 : 0)
-    if (span > 9 + reach * (1.36 - 0.012 * reach) || span < (reach - 23) * 1.52) return 0
-    return 0.93 - span * 0.006
+    const lobe = offset - reach * (0.24 + beat * 0.012)
+    const span = Math.abs(lobe) * (lobe > 0 ? 1 + 0.007 * reach : 1)
+    if (span > 11 + reach * (1.7 - 0.019 * reach) || span < (reach - 23) * 1.43) return 0
+    return 1 - span * 0.003
   }
-  // The near flipper sweeps back across the paler, pleated throat.
-  const fin = (65 - x) / 103
-  if (fin > 0 && fin < 1) {
-    const sweep = Math.sin(fin * Math.PI)
-    if (Math.abs(y - (12 + 54 * fin + 6 * sweep)) < 13 * sweep ** 0.6) return 1
+
+  // A long tapered peduncle, broad shoulders and a rounded rostrum.
+  const u = (x + 123) / 294
+  const radius = (11 + u * (35 + 76 * u)) * Math.sqrt(1 - u)
+  const band = offset / radius
+  if (band < -1) {
+    // Concave trailing edge and a swept tip rising from the back.
+    const fin = (-offset - radius) / 39
+    if (fin > 1 || x < -55 - 9 * fin * fin || x > -6 - 58 * fin) return 0
+    return 0.97
   }
-  let i = 1
-  while (x > WHALE_SECTIONS[i][0]) i++
-  const left = WHALE_SECTIONS[i - 1]
-  const right = WHALE_SECTIONS[i]
-  const f = (x - left[0]) / (right[0] - left[0])
-  const back = left[1] + (right[1] - left[1]) * f
-  const belly = left[2] + (right[2] - left[2]) * f
-  const band = (y - back) / (belly - back)
-  if (band < 0 || band > 1) return 0
-  if (band > 0.58 && x > 0) return 0.52 + 0.1 * Math.cos(0.15 * x + 0.6 * y)
-  return 0.96 - band * 0.35
+  // The near pectoral fin overlaps the pale pleats beneath the jaw.
+  const sweep = (70 - x) / 102
+  if (sweep > 0 && sweep < 1) {
+    const edge = sweep * (1 - sweep)
+    const across = y - (4 + 62 * sweep - 56 * edge)
+    if (across * across < 920 * edge) return 1
+  }
+  if (band > 1) return 0
+  const jaw = 0.74 - u * u * 0.65
+  if (band > jaw) {
+    const pleat = Math.cos((band - jaw) * 18 + u * 5)
+    return 0.50 + 0.11 * pleat - 0.055 * band
+  }
+  // A soft saddle behind the dorsal fin and a sheen across the back.
+  if (x < 0 && (x + 68) ** 2 + (band + 0.74) ** 2 * 1800 < 560) return 0.54
+  if (band < -0.52) return 0.79 - 0.33 * (band + 1)
+  return 0.98 - 0.21 * Math.abs(band)
 }
 
 // The same phase drives the breach, spray, and travelling surface crests.
@@ -2091,14 +2097,17 @@ function FleetSeaArt() {
     function paintWhale(p: number) {
       const cx = center + travel * p
       const cy = surface + scene * 0.29 * (p * p - 1)
-      const pitch = 0.44 * p
+      const pitch = 0.57 * p
       const unit = 1 / (scale * Math.sqrt(1 + pitch * pitch))
-      const beat = 0.24 * Math.sin(p * 5 + 0.7)
-      const firstRow = Math.max(0, Math.floor((cy - 190 * scale) / row))
+      // Curl at the apex, then unwind as the flukes follow the dive.
+      const arch = 0.002 / (1 + 2 * p * p)
+      const beat = -10 * Math.sin(p * 5 + 1.1)
+      const firstRow = Math.max(0, Math.floor((cy - 204 * scale) / row))
       ctx.font = whaleFont
+      let lastColor = ''
       for (let i = 0; i < crests.length; i++) {
         const x = (i + 0.5) * cell
-        if (Math.abs(x - cx) > 190 * scale) continue
+        if (Math.abs(x - cx) > 204 * scale) continue
         const dx = (x - cx) * unit
         // Keep the submerged silhouette above the tabs, even on a narrow panel.
         const fade = Math.min(scene * 0.16, tabsTop - row - crests[i])
@@ -2107,10 +2116,14 @@ function FleetSeaArt() {
           const depth = Math.max(0, (y - crests[i]) / fade)
           if (depth >= 1) break
           const dy = (y - cy) * unit
-          const ink = whaleInk(dx + pitch * dy, dy - pitch * dx, beat)
+          const ink = whaleInk(dx + pitch * dy, dy - pitch * dx, arch, beat)
           if (!ink) continue
-          ctx.fillStyle = ink > 0.83 ? colors.deep : ink > 0.58 ? colors.blue : ink < 0.45 ? colors.violet : colors.sky
-          ctx.globalAlpha = Math.min(0.96, ink + 0.25) * (1 - depth) ** 2
+          const color = ink > 0.83 ? colors.deep : ink > 0.58 ? colors.blue : ink < 0.36 ? colors.violet : colors.sky
+          if (color !== lastColor) {
+            ctx.fillStyle = color
+            lastColor = color
+          }
+          ctx.globalAlpha = Math.min(0.96, ink + 0.21) * (1 - depth) ** 2
           ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], x, y)
         }
       }
@@ -2163,10 +2176,10 @@ function FleetSeaArt() {
       // of spray as they clear the water just before the apex.
       const launch = center - travel * 1.5 + scale * 104
       const tail = center - travel * 0.33 - scale * 148
-      const landing = center + travel * 0.56 + scale * 142
+      const landing = center + travel * 0.45 + scale * 142
       const rising = phase - (SEA_APEX - 1.5 * SEA_HALF_FLIGHT)
       const trailing = phase - (SEA_APEX - 0.33 * SEA_HALF_FLIGHT)
-      const falling = phase - (SEA_APEX + 0.56 * SEA_HALF_FLIGHT)
+      const falling = phase - (SEA_APEX + 0.45 * SEA_HALF_FLIGHT)
       ctx.clearRect(0, 0, width, height)
       ctx.fillStyle = ocean
       ctx.font = SEA_FIELD_FONT
@@ -2192,7 +2205,8 @@ function FleetSeaArt() {
           if (depth < -1) {
             // Stable, irregular punctuation keeps the sky from flashing as light moves.
             const seed = Math.imul(i + j * columns, 2654435761) >>> 16
-            ctx.globalAlpha = (0.10 + 0.19 * light) * (y < controlsBottom ? 0.6 : 1)
+            if (seed % 5 === 0) continue
+            ctx.globalAlpha = (0.08 + 0.15 * light) * (y < controlsBottom ? 0.6 : 1)
             ctx.fillText(SEA_AIR[seed % SEA_AIR.length], x, y)
           } else {
             const foam = Math.max(0, 1 - Math.abs(depth) * 0.62)
@@ -2202,7 +2216,7 @@ function FleetSeaArt() {
           }
         }
       }
-      if (Math.abs(p) < 1.95) paintWhale(p)
+      if (Math.abs(p) < 2) paintWhale(p)
       paintSpray(launch, rising, 0.72)
       paintSpray(tail, trailing, 0.5)
       paintSpray(landing, falling, 1)
@@ -2270,11 +2284,12 @@ function FleetSeaArt() {
       // only as far as the nose can still clear the feathered edge.
       center = width / 2 + Math.min(width * 0.08, Math.max(0, width - 540 * scale) * 0.25)
       travel = Math.min(scene * 1.15, width * 0.94 - center - 176 * scale)
-      const size = Math.max(7, Math.min(11, Math.round(10 * scale)))
+      // Finer rows keep the flukes and the throat distinct on narrow panels.
+      const size = Math.max(7, Math.round(8 * scale))
       whaleFont = `700 ${size}px ${SEA_MONO}`
-      crests = new Float32Array(Math.ceil(width / (size * 0.61)))
+      crests = new Float32Array(Math.ceil(width / (size * 0.58)))
       cell = width / crests.length
-      row = size * 0.79
+      row = size * 0.75
       updatePalette()
     }
 
