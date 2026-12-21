@@ -167,7 +167,7 @@ export const panelStyles = `
   position: relative;
   overflow: hidden;
   min-inline-size: 0;
-  block-size: 56px;
+  block-size: 152px;
   margin-inline: -2px;
   border: 1px solid color-mix(in srgb, var(--fleet-sea-blue) 12%, transparent);
   border-radius: 10px;
@@ -180,42 +180,10 @@ export const panelStyles = `
   -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 4%, #000 96%, transparent 100%);
   pointer-events: none;
 }
-.fleet-panel .fleet-sea-track {
-  position: absolute;
-  inset-inline: 0;
-  display: flex;
-  inline-size: max-content;
-  white-space: pre;
-  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
-  font-variant-ligatures: none;
-  letter-spacing: .06em;
-  line-height: 1;
-  will-change: transform;
-  animation: fleet-sea-drift var(--fleet-sea-duration, 36s) linear infinite;
-  animation-delay: var(--fleet-sea-delay, 0s);
-  animation-direction: var(--fleet-sea-direction, normal);
-}
-.fleet-panel .fleet-sea-copy {
-  flex: none;
+.fleet-panel .fleet-sea-canvas {
   display: block;
-  background: linear-gradient(100deg, var(--fleet-sea-sky) 0%, var(--fleet-sea-blue) 48%, var(--fleet-sea-deep) 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  -webkit-text-fill-color: transparent;
-  animation: fleet-sea-bob var(--fleet-sea-bob, 5.8s) ease-in-out infinite alternate;
-}
-.fleet-panel .fleet-sea-fish-a { top: 6px; font-size: 13px; font-weight: 700; opacity: .94; --fleet-sea-duration: 32s; --fleet-sea-delay: -7s; --fleet-sea-bob: 5.2s; }
-.fleet-panel .fleet-sea-fish-b { top: 20px; font-size: 11px; opacity: .55; --fleet-sea-duration: 46s; --fleet-sea-delay: -19s; --fleet-sea-direction: reverse; --fleet-sea-bob: 6.4s; }
-.fleet-panel .fleet-sea-wave-a { top: 32px; font-size: 13px; opacity: .52; --fleet-sea-duration: 28s; --fleet-sea-delay: -5s; --fleet-sea-bob: 4.6s; }
-.fleet-panel .fleet-sea-wave-b { top: 43px; font-size: 12px; opacity: .38; --fleet-sea-duration: 20s; --fleet-sea-delay: -3s; --fleet-sea-direction: reverse; --fleet-sea-bob: 3.8s; }
-@keyframes fleet-sea-drift {
-  from { transform: translate3d(0, 0, 0); }
-  to { transform: translate3d(-50%, 0, 0); }
-}
-@keyframes fleet-sea-bob {
-  from { transform: translate3d(0, 0, 0); }
-  to { transform: translate3d(0, -1.5px, 0); }
+  inline-size: 100%;
+  block-size: 100%;
 }
 .fleet-panel .fleet-eyebrow {
   color: var(--fleet-muted);
@@ -738,11 +706,7 @@ export const panelStyles = `
 @container fleet-panel (width < 31rem) {
   .fleet-panel .fleet-chrome { padding: .5rem .75rem; gap: .5rem; }
   .fleet-panel .fleet-header-main { align-items: flex-start; }
-  .fleet-panel .fleet-sea { block-size: 44px; margin-inline: -2px; border-radius: 8px; }
-  .fleet-panel .fleet-sea-fish-a { top: 2px; font-size: 11px; }
-  .fleet-panel .fleet-sea-fish-b { top: 14px; font-size: 10px; }
-  .fleet-panel .fleet-sea-wave-a { top: 24px; font-size: 11px; }
-  .fleet-panel .fleet-sea-wave-b { top: 34px; font-size: 10px; }
+  .fleet-panel .fleet-sea { block-size: 112px; margin-inline: -2px; border-radius: 8px; }
   .fleet-panel .fleet-tabs { justify-self: stretch; }
   .fleet-panel .fleet-tabs button { gap: 4px; min-inline-size: 0; padding: 0 4px; line-height: 1.1; white-space: normal; }
   .fleet-panel .fleet-fields { grid-template-columns: minmax(0, 1fr); }
@@ -764,7 +728,6 @@ export const panelStyles = `
 @media (prefers-reduced-motion: reduce) {
   .fleet-panel :is(button, .fleet-ticket, .fleet-search, .fleet-select, summary svg),
   .fleet-panel .fleet-tabs::before, .fleet-panel .fleet-saved-visual { transition: none; }
-  .fleet-panel .fleet-sea-track, .fleet-panel .fleet-sea-copy { animation: none; }
   .fleet-panel :is(button:not(:disabled), .fleet-ticket):is(:hover, :active) { transform: none; }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {

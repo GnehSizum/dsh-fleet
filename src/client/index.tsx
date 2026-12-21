@@ -1993,22 +1993,211 @@ function FleetIcon({ size = 16, className }: { size?: number; className?: string
   </svg>
 }
 
-// Decorative text sea for the dispatch header: deterministic rows so animation,
-// screenshots and tests stay stable. Fish face the direction they travel.
-const seaTracks = [
-  { className: 'fleet-sea-fish-a', text: '   <><     ·     <><        °   <><   <><      ·    <><         °  <><     '.repeat(3) },
-  { className: 'fleet-sea-fish-b', text: '      ><>       ><>   ·      ><>           °   ><>     ><>      ·    ><>    '.repeat(3) },
-  { className: 'fleet-sea-wave-a', text: '≈  ≋   ～≈∿   ≋  ～   ≈≋  ∿≈   ≋≈～  ≈  ～≋   ≈∿  ≋   '.repeat(4) },
-  { className: 'fleet-sea-wave-b', text: '~≋~≈  ≈～∿   ≋~   ≈   ～~≋  ≈∿~   ≋≈  ～  ≈≋   '.repeat(4) },
+const FISH_PATH_D = 'M1.88 13.06 C2.56 20.75 10.87 25.44 16.28 19.8 Q16.86 19.18 17.57 19.31 C19.49 19.69 21.19 18.71 21.84 17.33 Q22.2 16.58 21.3 16.61 Q18.2 16.71 16.4 14.74 Q15.86 14.16 15.44 14.82 Q14.77 15.75 15.19 17.07 Q15.36 17.59 14.69 17.73 Q12.52 18.18 11.37 16.53 Q11.05 16.06 11.49 15.69 L12.72 14.69 Q13.29 14.22 12.6 13.81 Q11.33 13.07 9.69 13.28 Q9.38 13.31 9.17 13.08 C6 9.6 1.57 9.52 1.88 13.06 Z'
+const FISH_BOX = { x: 1.8646, y: 10.4374, w: 20.0783, h: 11.8484 }
+const SEA_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace'
+const SEA_WAVE_GLYPHS = ['~', '≈', '≋', '∿', '-', '·']
+const SEA_CODE_WORDS = [
+  'await ctx.fleet.delegate()', 'fleet_delegate({ codex })', 'const ticket = await run()',
+  'subagent_antigravity()', 'ctx.on("ticket/ready", review)', 'await worktree.merge()',
+  'fleet.status(ticket.id)', 'const sea = runtime.defaults', '// Agent Fleet',
+  'ctx.effect(() => dispose)', 'yield tool.result', 'MCP.connect()',
 ]
 
+/** Decorative character sea on the dispatch header: a code-filled whale/fish,
+ * a small glyph school and two surging rows of wave glyphs. */
 function FleetSeaArt() {
-  return <div className="fleet-sea" aria-hidden="true">
-    {seaTracks.map(({ className, text }) => <div key={className} className={`fleet-sea-track ${className}`}>
-      <span className="fleet-sea-copy">{text}</span>
-      <span className="fleet-sea-copy">{text}</span>
-    </div>)}
-  </div>
+  const ref = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    const element = ref.current
+    const context = element?.getContext('2d')
+    if (!element || !context) return
+    const canvas = element
+    const ctx = context
+    const fish = new Path2D(FISH_PATH_D)
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const words = SEA_CODE_WORDS.map(text => ({ text, width: 0 }))
+    ctx.font = `500 9px ${SEA_MONO}`
+    for (const word of words) word.width = ctx.measureText(word.text).width
+    let width = 0
+    let height = 0
+    let dpr = 1
+    let gradient: CanvasGradient | undefined
+    let frame = 0
+    let last = 0
+    let visible = true
+    let disposed = false
+
+    function fishMask(cx: number, cy: number, w: number, angle: number): Path2D {
+      const scale = w / FISH_BOX.w
+      const matrix = new DOMMatrix()
+        .translateSelf(cx, cy)
+        .rotateSelf(angle)
+        .scaleSelf(scale)
+        .translateSelf(-(FISH_BOX.x + FISH_BOX.w / 2), -(FISH_BOX.y + FISH_BOX.h / 2))
+      const path = new Path2D()
+      path.addPath(fish, matrix)
+      return path
+    }
+
+    function paintCodeFish(cx: number, cy: number, w: number, angle: number, alpha: number, t: number) {
+      if (!gradient) return
+      const mask = fishMask(cx, cy, w, angle)
+      const h = w * (FISH_BOX.h / FISH_BOX.w)
+      ctx.save()
+      ctx.clip(mask)
+      ctx.fillStyle = gradient
+      ctx.globalAlpha = alpha
+      ctx.font = `500 9px ${SEA_MONO}`
+      ctx.textAlign = 'start'
+      ctx.textBaseline = 'middle'
+      let row = 0
+      for (let y = cy - h * 0.66; y <= cy + h * 0.66; y += 9.5, row++) {
+        let x = cx - w * 0.7 - (row % 2) * 10
+        let index = row
+        while (x < cx + w * 0.7) {
+          const word = words[index % words.length]!
+          ctx.fillText(word.text, x, y + Math.sin(t * 0.7 + row * 0.8) * 0.55)
+          x += word.width + 4.5
+          index++
+        }
+      }
+      ctx.restore()
+    }
+
+    function paintWaves(baseRatio: number, ampRatio: number, speed: number, alpha: number, fontSize: number, t: number) {
+      if (!gradient) return
+      ctx.save()
+      ctx.fillStyle = gradient
+      ctx.font = `500 ${fontSize}px ${SEA_MONO}`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'top'
+      const base = height * baseRatio
+      const amp = height * ampRatio
+      const stepX = 9
+      const stepY = 11
+      for (let x = -stepX; x <= width + stepX; x += stepX) {
+        const phase = x * 0.017 + t * speed
+        const surface = base + Math.sin(phase) * amp + Math.sin(phase * 2.31 + 0.7) * amp * 0.38
+        let row = 0
+        for (let y = surface - stepY * 0.5; y <= height + stepY; y += stepY, row++) {
+          const tone = Math.sin(phase * 1.4 + row * 0.9) * 0.5 + 0.5
+          const glyph = SEA_WAVE_GLYPHS[Math.floor(tone * SEA_WAVE_GLYPHS.length) % SEA_WAVE_GLYPHS.length]!
+          const fade = Math.max(0.1, 1 - row * 0.14)
+          ctx.globalAlpha = alpha * fade
+          ctx.fillText(glyph, x, y)
+        }
+      }
+      ctx.restore()
+    }
+
+    function paintSchool(t: number) {
+      if (!gradient) return
+      ctx.save()
+      ctx.fillStyle = gradient
+      ctx.font = `600 14px ${SEA_MONO}`
+      ctx.textAlign = 'start'
+      ctx.textBaseline = 'middle'
+      const groups = [
+        { glyph: '><>', direction: 1, offset: 0.28, duration: 27, baseY: height * 0.51, count: 4, gap: 27, bubble: '·' },
+        { glyph: '<><', direction: -1, offset: 0.66, duration: 35, baseY: height * 0.63, count: 3, gap: 24, bubble: '°' },
+      ]
+      for (const group of groups) {
+        const cycle = ((t / group.duration + group.offset) % 1 + 1) % 1
+        const baseX = group.direction > 0
+          ? -60 + cycle * (width + 120)
+          : width + 60 - cycle * (width + 120)
+        for (let i = 0; i < group.count; i++) {
+          const x = baseX - group.direction * i * group.gap
+          const y = group.baseY + Math.sin(t * 0.85 + i * 1.25 + group.offset * 9) * 4 + (i % 2) * 4
+          ctx.globalAlpha = 0.9 - i * 0.09
+          ctx.fillText(group.glyph, x, y)
+          ctx.globalAlpha = 0.38
+          ctx.fillText(group.bubble, x + 18 + i * 2, y - 9)
+        }
+      }
+      ctx.restore()
+    }
+
+    function paint(t: number) {
+      if (!gradient) return
+      ctx.clearRect(0, 0, width, height)
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      paintWaves(0.69, 0.07, 0.65, 0.38, 11, t)
+      const bigW = Math.max(150, Math.min(232, width * 0.27))
+      const mediumW = Math.max(86, Math.min(138, width * 0.16))
+      const bigCycle = ((t / 33 + 0.06) % 1 + 1) % 1
+      const bigX = -bigW + bigCycle * (width + 2 * bigW)
+      paintCodeFish(bigX, height * 0.42 + Math.sin(t * 0.42) * 5, bigW, -7 + Math.sin(t * 0.42 + 0.8) * 3, 0.95, t)
+      const mediumCycle = ((t / 43 + 0.05) % 1 + 1) % 1
+      const mediumX = width + mediumW - mediumCycle * (width + 2 * mediumW)
+      paintCodeFish(mediumX, height * 0.55 + Math.sin(t * 0.55 + 2) * 4, mediumW, 9 + Math.sin(t * 0.55) * 3, 0.72, t)
+      paintSchool(t)
+      paintWaves(0.83, 0.06, 1.0, 0.62, 12, t)
+    }
+
+    function schedule() {
+      frame = 0
+      if (disposed || !visible || document.hidden || media.matches) return
+      const now = performance.now()
+      if (now - last >= 1000 / 30) {
+        paint(now / 1000)
+        last = now
+      }
+      frame = requestAnimationFrame(schedule)
+    }
+
+    function resume() {
+      cancelAnimationFrame(frame)
+      frame = 0
+      if (disposed) return
+      if (media.matches || !visible || document.hidden) {
+        paint(performance.now() / 1000)
+        return
+      }
+      last = performance.now()
+      frame = requestAnimationFrame(schedule)
+    }
+
+    function resize() {
+      const rect = canvas.getBoundingClientRect()
+      width = Math.max(1, Math.round(rect.width))
+      height = Math.max(1, Math.round(rect.height))
+      dpr = Math.min(window.devicePixelRatio || 1, 2)
+      canvas.width = Math.round(width * dpr)
+      canvas.height = Math.round(height * dpr)
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      gradient = ctx.createLinearGradient(0, 0, width * 0.35, height)
+      gradient.addColorStop(0, '#55B7EF')
+      gradient.addColorStop(0.55, '#146FE4')
+      gradient.addColorStop(1, '#0F348C')
+      paint(performance.now() / 1000)
+      resume()
+    }
+
+    const sizeObserver = new ResizeObserver(resize)
+    const visibilityObserver = new IntersectionObserver(([entry]) => {
+      visible = entry?.isIntersecting ?? false
+      resume()
+    })
+    sizeObserver.observe(canvas)
+    visibilityObserver.observe(canvas)
+    const onVisibility = () => resume()
+    const onMotion = () => resume()
+    document.addEventListener('visibilitychange', onVisibility)
+    media.addEventListener('change', onMotion)
+    resize()
+    return () => {
+      disposed = true
+      cancelAnimationFrame(frame)
+      frame = 0
+      sizeObserver.disconnect()
+      visibilityObserver.disconnect()
+      document.removeEventListener('visibilitychange', onVisibility)
+      media.removeEventListener('change', onMotion)
+    }
+  }, [])
+  return <div className="fleet-sea" aria-hidden="true"><canvas ref={ref} className="fleet-sea-canvas" /></div>
 }
 
 export const inject = ['slots', 'locale', 'layout', 'sidebarRightTabs']
