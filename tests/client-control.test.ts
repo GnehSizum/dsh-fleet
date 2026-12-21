@@ -34,10 +34,11 @@ it('registers one panel, its sidebar entry and a right-sidebar dispatch tab', ()
       sidebarRightTabs: { register: (tab: Tab) => { tabs.push(tab); return () => {} } },
     } as unknown as Context)
     expect(inject).toEqual(['slots', 'locale', 'layout', 'sidebarRightTabs'])
-    expect([...slots.keys()].sort()).toEqual(['main', 'sidebar.footer.action', 'sidebar.panellist', 'sidebar.right.pane.tab'])
+    expect([...slots.keys()].sort()).toEqual(['main', 'sidebar.footer.action', 'sidebar.panellist', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title'])
     expect(slots.has('conversation.session.header.utilities')).toBe(false)
     const dispatch = slots.get('sidebar.right.pane.tab')!
     expect(dispatch.key).toBe('dsh-fleet:dispatch')
+    expect(slots.get('sidebar.right.pane.tab.title')?.key).toBe('dsh-fleet:dispatch')
     const injected = dispatch.inject!('one')
     expect(injected.sessionId).toBe('one')
     injected.openPanel()

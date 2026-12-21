@@ -2018,6 +2018,12 @@ export function apply(ctx: Context): void {
   }, function FleetDispatchTab({ sessionId, openPanel, t }) {
     return <SidebarDispatch sessionId={sessionId} openPanel={openPanel} t={t} />
   }))
+  ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+    name: 'sidebar.right.pane.tab.title', key: dispatchTabId, locale: ns,
+  }, function FleetDispatchTabTitle({ useTabInfo, t }) {
+    const { tab } = useTabInfo()
+    return <><FleetIcon size={16} className="fleet-tab-title-icon" />{tab.title || t('sessionFleet')}</>
+  }))
   ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
     name: 'sidebar.footer.action', id: 'fleet-quota', locale: ns,
   }, function SidebarQuota({ wide, t }) {

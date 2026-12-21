@@ -999,6 +999,8 @@ button.fleet-session-badge {
 }
 
 
+.fleet-tab-title-icon { flex: none; }
+
 /* Global and per-session model default editors. */
 .fleet-model-defaults { display: grid; gap: 8px; min-inline-size: 0; }
 .fleet-model-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-inline-size: 0; }
