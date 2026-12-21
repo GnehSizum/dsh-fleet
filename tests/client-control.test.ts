@@ -15,7 +15,7 @@ import type { TicketStage } from '../src/store/db.ts'
 
 it('registers one panel, its sidebar entry and a right-sidebar dispatch tab', () => {
   type Slot = { name: string; key?: string; inject?: (session: string) => { sessionId: string; openPanel: () => void } }
-  type Tab = { id: string; kind: string; title: () => string; guide?: { id: string; order: number; title: () => string; description?: () => string }[] }
+  type Tab = { id: string; kind: string; title: () => string; guide?: { id: string; order: number; title: () => string; description?: () => string; icon?: unknown }[] }
   const slots = new Map<string, Slot>()
   const tabs: Tab[] = []
   const selectPanel = vi.fn()
@@ -46,6 +46,7 @@ it('registers one panel, its sidebar entry and a right-sidebar dispatch tab', ()
     expect(tabs[0]).toMatchObject({ id: 'dsh-fleet:dispatch', kind: 'fleetDispatch' })
     expect(tabs[0].guide?.[0]).toMatchObject({ id: 'dsh-fleet:dispatch', order: 35 })
     expect(tabs[0].guide?.[0].description?.()).toBe('dispatchTabDescription')
+    expect(typeof tabs[0].guide?.[0].icon).toBe('function')
     expect(style.textContent).toBe(panelStyles)
     expect(panelStyles).not.toMatch(/data-conversation|fleet-(cluster|combo|session-models)/)
   } finally {

@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
-import type { SidebarPanelIconOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
@@ -1970,8 +1970,8 @@ function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openP
   </section></div>
 }
 
-function FleetIcon({ size }: SidebarPanelIconOwnerProps) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" aria-hidden>
+function FleetIcon({ size = 16, className }: { size?: number; className?: string }) {
+  return <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" aria-hidden>
     <path d="M12 3l4 7-4 2-4-2 4-7ZM5 12l4 7-4 2-3-2 3-7Zm14 0 3 7-3 2-4-2 4-7Z" />
   </svg>
 }
@@ -1989,7 +1989,7 @@ export function apply(ctx: Context): void {
   const t = ctx.locale.bind(ns)
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: dispatchTabId, kind: dispatchTabKind, title: () => t('sessionFleet'),
-    guide: [{ id: 'dsh-fleet:dispatch', order: 35, title: () => t('sessionFleet'), description: () => t('dispatchTabDescription') }],
+    guide: [{ id: 'dsh-fleet:dispatch', order: 35, title: () => t('sessionFleet'), description: () => t('dispatchTabDescription'), icon: FleetIcon }],
   }), 'dsh-fleet: dispatch sidebar tab')
   // The keyed main slot replaces the conversation. Consume its scope once so
   // a later sidebar visit opens the global inbox.
