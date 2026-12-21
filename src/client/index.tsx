@@ -1984,8 +1984,8 @@ function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openP
 }
 
 function FleetIcon({ size = 16, className }: { size?: number; className?: string }) {
-  return <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" aria-hidden>
-    <path d="M12 3l4 7-4 2-4-2 4-7ZM5 12l4 7-4 2-3-2 3-7Zm14 0 3 7-3 2-4-2 4-7Z" />
+  return <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M12 4.6v11.5M11 7.6 6.2 15.5H11V7.6ZM13 4.6l4.8 10.9H13V4.6ZM4.8 16.2h14.4L17 20.2H7L4.8 16.2Z" />
   </svg>
 }
 
