@@ -167,7 +167,7 @@ export const panelStyles = `
   position: relative;
   overflow: hidden;
   min-inline-size: 0;
-  block-size: clamp(144px, 22cqi, 180px);
+  block-size: clamp(174px, 26cqi, 216px);
   border-radius: 12px;
   background:
     radial-gradient(80% 75% at 35% 80%, color-mix(in srgb, var(--fleet-sea-sky) 16%, transparent), transparent),
@@ -706,7 +706,7 @@ export const panelStyles = `
 @container fleet-panel (width < 31rem) {
   .fleet-panel .fleet-chrome { padding: .5rem .75rem; gap: .5rem; }
   .fleet-panel .fleet-header-main { align-items: flex-start; }
-  .fleet-panel .fleet-sea { block-size: clamp(112px, 32cqi, 144px); border-radius: 8px; }
+  .fleet-panel .fleet-sea { block-size: clamp(122px, 36cqi, 174px); border-radius: 8px; }
   .fleet-panel .fleet-tabs { justify-self: stretch; }
   .fleet-panel .fleet-tabs button { gap: 4px; min-inline-size: 0; padding: 0 4px; line-height: 1.1; white-space: normal; }
   .fleet-panel .fleet-fields { grid-template-columns: minmax(0, 1fr); }
