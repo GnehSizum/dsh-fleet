@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.tsx'
 import { panelStyles } from '../src/client/panel-styles.ts'
+import { readWhaleFrame, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
 import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
@@ -12,6 +13,26 @@ import {
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/app/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
+
+it('decodes complete whale grids and clears the reused buffer between breaches', () => {
+  const cells = new Uint8Array(whaleColumns * whaleRows)
+  for (let frame = 9; frame <= 109; frame++) {
+    expect(readWhaleFrame(frame, cells)).toBe(cells.length)
+    expect(cells.some(level => level > 0)).toBe(true)
+    expect(cells.every(level => level <= 7)).toBe(true)
+  }
+  // The rising head, high dorsal tip and last raised fluke occupy different rows.
+  const topRow = (frame: number) => {
+    readWhaleFrame(frame, cells)
+    return Math.floor(cells.findIndex(level => level >= 4) / whaleColumns)
+  }
+  expect(topRow(25)).toBe(11)
+  expect(topRow(51)).toBe(2)
+  expect(topRow(81)).toBe(10)
+  expect(topRow(90)).toBe(17)
+  readWhaleFrame(110, cells)
+  expect(cells.some(Boolean)).toBe(false)
+})
 
 it('registers one panel, its sidebar entry and a right-sidebar dispatch tab', () => {
   type Slot = { name: string; key?: string; inject?: (session: string) => { sessionId: string; openPanel: () => void } }

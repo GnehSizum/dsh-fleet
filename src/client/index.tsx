@@ -28,6 +28,7 @@ import { useNarrow } from './layout.ts'
 import { AgentLogo, agentLogos } from './agent-logos.tsx'
 import { statusEn, statusLabel, statusZh } from './status.ts'
 import { panelStyles } from './panel-styles.ts'
+import { readWhaleFrame, whaleColumns, whaleRows } from './whale-frames.ts'
 import { executionConfigFields, PlanDetails, ticketModeLabel, ticketReportEn, ticketReportZh } from './ticket-report.tsx'
 
 const ns = 'dshFleet'
@@ -1994,62 +1995,17 @@ function FleetIcon({ size = 16, className }: { size?: number; className?: string
 }
 
 const SEA_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace'
-const SEA_DAY = { sky: '#238BD8', blue: '#1D58D8', deep: '#153FA8', violet: '#5B4AD8' }
-const SEA_NIGHT = { sky: '#61CFFF', blue: '#629FFF', deep: '#B2D8FF', violet: '#B59CFF' }
-const SEA_FIELD_FONT = `500 12px ${SEA_MONO}`
+const SEA_DAY = { sky: '#147CCB', blue: '#164DC6', deep: '#123B9F', violet: '#5747CC' }
+const SEA_NIGHT = { sky: '#50BFF5', blue: '#5293F8', deep: '#B7DBFF', violet: '#B19BFF' }
 const SEA_AIR = '·:+.01·{}:·<>.·=;'
-const SEA_WATER = '·:-~≈≋'
+const SEA_WATER = ['·:·-', ':-·~', '-~:≈', '~≈-~', '≈~≋≈', '≋≈≋~']
 const SEA_CODE = 'fleet.run(task)=>await:dispatch(job);async{yield*queue.next()}const:id=ticket.ready();'
 
-// Sample a flexing spine in whale space. Only the sampling coordinates
-// move with the pitch of the dive, never the letters on the screen.
-function whaleInk(x: number, y: number, arch: number, beat: number) {
-  if (x < -180 || x >= 171 || y < -92 || y > 92) return 0
-  const spine = Math.max(-123, x)
-  const tail = Math.max(0, -spine / 123)
-  const offset = y + 12 - arch * (spine - 15) ** 2 - beat * tail * tail
-  if (x < -123) {
-    // Two swept flukes meet at a notch behind the narrow tail stock.
-    const reach = -123 - x
-    const lobe = offset - reach * (0.24 + beat * 0.012)
-    const span = Math.abs(lobe) * (lobe > 0 ? 1 + 0.007 * reach : 1)
-    if (span > 11 + reach * (1.7 - 0.019 * reach) || span < (reach - 23) * 1.43) return 0
-    return 1 - span * 0.003
-  }
-
-  // A long tapered peduncle, broad shoulders and a rounded rostrum.
-  const u = (x + 123) / 294
-  const radius = (11 + u * (35 + 76 * u)) * Math.sqrt(1 - u)
-  const band = offset / radius
-  if (band < -1) {
-    // Concave trailing edge and a swept tip rising from the back.
-    const fin = (-offset - radius) / 39
-    if (fin > 1 || x < -55 - 9 * fin * fin || x > -6 - 58 * fin) return 0
-    return 0.97
-  }
-  // The near pectoral fin overlaps the pale pleats beneath the jaw.
-  const sweep = (70 - x) / 102
-  if (sweep > 0 && sweep < 1) {
-    const edge = sweep * (1 - sweep)
-    const across = y - (4 + 62 * sweep - 56 * edge)
-    if (across * across < 920 * edge) return 1
-  }
-  if (band > 1) return 0
-  const jaw = 0.74 - u * u * 0.65
-  if (band > jaw) {
-    const pleat = Math.cos((band - jaw) * 18 + u * 5)
-    return 0.50 + 0.11 * pleat - 0.055 * band
-  }
-  // A soft saddle behind the dorsal fin and a sheen across the back.
-  if (x < 0 && (x + 68) ** 2 + (band + 0.74) ** 2 * 1800 < 560) return 0.54
-  if (band < -0.52) return 0.79 - 0.33 * (band + 1)
-  return 0.98 - 0.21 * Math.abs(band)
-}
-
-// The same phase drives the breach, spray, and travelling surface crests.
+// Keep the atlas clock and the travelling surface crests in phase.
 const SEA_PERIOD = 9
 const SEA_APEX = 3.1
-const SEA_HALF_FLIGHT = 1.5
+const SEA_APEX_FRAME = 51
+const SEA_ATLAS_FPS = 16
 const SEA_SCHOOL = [13, 9, 15, 11, 8, 12].map(size => ({
   size, font: `600 ${size}px ${SEA_MONO}`,
 }))
@@ -2074,17 +2030,20 @@ function FleetSeaArt() {
     const tabs = canvas.nextElementSibling
     if (!(controls instanceof HTMLElement) || !(tabs instanceof HTMLElement)) return
     let colors = SEA_DAY
-    let crests = new Float32Array()
+    const ink = new Uint8Array(whaleColumns * whaleRows)
+    const nextInk = new Uint8Array(ink.length)
+    let sampled = -1
     let width = 0
     let height = 0
     let scene = 0
     let surface = 0
-    let tabsTop = 0
-    let scale = 1
     let center = 0
-    let travel = 0
     let cell = 0
     let row = 0
+    let fieldFont = ''
+    let fieldStep = 0
+    let fieldRow = 0
+    let sky: string[][] = []
     let controlsBottom = 0
     let whaleFont = ''
     let ocean: CanvasGradient
@@ -2094,37 +2053,34 @@ function FleetSeaArt() {
     let visible = false
     let disposed = false
 
-    function paintWhale(p: number) {
-      const cx = center + travel * p
-      const cy = surface + scene * 0.29 * (p * p - 1)
-      const pitch = 0.57 * p
-      const unit = 1 / (scale * Math.sqrt(1 + pitch * pitch))
-      // Curl at the apex, then unwind as the flukes follow the dive.
-      const arch = 0.002 / (1 + 2 * p * p)
-      const beat = -10 * Math.sin(p * 5 + 1.1)
-      const firstRow = Math.max(0, Math.floor((cy - 204 * scale) / row))
+    function paintWhale(position: number) {
+      const index = Math.floor(position)
+      if (index !== sampled) {
+        readWhaleFrame(index, ink)
+        readWhaleFrame(index + 1, nextInk)
+        sampled = index
+      }
+      const mix = position - index
       ctx.font = whaleFont
       let lastColor = ''
-      for (let i = 0; i < crests.length; i++) {
-        const x = (i + 0.5) * cell
-        if (Math.abs(x - cx) > 204 * scale) continue
-        const dx = (x - cx) * unit
-        // Keep the submerged silhouette above the tabs, even on a narrow panel.
-        const fade = Math.min(scene * 0.16, tabsTop - row - crests[i])
-        for (let j = firstRow; j * row < height; j++) {
-          const y = (j + 0.5) * row
-          const depth = Math.max(0, (y - crests[i]) / fade)
-          if (depth >= 1) break
-          const dy = (y - cy) * unit
-          const ink = whaleInk(dx + pitch * dy, dy - pitch * dx, arch, beat)
-          if (!ink) continue
-          const color = ink > 0.83 ? colors.deep : ink > 0.58 ? colors.blue : ink < 0.36 ? colors.violet : colors.sky
+      // Keep code on a fixed grid. Blend shades between poses and fade the
+      // atlas foam into the moving sea around the waterline at row 22.
+      for (let j = 0; j < whaleRows; j++) {
+        const depth = j + 0.5 - 22
+        const y = surface + depth * row
+        const fade = Math.min(1, Math.max(0, (5 - depth) / 9))
+        for (let i = 0; i < whaleColumns; i++) {
+          const k = j * whaleColumns + i
+          const level = ink[k] + (nextInk[k] - ink[k]) * mix
+          const opacity = Math.min(1, (level / 5.2) ** 2) * fade
+          if (opacity < 0.06) continue
+          const color = level >= 5 ? colors.deep : level >= 4 ? colors.blue : colors.sky
           if (color !== lastColor) {
             ctx.fillStyle = color
             lastColor = color
           }
-          ctx.globalAlpha = Math.min(0.96, ink + 0.21) * (1 - depth) ** 2
-          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], x, y)
+          ctx.globalAlpha = opacity
+          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], center + (i + 0.5 - whaleColumns / 2) * cell, y)
         }
       }
     }
@@ -2137,7 +2093,7 @@ function FleetSeaArt() {
 
     function paintSpray(origin: number, age: number, power: number) {
       if (age <= 0 || age > 2.1) return
-      ctx.font = SEA_FIELD_FONT
+      ctx.font = fieldFont
       ctx.fillStyle = ocean
       const count = Math.ceil(SEA_SPRAY.length * power * Math.min(1, scene / 185))
       const spread = Math.min(scene * power, origin, width - origin)
@@ -2171,52 +2127,41 @@ function FleetSeaArt() {
 
     function paint(t: number) {
       const phase = t % SEA_PERIOD
-      const p = (phase - SEA_APEX) / SEA_HALF_FLIGHT
-      // The nose breaks through first. The flukes shed a smaller fan
-      // of spray as they clear the water just before the apex.
-      const launch = center - travel * 1.5 + scale * 104
-      const tail = center - travel * 0.33 - scale * 148
-      const landing = center + travel * 0.45 + scale * 142
-      const rising = phase - (SEA_APEX - 1.5 * SEA_HALF_FLIGHT)
-      const trailing = phase - (SEA_APEX - 0.33 * SEA_HALF_FLIGHT)
-      const falling = phase - (SEA_APEX + 0.45 * SEA_HALF_FLIGHT)
+      const position = SEA_APEX_FRAME + (phase - SEA_APEX) * SEA_ATLAS_FPS
+      // Surface crossings of the rostrum and flukes, in sampled columns.
+      const launch = center + 4 * cell
+      const tail = center + 21 * cell
+      const landing = center - 22 * cell
+      const rising = (position - 14) / SEA_ATLAS_FPS
+      const trailing = (position - 50) / SEA_ATLAS_FPS
+      const falling = (position - 62) / SEA_ATLAS_FPS
       ctx.clearRect(0, 0, width, height)
       ctx.fillStyle = ocean
-      ctx.font = SEA_FIELD_FONT
+      ctx.font = fieldFont
 
-      // A coarser lattice fills the entire header, including the controls.
-      // Sample the moving wave at each row instead of displacing its glyphs.
-      const columns = Math.ceil(width / 9)
-      const rows = Math.ceil(height / 11)
-      for (let i = 0; i < crests.length; i++) {
-        const x = (i + 0.5) * cell
+      // Four monospaced glyphs per call keep the denser field inexpensive.
+      for (let i = 0; i < sky.length; i++) {
+        const x = (i + 0.5) * fieldStep
         const a = x * 0.023 - t * 1.15
         const swell = Math.sin(a) * 0.039 + Math.sin(a * 2.3 + t * 3) * 0.021
         const wake = surge(x - launch, rising) * 0.72 + surge(x - tail, trailing) * 0.45 + surge(x - landing, falling)
-        crests[i] = surface + scene * (swell - wake)
-      }
-      for (let i = 0; i < columns; i++) {
-        const x = (i + 0.5) * width / columns
-        const crest = crests[Math.floor(x / cell)]
-        for (let j = 0; j < rows; j++) {
-          const y = (j + 0.5) * height / rows
-          const depth = (y - crest) / (height / rows)
+        const crest = surface + scene * (swell - wake)
+        for (let j = 0; j < sky[i].length; j++) {
+          const y = (j + 0.5) * fieldRow
+          const depth = (y - crest) / fieldRow
           const light = 0.5 + 0.5 * Math.sin(x * 0.024 + j * 1.1 - t + Math.sin(j + t * 0.6))
           if (depth < -1) {
-            // Stable, irregular punctuation keeps the sky from flashing as light moves.
-            const seed = Math.imul(i + j * columns, 2654435761) >>> 16
-            if (seed % 5 === 0) continue
-            ctx.globalAlpha = (0.08 + 0.15 * light) * (y < controlsBottom ? 0.6 : 1)
-            ctx.fillText(SEA_AIR[seed % SEA_AIR.length], x, y)
+            ctx.globalAlpha = (0.055 + 0.105 * light) * (y < controlsBottom ? 0.6 : 1)
+            ctx.fillText(sky[i][j], x, y)
           } else {
             const foam = Math.max(0, 1 - Math.abs(depth) * 0.62)
             const ripple = 0.5 + 0.5 * Math.sin(x * 0.052 + 2 * depth + t)
-            ctx.globalAlpha = 0.18 + 0.23 * ripple + 0.56 * foam
+            ctx.globalAlpha = 0.24 + 0.28 * ripple + 0.47 * foam
             ctx.fillText(SEA_WATER[Math.round(light + 2 * ripple + 2 * foam)], x, y)
           }
         }
       }
-      if (Math.abs(p) < 2) paintWhale(p)
+      paintWhale(position)
       paintSpray(launch, rising, 0.72)
       paintSpray(tail, trailing, 0.5)
       paintSpray(landing, falling, 1)
@@ -2225,7 +2170,8 @@ function FleetSeaArt() {
     }
 
     function schedule(now: number) {
-      if (now - last >= 1000 / 30) {
+      // Allow for timestamp rounding on alternating 60 Hz frames.
+      if (now - last + 0.5 >= 1000 / 30) {
         elapsed += (now - last) / 1000
         last = now
         paint(elapsed)
@@ -2273,23 +2219,32 @@ function FleetSeaArt() {
       ctx.scale(dpr, dpr)
       ctx.textBaseline = 'middle'
       ctx.textAlign = 'center'
-      // Measure both rows after wrapping. Reserve the upper part of the gap
-      // for the raised flukes and the lower part for the shallower school.
+      // Measure both rows after wrapping to keep the jump between them.
       controlsBottom = controls.offsetTop + controls.offsetHeight
-      tabsTop = tabs.offsetTop
-      scene = (tabsTop - controlsBottom) / 0.8
+      scene = (tabs.offsetTop - controlsBottom) / 0.8
       surface = controlsBottom + scene * 0.57
-      scale = Math.min(scene / 245, width / 540)
-      // Shift the whole flight (including the spray origins) to the right
-      // only as far as the nose can still clear the feathered edge.
-      center = width / 2 + Math.min(width * 0.08, Math.max(0, width - 540 * scale) * 0.25)
-      travel = Math.min(scene * 1.15, width * 0.94 - center - 176 * scale)
-      // Finer rows keep the flukes and the throat distinct on narrow panels.
-      const size = Math.max(7, Math.round(8 * scale))
-      whaleFont = `700 ${size}px ${SEA_MONO}`
-      crests = new Float32Array(Math.ceil(width / (size * 0.58)))
-      cell = width / crests.length
-      row = size * 0.75
+      // The dorsal tip is in row 2. At the other extreme, even the last
+      // row of foam must fit before the tabs, including after controls wrap.
+      cell = Math.min(scene / 55, width / whaleColumns)
+      row = cell * 1.5
+      center = width / 2 + Math.min(width * 0.08, (width - whaleColumns * cell) / 2)
+      whaleFont = `700 ${Math.min(7, cell * 1.72)}px ${SEA_MONO}`
+      const size = width < 480 ? 7 : 8
+      fieldFont = `600 ${size}px ${SEA_MONO}`
+      ctx.font = fieldFont
+      fieldStep = ctx.measureText('0000').width
+      fieldRow = size * 1.1
+      // Repeatable punctuation, without a visible diagonal or per-frame noise.
+      let seed = 17
+      sky = Array.from({ length: Math.ceil(width / fieldStep) }, () =>
+        Array.from({ length: Math.ceil(height / fieldRow) }, () => {
+          let text = ''
+          for (let n = 0; n < 4; n++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+            text += SEA_AIR[seed % SEA_AIR.length]
+          }
+          return text
+        }))
       updatePalette()
     }
 
