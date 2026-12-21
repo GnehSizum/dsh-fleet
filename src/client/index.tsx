@@ -20,7 +20,7 @@ import { executorKinds, maxInputLength, reasoningEfforts, type AgentKind, type R
 import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
 import {
   teamListPath, adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
-  initialTicketFilters, isComposing, limitFields, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
+  initialTicketFilters, isComposing, limitFields, modelEffortLabel, pageBounds, pageSizes, panelTabs, parseLimitDraft, ticketEmptyState, ticketFiltersForTab, ticketQueryString,
   orderedFindings, pruneSelection, shouldSubmitAnswer, ticketError, ticketOutcome, togglePage, toggleTicket, type TicketAction,
   type LimitDraft, type PanelTab, type TicketFilters, type TicketFilterState,
 } from './control.ts'
@@ -412,7 +412,7 @@ function useQuotaPolling() {
 }
 
 const stateTones: Record<TicketState, string> = {
-  queued: 'neutral', running: 'positive', waiting: 'warning', ready: 'positive',
+  queued: 'neutral', running: 'accent', waiting: 'warning', ready: 'positive',
   blocked: 'warning', failed: 'danger', cancelled: 'neutral', done: 'positive',
 }
 
@@ -759,6 +759,10 @@ function executorLabel({ kind, fallbackFrom }: Pick<TicketRow, 'kind' | 'fallbac
   return fallbackFrom ? `${agentLogos[kind].name} ← ${agentLogos[fallbackFrom].name}` : agentLogos[kind].name
 }
 
+function modelEffortText(t: T, config: { model?: string | null; effort?: string | null }) {
+  return modelEffortLabel(config) ?? t('modelDefault')
+}
+
 function reportRunLabel(t: T, { generation, runId }: { generation: number | null; runId: string | null }): string {
   return t('reportRun', { generation: generation == null ? t('unknownVersion') : String(generation), runId: runId ?? t('unknownVersion') })
 }
@@ -1065,7 +1069,9 @@ function TicketDetail({ row, t, onChange, revision }: {
             {stage && <Pill tone={stageTones[stage]}>{t(stage)}</Pill>}
             {current.acknowledged && <Pill tone="neutral">{t('ignored')}</Pill>}
             <Pill tone={stateTones[latestState]}>{t(latestState)}</Pill>
-            <span className="fleet-executor">{executorLabel(data?.ticket ?? row)}</span>
+            <span className="fleet-executor fleet-model-tag" title={executorLabel(data?.ticket ?? row)}>
+              {modelEffortText(t, data?.executionConfig ?? row)}
+            </span>
           </div>
         </div>
       </div>
@@ -1237,9 +1243,8 @@ function TicketRows({ tickets = [], groups, selectedId, onSelect, batch, narrow,
       </div>
       <div className="fleet-ticket-meta">
         {selected && <span className="fleet-contrast-label">{t('selected')}</span>}
-        <span className={state === 'waiting' ? 'fleet-state fleet-pill' : 'fleet-state'} data-tone={stateTones[state]}>
-          {t(state)}{row.fallbackFrom && <span className="fleet-fallback">{executorLabel(row)}</span>}
-        </span>
+        <span className="fleet-state fleet-pill" data-tone={stateTones[state]}>{t(state)}</span>
+        <span className="fleet-executor fleet-model-tag" title={executorLabel(row)}>{modelEffortText(t, row)}</span>
         <span>#{id.slice(0, 8)}</span>
         <span>{t('runGeneration')} {row.generation}</span>
         <span className="fleet-elapsed">{t('runTime')} {runElapsedMs == null ? '—' : elapsed(runElapsedMs)}</span>
@@ -1962,7 +1967,10 @@ function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openP
           <img className="fleet-sidebar-ticket-logo" src={agentLogos[ticket.kind].src} alt="" aria-hidden="true" />
           <span className="fleet-sidebar-ticket-copy">
             <span className="fleet-sidebar-ticket-title">{ticket.title}</span>
-            <span className="fleet-sidebar-ticket-meta">{t(ticket.state)} · {agentLogos[ticket.kind].name}</span>
+            <span className="fleet-sidebar-ticket-meta">
+              <span className="fleet-sidebar-ticket-state" data-tone={stateTones[ticket.state]}>{t(ticket.state)}</span>
+              <span className="fleet-sidebar-ticket-model" title={executorLabel(ticket)}>{modelEffortText(t, ticket)}</span>
+            </span>
           </span>
         </button>
       </li>)}

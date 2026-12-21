@@ -36,6 +36,11 @@ export function elapsed(ms: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 }
 
+export function modelEffortLabel({ model, effort }: { model?: string | null; effort?: string | null }): string | undefined {
+  const parts = [model, effort].map(value => value?.trim()).filter((value): value is string => Boolean(value))
+  return parts.length ? parts.join(' · ') : undefined
+}
+
 export interface TicketFilters {
   state: TicketFilterState | 'needs'
   kind: 'all' | AgentKind

@@ -7,7 +7,7 @@ import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
 import {
   teamListPath, adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
-  initialTicketFilters, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
+  initialTicketFilters, modelEffortLabel, pageBounds, parseLimitDraft, shouldSubmitAnswer, ticketEmptyState, ticketError, ticketFiltersForTab, ticketOutcome, ticketQueryString,
   orderedFindings, pruneSelection, togglePage, toggleTicket,
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/app/health.ts'
@@ -54,6 +54,13 @@ it('registers one panel, its sidebar entry and a right-sidebar dispatch tab', ()
     vi.unstubAllGlobals()
   }
   expect(style.remove).toHaveBeenCalledOnce()
+})
+
+it('formats ticket model and reasoning effort as a compact label', () => {
+  expect(modelEffortLabel({ model: 'gpt-6.3-astra', effort: 'high' })).toBe('gpt-6.3-astra · high')
+  expect(modelEffortLabel({ model: ' gemini-4-neon-high ', effort: null })).toBe('gemini-4-neon-high')
+  expect(modelEffortLabel({ model: null, effort: 'medium' })).toBe('medium')
+  expect(modelEffortLabel({ model: '  ', effort: undefined })).toBeUndefined()
 })
 
 it('localizes known service errors and statuses while preserving unknown values', () => {
