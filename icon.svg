@@ -1,14 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Agent Fleet">
-  <rect width="64" height="64" rx="14" fill="#0f172a"/>
-  <g fill="none" stroke="#7dd3fc" stroke-width="2.5" stroke-linecap="round">
-    <path d="M17 21l15 11-15 11"/>
-    <path d="M47 21L32 32l15 11"/>
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F8FCFF"/>
+      <stop offset="1" stop-color="#E3F0FF"/>
+    </linearGradient>
+    <linearGradient id="sail" x1="16" y1="14" x2="50" y2="41" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#B7E3FF"/>
+      <stop offset="0.55" stop-color="#7CC7FF"/>
+      <stop offset="1" stop-color="#469CF0"/>
+    </linearGradient>
+    <linearGradient id="hull" x1="13" y1="43" x2="51" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1E3A8A"/>
+      <stop offset="1" stop-color="#0A255F"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#bg)" stroke="#D2E4F8" stroke-width="1.5"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 13v29" stroke="url(#hull)" stroke-width="2.4"/>
+    <path d="M29.5 20 16 41h13.5V20Z" stroke="url(#sail)" stroke-width="2.4"/>
+    <path d="M34.5 13 50 41H34.5V13Z" stroke="url(#sail)" stroke-width="2.4"/>
+    <path d="M13 43h38l-6.5 11h-25L13 43Z" stroke="url(#hull)" stroke-width="2.4"/>
   </g>
-  <g fill="#e0f2fe">
-    <circle cx="17" cy="21" r="4"/>
-    <circle cx="17" cy="43" r="4"/>
-    <circle cx="47" cy="21" r="4"/>
-    <circle cx="47" cy="43" r="4"/>
-  </g>
-  <circle cx="32" cy="32" r="5" fill="#38bdf8"/>
 </svg>
