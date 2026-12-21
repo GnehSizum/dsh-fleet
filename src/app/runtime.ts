@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
-import { agyDisabled, builtInModels, defaultLowQuotaPercent, type DeploymentConfig } from '../deployment.ts'
+import { agyDisabled, builtInModels, defaultLowQuotaPercent, evidenceLimits, type DeploymentConfig } from '../deployment.ts'
 import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter } from '../executors/adapter.ts'
 import { AgyAdapter } from '../executors/agy.ts'
@@ -103,7 +103,7 @@ export class FleetRuntime {
     if (codex.autoReview && codex.sandbox === 'read-only') {
       throw new Error('codex.sandbox=read-only requires codex.autoReview=false')
     }
-    this.worktrees = new WorktreeManager(stateDir, baseRef, config.evidence)
+    this.worktrees = new WorktreeManager(stateDir, baseRef, evidenceLimits(config))
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     const notify = deliver.enabled && deliver.mode !== 'panel'
     this.store = new TicketStore(join(stateDir, 'fleet.sqlite'), notify

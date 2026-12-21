@@ -316,6 +316,7 @@ const migrations = [
   addAcknowledgedGeneration, addTicketReviews, addEvidenceSnapshots, addReviewGuards, addAcceptanceChecks,
   addPathLeases, addReviewModels, addCostEvents, addTeams, addDelegationRequests, addChangeEvents,
 ]
+export const schemaVersion = migrations.length
 
 function version(db: DatabaseSync): number {
   const current = Number(db.prepare('PRAGMA user_version').get()?.user_version)

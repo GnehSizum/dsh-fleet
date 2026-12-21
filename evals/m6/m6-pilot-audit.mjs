@@ -114,7 +114,8 @@ export class Audit {
     this.meter = meter
     this.db = openFleet(host.stateDir)
     this.db.exec('PRAGMA busy_timeout=50')
-    assert.equal(this.db.prepare('PRAGMA user_version').get().user_version, 15)
+    const schema = this.db.prepare('PRAGMA user_version').get().user_version
+    assert.ok(schema >= 15 && schema <= 17, `Unexpected Fleet schema ${schema}`)
     // Reuse Fleet's readers on a readOnly handle. TicketStore's constructor
     // would migrate, change journal mode and compete with the actual owner.
     this.store = Object.create(TicketStore.prototype, { db: { value: this.db } })

@@ -3,7 +3,7 @@ import type { Evidence } from '../app/evidence.ts'
 import { redact } from '../app/redact.ts'
 import { bindAgyApproval } from '../app/scheduler-policy.ts'
 import type { Scheduler } from '../app/scheduler.ts'
-import type { DeploymentConfig } from '../deployment.ts'
+import { evidenceLimits, type DeploymentConfig } from '../deployment.ts'
 import { knownUsage } from '../store/cost.ts'
 import { frozenExpiry, type TeamBinding, type Ticket, type TicketStore } from '../store/db.ts'
 import { pathsConflict } from '../worktree/path-leases.ts'
@@ -225,7 +225,7 @@ export class Foreman extends TeamCoordinator {
       watch.team = team
       // Prepare Git objects outside the transaction, then repeat admission.
       if (candidate && isStatic(team)) {
-        const baseline = await prepareBaseline(team, candidate, this.store, this.worktrees, this.config.stateDir, this.shutdown.signal, this.config.evidence.maxSnapshotBytes)
+        const baseline = await prepareBaseline(team, candidate, this.store, this.worktrees, this.config.stateDir, this.shutdown.signal, evidenceLimits(this.config).maxSnapshotBytes)
         prepared = { key: candidate.taskKey, baseline }
         watch.dirty = true
         continue

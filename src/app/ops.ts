@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { parseArgs } from 'node:util'
 import { inspectTicket, leases, runs, teams } from '../store/ops.ts'
+import { schemaVersion } from '../store/schema.ts'
 import { ticketColumns, toTicket } from '../store/tickets.ts'
 import { frozenExpiry, stateGroups, type Ticket } from '../store/types.ts'
 import { WorktreeManager } from '../worktree/manager.ts'
@@ -108,7 +109,7 @@ export async function operate(args: string[]) {
   const db = new DatabaseSync(file, { readOnly: !write })
   try {
     db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
-    if (db.prepare('PRAGMA user_version').get()?.user_version !== 15) throw new Error('Expected Fleet schema v15')
+    if (db.prepare('PRAGMA user_version').get()?.user_version !== schemaVersion) throw new Error(`Expected Fleet schema v${schemaVersion}`)
     if (command === 'inspect-frozen') return { frozen: leases(db, v.ticket).filter(l => l.frozen) }
     if (command === 'inspect-quarantine') {
       const { teams: _, ...result } = teams(db, stateDir)

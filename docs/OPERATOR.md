@@ -201,7 +201,7 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 
 ### fleet-ops
 
-构建后可通过 `node lib/ops.js <command> --state-dir DIR [--json]`（安装后为 `fleet-ops`）执行只读诊断和受审计运维。建议在宿主停止、数据库无写入方时运行；更改租约后需重启宿主重新加载。命令只接受 schema v15，不修改默认工具注册。
+构建后可通过 `node lib/ops.js <command> --state-dir DIR [--json]`（安装后为 `fleet-ops`）执行只读诊断和受审计运维。建议在宿主停止、数据库无写入方时运行；更改租约后需重启宿主重新加载。命令只接受当前 schema v17，不修改默认工具注册。
 
 | 命令 | 作用与安全约束 |
 | --- | --- |
@@ -333,7 +333,7 @@ Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id
 - `fleet_team_report` 汇总审批、各票 `baseCommit`、拓扑排序的 `upstream` 及指纹、`baselineConflicts`、差异、审查引用、用量和集成明细。组合失败时查看冲突路径、关联任务及停止原因。检查输出视为不可信数据。派发和集成记录写入账本与工单审计，首票另存完整集成结果。旧记录缺少的字段保留 `null`，无法证明依赖基线时停止组合。集成结果仅覆盖该快照和指定检查，不代表 Gate 3 或生产验收。
 - `peakConcurrency` 按实际运行时间区间计算。`elapsedMs` 是团队从创建到终态或查询时的墙钟耗时，含排队和集成。`cost` 按运行去重并排除重放，阶段耗时可重叠，按查询时已有记录统计。`totalTokens` 仅合计已知总数，`unknownUsage` 标记用量不全的事件数，`missingAttempts` 标记无法关联运行的尝试数。预算计数还包含部分上报的已知下限。
 
-**SQLite v15 与旧账本导入**
+**SQLite v17 与旧账本导入**
 
 - `<stateDir>/fleet.sqlite` 是唯一可写账本。`teams` 保存完整状态，`team_tasks` 和 `team_attempts` 在同一事务中索引任务、请求和工单绑定。任务键在团队内唯一，尝试 `requestId` 和运行 ID 跨团队唯一，原票返工保留各代记录。工单、派发审计和尝试一起提交，提交后才通知和入队。
 - 升级前停止旧宿主并备份对应的数据库、审批和团队目录。启用团队时，启动对账检查 `teams/*/ledger.json`，只读导入尚未入库的 v1/v2 快照。旧版没有回执的记录沿用原摘要与绑定。导入来源的 SHA-256、时间和异常记在 `team_imports`。旧文件原样保留，后续启动仅比对，不覆盖数据库。新建团队只在组合依赖或集成时使用临时目录。

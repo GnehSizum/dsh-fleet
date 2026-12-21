@@ -2,6 +2,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { reasoningEfforts } from './contracts.ts'
 
 export const defaultLowQuotaPercent = 10
+export const defaultEvidenceLimits = { maxPatchBytes: 64 * 1024, maxReadBytes: 8 * 1024 * 1024, maxSnapshotBytes: 128 * 1024 * 1024 } as const
 export const defaultPools = { codex: 2, agy: 2, ds: 2 }
 // Apply executor defaults at runtime so an omitted model stays distinguishable from a configured one.
 export const builtInModels = { codex: null, agy: 'gemini-4-neon-high', ds: 'deepseek-flash' } as const
@@ -90,11 +91,12 @@ export const Config = Schema.object({
     maxOutputBytes: Schema.natural().min(1).default(65_536),
     maxCommands: Schema.natural().min(1).max(5).default(5),
   }).default({}),
-  evidence: Schema.object({
-    maxPatchBytes: Schema.natural().min(1024).default(64 * 1024),
-    maxReadBytes: Schema.natural().min(1024).default(8 * 1024 * 1024),
-    maxSnapshotBytes: Schema.natural().min(1024).default(128 * 1024 * 1024),
-  }).default({}),
+  // Omitted evidence fields resolve at runtime so legacy Config serialization and frozen protocol hashes stay unchanged.
+  evidence: Schema.transform(Schema.object({
+    maxPatchBytes: Schema.natural().min(1024),
+    maxReadBytes: Schema.natural().min(1024),
+    maxSnapshotBytes: Schema.natural().min(1024),
+  }), value => Object.keys(value ?? {}).length ? value : undefined),
   budget: Schema.object({
     maxTicketTokens: Schema.natural().default(0),
     lowQuotaPercent: Schema.natural().max(100).default(defaultLowQuotaPercent),
@@ -132,3 +134,11 @@ export const Config = Schema.object({
 })
 
 export type DeploymentConfig = ReturnType<typeof Config>
+
+export function evidenceLimits(config: Pick<DeploymentConfig, 'evidence'>) {
+  return {
+    maxPatchBytes: config.evidence?.maxPatchBytes ?? defaultEvidenceLimits.maxPatchBytes,
+    maxReadBytes: config.evidence?.maxReadBytes ?? defaultEvidenceLimits.maxReadBytes,
+    maxSnapshotBytes: config.evidence?.maxSnapshotBytes ?? defaultEvidenceLimits.maxSnapshotBytes,
+  }
+}

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { ownsRun, sameReport, sameRun } from '../store/identity.ts'
 import { redact } from '../app/redact.ts'
 import type { Scheduler } from '../app/scheduler.ts'
-import type { DeploymentConfig } from '../deployment.ts'
+import { evidenceLimits, type DeploymentConfig } from '../deployment.ts'
 import { knownUsage } from '../store/cost.ts'
 import { frozenExpiry, type ExecutionRun, type PathLease, type Ticket, type TicketStore } from '../store/db.ts'
 import { WorktreeManager } from '../worktree/manager.ts'
@@ -67,7 +67,7 @@ export class TeamCoordinator extends TeamService {
 
   constructor(config: DeploymentConfig, store: TicketStore, protected readonly scheduler: Scheduler) {
     super(config, store)
-    this.worktrees = new WorktreeManager(config.stateDir, config.baseRef, config.evidence)
+    this.worktrees = new WorktreeManager(config.stateDir, config.baseRef, evidenceLimits(config))
   }
 
   private ticketId(attempt: Attempt) {

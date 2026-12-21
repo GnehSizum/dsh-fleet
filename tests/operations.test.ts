@@ -93,7 +93,7 @@ it('inspects unimported and quarantined ledgers without importing or repairing t
 
 it('refuses to migrate or create databases during inspection', async () => {
   db.exec('PRAGMA user_version = 14')
-  await expect(ops('inspect')).rejects.toThrow('v15')
+  await expect(ops('inspect')).rejects.toThrow('v17')
   expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(14)
   await expect(operate(['inspect', '--state-dir', repo])).rejects.toThrow()
   expect(existsSync(join(repo, 'fleet.sqlite'))).toBe(false)

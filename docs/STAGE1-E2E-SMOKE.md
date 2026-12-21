@@ -5,11 +5,13 @@
 ## 前置条件
 
 - Linux x86_64、`/usr/bin/bwrap`、当前用户可用的 `codex` 与 `~/.local/bin/agy`。
-- Agy 专用最小权限 ADC 单文件：`~/.config/dsh-fleet/agy-verifier-adc.json`（当前用户所有、0400/0600、无链接）；缺失即拒绝，不能借用现有会话/插件目录。
+- Agy 个人 Google OAuth 登录：先执行 `agy login`；宿主通过 `/usr/bin/secret-tool` 只读查询 `service=gemini username=antigravity`，每次调用仅注入私有临时 HOME 的 0600 令牌文件，不挂载宿主 keyring/DBus。**不要使用 Google Cloud ADC/Vertex Agent Platform 路径**——它不适用于 Google AI Pro 个人订阅。
 - 宿主审批静态团队计划文件哈希并配置 `team.enabled`、`agy.enabled: true`、`agy.isolation: bwrap`（仅 Agy 写笼需要）与 `review.backend: auto`；默认配置仍关闭。
 - 使用仓库外全新临时仓库/stateDir，冻结被测提交、模型、提示词和预算；不执行自动 merge/commit/push。
 
 ## 冒烟用例（每项由宿主单独授权执行）
+
+0. **已完成的最小直接冒烟（2026-12-21）**：Agy 讨论室单轮（2 次真实模型调用、`gemini-4-neon-high`、usage 已记录）与直接只读 Verifier（合法 verdict、模型身份确认）通过；以下 Fleet 全链路仍待宿主显式授权。
 
 1. **Codex 写 + Agy 只读审**：Codex 修复一个小缺陷，`fleet_verify` 通过 Agy 空笼只读 Verifier 返回 `passed` 且 `productionAccepted=true`；核对 `verifier_backend`/隔离审计、跨家族证明（gpt ≠ gemini）与实际模型 ID。
 2. **Agy 写笼 + Codex 只读审**：Agy 在 `isolation: bwrap` 下写工单 worktree，经宿主提取补丁/范围检查后由 Codex 只读 Verifier 审阅；验证无法写主仓/宿主敏感路径，团队生产验收核对 `bwrap-worktree` 审计。
