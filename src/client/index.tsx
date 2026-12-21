@@ -1553,9 +1553,9 @@ function Panel({ t, initialSession }: { t: T; initialSession?: string }) {
       <div className="fleet-chrome">
         <header className="fleet-header">
           <div className="fleet-header-main">
-            <div>
+            <div className="fleet-heading">
               {t('title') !== t('panel') && <p className="fleet-eyebrow">{t('panel')}</p>}
-              <h1>{t('title')}</h1>
+              <h1 className="fleet-ellipsis" title={t('title')}>{t('title')}</h1>
             </div>
             <div className="fleet-header-actions">
             {load && <div className="fleet-load" title={executorKinds.map((kind) => `${agentLogos[kind].name} ${load.byKind[kind]}`).join(' · ')}>
@@ -1580,22 +1580,22 @@ function Panel({ t, initialSession }: { t: T; initialSession?: string }) {
             </div>
           </div>
           <FleetSeaArt />
+          <div className="fleet-tabs" data-tab={activeTab} role="tablist" aria-label={t('panel')}
+            onKeyDown={(event) => {
+              const next = adjacentPanelTab(activeTab, event.key, getComputedStyle(event.currentTarget).direction === 'rtl')
+              if (!next) return
+              event.preventDefault()
+              selectTab(next)
+              event.currentTarget.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus()
+            }}>
+            {panelTabs.map((tab) => <button key={tab} type="button" role="tab" data-tab={tab}
+              id={tabId(tab)} aria-controls={tabPanelId(tab)} aria-selected={activeTab === tab}
+              tabIndex={activeTab === tab ? 0 : -1} onClick={() => selectTab(tab)}>
+              {t(tab)}
+              {tab === 'needs' && needsCount !== undefined && <span className="fleet-count">{needsCount}</span>}
+            </button>)}
+          </div>
         </header>
-        <div className="fleet-tabs" data-tab={activeTab} role="tablist" aria-label={t('panel')}
-          onKeyDown={(event) => {
-            const next = adjacentPanelTab(activeTab, event.key, getComputedStyle(event.currentTarget).direction === 'rtl')
-            if (!next) return
-            event.preventDefault()
-            selectTab(next)
-            event.currentTarget.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus()
-          }}>
-          {panelTabs.map((tab) => <button key={tab} type="button" role="tab" data-tab={tab}
-            id={tabId(tab)} aria-controls={tabPanelId(tab)} aria-selected={activeTab === tab}
-            tabIndex={activeTab === tab ? 0 : -1} onClick={() => selectTab(tab)}>
-            {t(tab)}
-            {tab === 'needs' && needsCount !== undefined && <span className="fleet-count">{needsCount}</span>}
-          </button>)}
-        </div>
         {control.error && activeTab !== 'settings' && <p className="fleet-error" role="alert">{t('controlLoadError')}</p>}
         {control.saveError === 'pause' && activeTab !== 'settings' && <p className="fleet-error" role="alert">{t('controlSaveError')}</p>}
         {health && <HealthNotice health={health} t={t} onFilter={applyHealthFilter} />}
@@ -1994,9 +1994,8 @@ function FleetIcon({ size = 16, className }: { size?: number; className?: string
 }
 
 const SEA_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace'
-const SEA_SKY = '#55B7EF'
-const SEA_BLUE = '#146FE4'
-const SEA_DEEP = '#0F348C'
+const SEA_DAY = { sky: '#137FC4', blue: '#104FBE', deep: '#092663', violet: '#5942CB' }
+const SEA_NIGHT = { sky: '#64C7FF', blue: '#549AFF', deep: '#A1CBFF', violet: '#AD99FF' }
 const SEA_FIELD_FONT = `500 12px ${SEA_MONO}`
 const SEA_AIR = '·:+.01·{}:·<>.·=;'
 const SEA_WATER = '·:-~≈≋'
@@ -2064,16 +2063,22 @@ function FleetSeaArt() {
     const canvas = element
     const ctx = context
     const media = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const dark = window.matchMedia('(prefers-color-scheme: dark)')
+    const controls = canvas.previousElementSibling
+    const tabs = canvas.nextElementSibling
+    if (!(controls instanceof HTMLElement) || !(tabs instanceof HTMLElement)) return
+    let colors = SEA_DAY
     let crests = new Float32Array()
     let width = 0
     let height = 0
     let scene = 0
     let surface = 0
+    let tabsTop = 0
     let scale = 1
     let travel = 0
     let cell = 0
     let row = 0
-    let firstRow = 0
+    let controlsBottom = 0
     let whaleFont = ''
     let ocean: CanvasGradient
     let frame = 0
@@ -2084,24 +2089,27 @@ function FleetSeaArt() {
 
     function paintWhale(p: number) {
       const cx = width / 2 + travel * p
-      const cy = surface + scene * 0.42 * (p * p - 1)
-      const pitch = 0.58 * p
+      const cy = surface + scene * 0.31 * (p * p - 1)
+      const pitch = 0.44 * p
       const unit = 1 / (scale * Math.sqrt(1 + pitch * pitch))
       const beat = 0.24 * Math.sin(p * 5 + 0.7)
+      const firstRow = Math.max(0, Math.floor((cy - 190 * scale) / row))
       ctx.font = whaleFont
       for (let i = 0; i < crests.length; i++) {
         const x = (i + 0.5) * cell
         if (Math.abs(x - cx) > 190 * scale) continue
         const dx = (x - cx) * unit
+        // Fade under each crest before the top edge of the tab capsule.
+        const fade = Math.min(scene * 0.16, tabsTop - row - crests[i])
         for (let j = firstRow; j * row < height; j++) {
           const y = (j + 0.5) * row
-          const depth = Math.max(0, (y - crests[i]) / scene)
-          if (depth >= 0.22) break
+          const depth = Math.max(0, (y - crests[i]) / fade)
+          if (depth >= 1) break
           const dy = (y - cy) * unit
           const ink = whaleInk(dx + pitch * dy, dy - pitch * dx, beat)
           if (!ink) continue
-          ctx.fillStyle = ink > 0.83 ? SEA_DEEP : ink > 0.58 ? SEA_BLUE : SEA_SKY
-          ctx.globalAlpha = Math.min(0.88, ink + 0.18) * (1 - depth / 0.22) ** 2
+          ctx.fillStyle = ink > 0.83 ? colors.deep : ink > 0.58 ? colors.blue : ink < 0.45 ? colors.violet : colors.sky
+          ctx.globalAlpha = Math.min(0.96, ink + 0.25) * (1 - depth) ** 2
           ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], x, y)
         }
       }
@@ -2134,13 +2142,13 @@ function FleetSeaArt() {
       const span = width + 40
       const gap = Math.min(36, width / 12)
       const lead = width * 0.26 + gap * 2.5 + (t - SEA_APEX) * span / (near ? 27 : 37)
-      ctx.fillStyle = ocean
       for (let i = 0; i < SEA_SCHOOL.length; i++) {
         const fish = SEA_SCHOOL[i]
         const phase = t * 1.3 - i * 0.85
         const x = (lead - i * gap + span + 20) % span - 20
-        const y = height - scene * ((near ? 0.079 : 0.20) + (i % 2 - 0.5) * 0.058)
+        const y = surface + scene * ((near && width > 640 ? 0.29 : 0.085) + (i % 2 - 0.5) * 0.05)
         ctx.font = fish.font
+        ctx.fillStyle = i === 2 ? colors.violet : ocean
         ctx.globalAlpha = (near ? 0.84 : 0.65) * (0.86 + 0.14 * Math.sin(phase)) * fish.size / 15
         ctx.fillText(near ? '><>' : '<><', near ? x : width - x, y)
       }
@@ -2182,12 +2190,12 @@ function FleetSeaArt() {
           if (depth < -1) {
             // Stable, irregular punctuation keeps the sky from flashing as light moves.
             const seed = Math.imul(i + j * columns, 2654435761) >>> 16
-            ctx.globalAlpha = (0.06 + 0.14 * light) * (y < height - scene ? 0.75 : 1)
+            ctx.globalAlpha = (0.10 + 0.19 * light) * (y < controlsBottom ? 0.6 : 1)
             ctx.fillText(SEA_AIR[seed % SEA_AIR.length], x, y)
           } else {
             const foam = Math.max(0, 1 - Math.abs(depth) * 0.62)
             const ripple = 0.5 + 0.5 * Math.sin(x * 0.052 + 2 * depth + t)
-            ctx.globalAlpha = 0.14 + 0.19 * ripple + 0.62 * foam
+            ctx.globalAlpha = 0.18 + 0.23 * ripple + 0.56 * foam
             ctx.fillText(SEA_WATER[Math.round(light + 2 * ripple + 2 * foam)], x, y)
           }
         }
@@ -2196,7 +2204,7 @@ function FleetSeaArt() {
       paintSpray(launch, rising, 0.72)
       paintSpray(tail, trailing, 0.5)
       paintSpray(landing, falling, 1)
-      paintSchool(t, -1)
+      if (width > 640) paintSchool(t, -1)
       paintSchool(t, 1)
     }
 
@@ -2219,7 +2227,25 @@ function FleetSeaArt() {
       }
     }
 
-    function resize() {
+    function updatePalette() {
+      if (disposed || !width || !height) return
+      ocean = ctx.createLinearGradient(0, 0, width, height)
+      ocean.addColorStop(0, colors.sky)
+      ocean.addColorStop(0.55, colors.blue)
+      ocean.addColorStop(1, colors.deep)
+      resume()
+    }
+
+    function syncTheme() {
+      const scheme = getComputedStyle(canvas).colorScheme
+      const night = scheme.includes('dark') && (!scheme.includes('light') || dark.matches)
+      const next = night ? SEA_NIGHT : SEA_DAY
+      if (next === colors) return
+      colors = next
+      updatePalette()
+    }
+
+    const resize = () => {
       if (disposed) return
       const rect = canvas.getBoundingClientRect()
       width = Math.round(rect.width)
@@ -2231,22 +2257,24 @@ function FleetSeaArt() {
       ctx.scale(dpr, dpr)
       ctx.textBaseline = 'middle'
       ctx.textAlign = 'center'
-      // Keep the apex clear of the controls even when they wrap.
-      scene = height - (canvas.previousElementSibling?.clientHeight ?? 0)
-      surface = height - scene * 0.3
-      scale = Math.min(scene / 176, width / 455)
-      travel = Math.min(scene * 1.18, width * 0.46 - 150 * scale)
+      // Reserve the open water between the controls and the floating tabs,
+      // even when a translated label wraps or the load arrives after mount.
+      controlsBottom = controls.offsetTop + controls.offsetHeight
+      tabsTop = tabs.offsetTop
+      // The raised flukes need clearance on small screens. Wide headers
+      // have open space between the title and the actions above the apex.
+      const extra = Math.min(34, Math.max(0, (width - 760) / 6))
+      const top = Math.max(24, controlsBottom + 8 - extra)
+      scene = (tabsTop - top) / 0.72
+      surface = top + scene * 0.59
+      scale = Math.min(scene / 220, width / 490)
+      travel = Math.min(scene * 1.15, width * 0.45 - 176 * scale)
       const size = Math.max(7, Math.min(11, Math.round(10 * scale)))
       whaleFont = `700 ${size}px ${SEA_MONO}`
       crests = new Float32Array(Math.ceil(width / (size * 0.61)))
       cell = width / crests.length
       row = size * 0.79
-      firstRow = Math.ceil((height - scene) / row)
-      ocean = ctx.createLinearGradient(0, 0, width, height)
-      ocean.addColorStop(0, SEA_SKY)
-      ocean.addColorStop(0.55, SEA_BLUE)
-      ocean.addColorStop(1, SEA_DEEP)
-      resume()
+      updatePalette()
     }
 
     const sizeObserver = new ResizeObserver(resize)
@@ -2255,16 +2283,24 @@ function FleetSeaArt() {
       resume()
     })
     sizeObserver.observe(canvas)
+    sizeObserver.observe(controls)
+    sizeObserver.observe(tabs)
+    const themeObserver = new MutationObserver(syncTheme)
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class', 'data-ds-theme', 'data-ds-theme-source'] })
+    syncTheme()
     visibilityObserver.observe(canvas)
     document.addEventListener('visibilitychange', resume)
     media.addEventListener('change', resume)
+    dark.addEventListener('change', syncTheme)
     return () => {
       disposed = true
       cancelAnimationFrame(frame)
       sizeObserver.disconnect()
+      themeObserver.disconnect()
       visibilityObserver.disconnect()
       document.removeEventListener('visibilitychange', resume)
       media.removeEventListener('change', resume)
+      dark.removeEventListener('change', syncTheme)
     }
   }, [])
   return <canvas ref={ref} className="fleet-sea-canvas" aria-hidden="true" />

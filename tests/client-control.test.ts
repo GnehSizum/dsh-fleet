@@ -96,6 +96,8 @@ it.each([0, 1])('keeps small text and focus contrast on theme %i', theme => {
     expect(contrast('accent', background)).toBeGreaterThanOrEqual(3)
   }
   expect(contrast('primary-ink', 'primary-fill')).toBeGreaterThanOrEqual(4.5)
+  expect(contrast('tabs-ink', 'tabs-selected')).toBeGreaterThanOrEqual(4.5)
+  expect(contrast('tabs-ink', 'fill')).toBeGreaterThanOrEqual(4.5)
 })
 
 it('uses the available panel width in rem', () => {
