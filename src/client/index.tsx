@@ -2075,6 +2075,7 @@ function FleetSeaArt() {
     let surface = 0
     let tabsTop = 0
     let scale = 1
+    let center = 0
     let travel = 0
     let cell = 0
     let row = 0
@@ -2088,8 +2089,8 @@ function FleetSeaArt() {
     let disposed = false
 
     function paintWhale(p: number) {
-      const cx = width / 2 + travel * p
-      const cy = surface + scene * 0.31 * (p * p - 1)
+      const cx = center + travel * p
+      const cy = surface + scene * 0.29 * (p * p - 1)
       const pitch = 0.44 * p
       const unit = 1 / (scale * Math.sqrt(1 + pitch * pitch))
       const beat = 0.24 * Math.sin(p * 5 + 0.7)
@@ -2099,7 +2100,7 @@ function FleetSeaArt() {
         const x = (i + 0.5) * cell
         if (Math.abs(x - cx) > 190 * scale) continue
         const dx = (x - cx) * unit
-        // Fade under each crest before the top edge of the tab capsule.
+        // Keep the submerged silhouette above the tabs, even on a narrow panel.
         const fade = Math.min(scene * 0.16, tabsTop - row - crests[i])
         for (let j = firstRow; j * row < height; j++) {
           const y = (j + 0.5) * row
@@ -2126,11 +2127,12 @@ function FleetSeaArt() {
       ctx.font = SEA_FIELD_FONT
       ctx.fillStyle = ocean
       const count = Math.ceil(SEA_SPRAY.length * power * Math.min(1, scene / 185))
+      const spread = Math.min(scene * power, origin, width - origin)
       for (let i = 0; i < count; i++) {
         const drop = SEA_SPRAY[i]
         const u = (age - drop.delay) / drop.flight
         if (u <= 0 || u >= 1) continue
-        const x = origin + scene * drop.spread * (0.07 + u * 0.74) * power
+        const x = origin + spread * drop.spread * (0.07 + u * 0.74)
         const y = surface - scene * power * drop.flight ** 2 * u * (1 - u)
         ctx.globalAlpha = Math.min(0.9, u * 6, (1 - u) * 1.6)
         ctx.fillText(drop.glyph, (Math.floor(x / cell) + 0.5) * cell, (Math.floor(y / row) + 0.5) * row)
@@ -2146,7 +2148,7 @@ function FleetSeaArt() {
         const fish = SEA_SCHOOL[i]
         const phase = t * 1.3 - i * 0.85
         const x = (lead - i * gap + span + 20) % span - 20
-        const y = surface + scene * ((near && width > 640 ? 0.29 : 0.085) + (i % 2 - 0.5) * 0.05)
+        const y = surface + scene * ((near ? 0.14 : 0.34) + (i % 2 - 0.5) * 0.05)
         ctx.font = fish.font
         ctx.fillStyle = i === 2 ? colors.violet : ocean
         ctx.globalAlpha = (near ? 0.84 : 0.65) * (0.86 + 0.14 * Math.sin(phase)) * fish.size / 15
@@ -2159,9 +2161,9 @@ function FleetSeaArt() {
       const p = (phase - SEA_APEX) / SEA_HALF_FLIGHT
       // The nose breaks through first. The flukes shed a smaller fan
       // of spray as they clear the water just before the apex.
-      const launch = width / 2 - travel * 1.5 + scale * 104
-      const tail = width / 2 - travel * 0.33 - scale * 148
-      const landing = width / 2 + travel * 0.56 + scale * 142
+      const launch = center - travel * 1.5 + scale * 104
+      const tail = center - travel * 0.33 - scale * 148
+      const landing = center + travel * 0.56 + scale * 142
       const rising = phase - (SEA_APEX - 1.5 * SEA_HALF_FLIGHT)
       const trailing = phase - (SEA_APEX - 0.33 * SEA_HALF_FLIGHT)
       const falling = phase - (SEA_APEX + 0.56 * SEA_HALF_FLIGHT)
@@ -2257,18 +2259,17 @@ function FleetSeaArt() {
       ctx.scale(dpr, dpr)
       ctx.textBaseline = 'middle'
       ctx.textAlign = 'center'
-      // Reserve the open water between the controls and the floating tabs,
-      // even when a translated label wraps or the load arrives after mount.
+      // Measure both rows after wrapping. Reserve the upper part of the gap
+      // for the raised flukes and the lower part for the shallower school.
       controlsBottom = controls.offsetTop + controls.offsetHeight
       tabsTop = tabs.offsetTop
-      // The raised flukes need clearance on small screens. Wide headers
-      // have open space between the title and the actions above the apex.
-      const extra = Math.min(34, Math.max(0, (width - 760) / 6))
-      const top = Math.max(24, controlsBottom + 8 - extra)
-      scene = (tabsTop - top) / 0.72
-      surface = top + scene * 0.59
-      scale = Math.min(scene / 220, width / 490)
-      travel = Math.min(scene * 1.15, width * 0.45 - 176 * scale)
+      scene = (tabsTop - controlsBottom) / 0.8
+      surface = controlsBottom + scene * 0.57
+      scale = Math.min(scene / 245, width / 540)
+      // Shift the whole flight (including the spray origins) to the right
+      // only as far as the nose can still clear the feathered edge.
+      center = width / 2 + Math.min(width * 0.08, Math.max(0, width - 540 * scale) * 0.25)
+      travel = Math.min(scene * 1.15, width * 0.94 - center - 176 * scale)
       const size = Math.max(7, Math.min(11, Math.round(10 * scale)))
       whaleFont = `700 ${size}px ${SEA_MONO}`
       crests = new Float32Array(Math.ceil(width / (size * 0.61)))
