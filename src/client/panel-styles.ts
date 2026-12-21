@@ -899,7 +899,9 @@ button.fleet-session-badge {
   gap: 8px;
 }
 .fleet-quota-popover dd { text-align: end; }
-.fleet-quota-status { display: grid; gap: 2px; }
+.fleet-quota-status { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; }
+.fleet-quota-status p { min-inline-size: 0; }
+.fleet-quota-status small { margin-inline-start: auto; white-space: nowrap; }
 .fleet-quota-status + dl { margin-block-start: 4px; }
 .fleet-quota-popover .fleet-quota-window {
   display: grid;
