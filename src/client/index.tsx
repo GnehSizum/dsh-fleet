@@ -1917,8 +1917,10 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
       </fieldset>)}
     </div>
     <div className="fleet-form-actions">
-      <button className="fleet-primary" type="submit" disabled={saving}>{t('saveDefaults')}</button>
-      {sessionId !== undefined && <button type="button" disabled={saving} onClick={() => { setDraft(draftFromModelOverrides(undefined)); void persist({}) }}>{t('resetModelDefaults')}</button>}
+      <div className="fleet-model-actions">
+        <button className="fleet-primary" type="submit" disabled={saving}>{t('saveDefaults')}</button>
+        {sessionId !== undefined && <button className="fleet-secondary" type="button" disabled={saving} onClick={() => { setDraft(draftFromModelOverrides(undefined)); void persist({}) }}>{t('resetModelDefaults')}</button>}
+      </div>
       <SavedNotice saved={saved} t={t} />
     </div>
     {error && <p className="fleet-error" role="alert">{t('modelDefaultsSaveError')}</p>}

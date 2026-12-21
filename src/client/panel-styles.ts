@@ -1009,22 +1009,49 @@ button.fleet-session-badge {
 .fleet-model-group :is(input, select) { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; }
 .fleet-model-group .fleet-model-note { font-size: .72rem; line-height: 1.35; }
 .fleet-model-defaults .fleet-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.fleet-model-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .fleet-model-defaults-details > summary { cursor: pointer; font-weight: 600; }
 .fleet-model-defaults-details > summary:focus-visible { outline: 2px solid var(--fleet-accent); outline-offset: 2px; }
 .fleet-panel .fleet-model-defaults { margin-block-start: .5rem; }
 @container fleet-panel (width < 46rem) { .fleet-panel .fleet-model-grid { grid-template-columns: minmax(0, 1fr); } }
-.fleet-sidebar-model-defaults { padding: 6px 8px; border: 1px solid var(--fleet-sidebar-line); border-radius: 8px; background: var(--fleet-sidebar-card); font-size: .75rem; }
-.fleet-sidebar-model-defaults > summary { display: flex; align-items: center; min-block-size: 28px; font-weight: 600; cursor: pointer; }
-.fleet-sidebar-model-help { margin: 4px 0 8px; color: var(--fleet-sidebar-muted); font-size: .72rem; }
-.fleet-sidebar-model-defaults .fleet-model-grid { grid-template-columns: minmax(0, 1fr); }
-.fleet-sidebar-model-defaults .fleet-model-group { border-color: var(--fleet-sidebar-line); }
-.fleet-sidebar-model-defaults .fleet-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.fleet-sidebar-model-defaults .fleet-field { display: grid; gap: 4px; min-inline-size: 0; }
+.fleet-sidebar-model-defaults { padding: 10px 12px 12px; border: 1px solid var(--fleet-sidebar-line); border-radius: 12px; background: var(--fleet-sidebar-card); font-size: .75rem; }
+.fleet-sidebar-model-defaults > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-block-size: 30px; margin: 0 0 2px; padding: 4px 6px; border-radius: 8px; font-size: .8125rem; font-weight: 650; cursor: pointer; list-style: none; transition: background-color 140ms ease; }
+.fleet-sidebar-model-defaults > summary::-webkit-details-marker { display: none; }
+.fleet-sidebar-model-defaults > summary:hover { background: var(--fleet-sidebar-fill); }
+.fleet-sidebar-model-defaults > summary::after { content: ''; flex: none; inline-size: 6px; block-size: 6px; border-inline-end: 1.5px solid var(--fleet-sidebar-muted); border-block-end: 1.5px solid var(--fleet-sidebar-muted); transform: rotate(45deg); transition: transform 140ms ease; }
+.fleet-sidebar-model-defaults[open] > summary::after { transform: rotate(-135deg); }
+.fleet-sidebar-model-help { margin: 2px 6px 10px; color: var(--fleet-sidebar-muted); font-size: .72rem; line-height: 1.45; }
+.fleet-sidebar-model-defaults .fleet-model-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.fleet-sidebar-model-defaults .fleet-model-defaults { gap: 10px; }
+.fleet-sidebar-model-defaults .fleet-model-group { padding: 10px 12px 12px; border-color: var(--fleet-sidebar-line); border-radius: 10px; background: var(--fleet-sidebar-card); }
+.fleet-sidebar-model-defaults .fleet-model-group legend { gap: 7px; padding-inline: 6px; font-size: .8125rem; font-weight: 650; line-height: 1.2; }
+.fleet-sidebar-model-defaults .fleet-model-group-logo { inline-size: 17px; block-size: 17px; }
+.fleet-sidebar-model-defaults .fleet-form-actions { display: grid; gap: 10px; padding-block-start: 2px; }
+.fleet-sidebar-model-defaults .fleet-model-actions { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 8px; align-items: stretch; }
+.fleet-sidebar-model-defaults .fleet-model-actions button { inline-size: 100%; min-block-size: 36px; padding: 0 12px; overflow: hidden; border-radius: 9px; font: inherit; font-size: .75rem; font-weight: 650; line-height: 1.25; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease; }
+.fleet-sidebar-model-defaults .fleet-model-actions button:active:not(:disabled) { transform: scale(.985); }
+.fleet-sidebar-model-defaults .fleet-model-actions button:disabled { opacity: .5; cursor: default; }
+.fleet-sidebar-model-defaults .fleet-model-actions .fleet-primary { border: 1px solid transparent; background: var(--fleet-sidebar-accent); color: light-dark(#fff, #151936); box-shadow: 0 1px 2px color-mix(in srgb, var(--fleet-sidebar-accent) 24%, transparent); }
+.fleet-sidebar-model-defaults .fleet-model-actions .fleet-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--fleet-sidebar-accent) 88%, black); }
+.fleet-sidebar-model-defaults .fleet-model-actions .fleet-secondary { border: 1px solid var(--fleet-sidebar-line); background: var(--fleet-sidebar-card); color: var(--fleet-sidebar-text); font-weight: 550; }
+.fleet-sidebar-model-defaults .fleet-model-actions .fleet-secondary:hover:not(:disabled) { border-color: color-mix(in srgb, var(--fleet-sidebar-muted) 35%, var(--fleet-sidebar-line)); background: var(--fleet-sidebar-fill); }
+.fleet-sidebar-model-defaults .fleet-field { display: grid; gap: 6px; min-inline-size: 0; color: var(--fleet-sidebar-muted); font-size: .75rem; }
 .fleet-sidebar-model-defaults .fleet-muted { color: var(--fleet-sidebar-muted); }
-.fleet-sidebar-model-defaults :is(input, select) { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; min-block-size: 28px; padding: 0 6px; border: 1px solid var(--fleet-sidebar-line); border-radius: 6px; background: var(--fleet-sidebar-card); color: inherit; font: inherit; }
-.fleet-sidebar-model-defaults :is(button) { font: inherit; max-inline-size: 100%; }
-.fleet-sidebar-model-defaults .fleet-primary { border-color: transparent; background: var(--fleet-sidebar-accent); color: light-dark(#fff, #151936); }
-.fleet-sidebar-model-defaults .fleet-error { color: var(--fleet-sidebar-danger); }
+.fleet-sidebar-model-defaults .fleet-model-note { margin: 0; padding: 7px 9px; border-radius: 8px; background: color-mix(in srgb, var(--fleet-sidebar-fill) 62%, transparent); font-size: .72rem; line-height: 1.45; }
+.fleet-sidebar-model-defaults .fleet-model-recommended { display: flex; align-items: center; gap: 8px; min-block-size: 28px; padding: 4px 8px; margin: 2px 0 8px; border-radius: 8px; background: color-mix(in srgb, var(--fleet-sidebar-fill) 72%, transparent); color: var(--fleet-sidebar-text); font-size: .75rem; font-weight: 500; cursor: pointer; transition: background-color 140ms ease; }
+.fleet-sidebar-model-defaults .fleet-model-recommended:hover { background: var(--fleet-sidebar-fill); }
+.fleet-sidebar-model-defaults .fleet-model-recommended input[type="checkbox"] { inline-size: 15px; block-size: 15px; flex: none; margin: 0; accent-color: var(--fleet-sidebar-accent); }
+.fleet-sidebar-model-defaults :is(input, select) { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; min-block-size: 34px; padding: 0 10px; border: 1px solid var(--fleet-sidebar-line); border-radius: 8px; background: var(--fleet-sidebar-card); color: var(--fleet-sidebar-text); font: inherit; font-size: .75rem; transition: border-color 140ms ease, box-shadow 140ms ease; }
+.fleet-sidebar-model-defaults input::placeholder { color: var(--fleet-sidebar-muted); opacity: .85; }
+.fleet-sidebar-model-defaults :is(input, select, button, summary):focus-visible { outline: 2px solid var(--fleet-sidebar-accent); outline-offset: 2px; }
+.fleet-sidebar-model-defaults .fleet-model-picker > input { padding-inline-end: 32px; }
+.fleet-sidebar-model-defaults .fleet-model-picker-toggle { inline-size: 32px; border-radius: 0 8px 8px 0; }
+.fleet-sidebar-model-defaults .fleet-saved { display: flex; justify-content: flex-end; min-block-size: 16px; }
+.fleet-sidebar-model-defaults .fleet-saved-visual { display: inline-flex; align-items: center; gap: 4px; color: var(--fleet-sidebar-positive); font-size: .75rem; opacity: 0; transition: opacity 200ms ease-out; }
+.fleet-sidebar-model-defaults .fleet-saved[data-saved="true"] .fleet-saved-visual { opacity: 1; }
+.fleet-sidebar-model-defaults .fleet-saved-visual svg { inline-size: 14px; block-size: 14px; }
+.fleet-sidebar-model-defaults .fleet-error { margin: 0; padding: 6px 8px; border-radius: 8px; background: color-mix(in srgb, var(--fleet-sidebar-danger) 10%, transparent); color: var(--fleet-sidebar-danger); }
+@container (width < 17rem) { .fleet-sidebar-model-defaults .fleet-model-actions { grid-template-columns: minmax(0, 1fr); } }
 
 
 /* Searchable model picker: a portal-positioned listbox with model names. */
