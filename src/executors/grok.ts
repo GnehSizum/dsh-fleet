@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -72,6 +72,8 @@ export class GrokAdapter implements AgentAdapter {
     try {
       await mkdir(root, { recursive: true, mode: 0o700 })
       dir = await mkdtemp(join(root, 'grok-'))
+      const promptFile = join(dir, 'prompt.txt')
+      await writeFile(promptFile, prompt, { mode: 0o600 })
       const args = [
         '--sandbox', mode === 'plan' || spec.sandbox === 'read-only' ? 'read-only' : 'workspace',
         '--permission-mode', 'bypassPermissions', '--disable-web-search', '--no-subagents', '--no-memory',
@@ -80,10 +82,10 @@ export class GrokAdapter implements AgentAdapter {
       if (resumeId) args.push('--resume', resumeId)
       if (model) args.push('--model', model)
       if (effort) args.push('--reasoning-effort', effort)
-      args.push('--json-schema', JSON.stringify(mode === 'plan' ? codexPlanReportSchema : codexReportSchema),
-        '-p', '--output-format', 'json')
+      args.push('--prompt-file', promptFile, '--json-schema', JSON.stringify(mode === 'plan' ? codexPlanReportSchema : codexReportSchema),
+        '--output-format', 'json')
       const env = Object.fromEntries(forwardedEnv.map(key => [key, process.env[key]]))
-      child = runProcess('grok', args, { cwd, signal, timeoutMs, env, input: prompt, captureStopEvidence: false })
+      child = runProcess('grok', args, { cwd, signal, timeoutMs, env, captureStopEvidence: false })
     } catch {
       if (dir) await rm(dir, { recursive: true, force: true })
       return failed(signal.aborted ? stopped(signal.reason) : failure('grok_error', 'Could not start Grok CLI', 'config'))

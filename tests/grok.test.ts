@@ -23,7 +23,7 @@ const fs = process.getBuiltinModule('node:fs')
 const args = process.argv.slice(2)
 const socket = args[args.indexOf('--leader-socket') + 1]
 fs.writeFileSync(socket, '')
-const prompt = fs.readFileSync(0, 'utf8')
+const prompt = fs.readFileSync(args[args.indexOf('--prompt-file') + 1], 'utf8')
 fs.writeFileSync('request.json', JSON.stringify({ args, prompt, socket, extra: process.env.FLEET_PRIVATE_TEST }))
 ${body}`, { mode: 0o700 })
 }
@@ -49,7 +49,7 @@ afterEach(async () => {
   await rm(cwd, { recursive: true, force: true })
 })
 
-it('runs a workspace task over UTF-8 stdin and reports the observed model and session', async () => {
+it('runs a workspace task over a UTF-8 prompt file and reports the observed model and session', async () => {
   await fake(`console.log(JSON.stringify(${JSON.stringify(frame)}))`)
   const handle = await adapter.start({ ...spec, model: 'grok-4.7', effort: 'xhigh' })
   const observed = { ...usage, model: 'grok-4.7-build' }
@@ -61,9 +61,12 @@ it('runs a workspace task over UTF-8 stdin and reports the observed model and se
   const { args, prompt, socket, extra } = await request()
   expect(prompt).toBe(spec.prompt)
   expect(extra).toBeUndefined()
+  const promptFile = args[args.indexOf('--prompt-file') + 1]
+  expect(promptFile).toMatch(/\/grok-[^/]+\/prompt\.txt$/)
   expect(args).toEqual(['--sandbox', 'workspace', '--permission-mode', 'bypassPermissions', '--disable-web-search',
     '--no-subagents', '--no-memory', '--leader-socket', socket, '--cwd', cwd, '--model', 'grok-4.7',
-    '--reasoning-effort', 'xhigh', '--json-schema', JSON.stringify(codexReportSchema), '-p', '--output-format', 'json'])
+    '--reasoning-effort', 'xhigh', '--prompt-file', promptFile, '--json-schema', JSON.stringify(codexReportSchema),
+    '--output-format', 'json'])
   expect(socket).toMatch(/\/grok-[^/]+\/leader\.sock$/)
   expect(existsSync(dirname(socket))).toBe(false)
   await expect((await adapter.resume(spec, handle.externalId)).done).resolves.toMatchObject({ ok: true })
