@@ -35,8 +35,11 @@ export function swimmingWhaleFrames() {
     for (let j = 0; j < whaleRows; j++) {
       for (let i = 0; i < whaleColumns; i++) {
         const k = j * whaleColumns + i
-        const tail = j >= 15 && i >= 45
-        if (j >= 22 || cells[k] < (tail ? 5 : 3)) cells[k] = 0
+        // The flukes rise three rows across these poses. Keep their soft
+        // edges but discard the detached bright droplets under the back.
+        const underBack = j >= 15 && i >= 45
+        const fluke = i >= 66 && i <= 73 && j <= 21 - index / 2
+        if (j >= 22 || cells[k] < 3 || (underBack && (!fluke || cells[k] < 4))) cells[k] = 0
       }
     }
     return cells

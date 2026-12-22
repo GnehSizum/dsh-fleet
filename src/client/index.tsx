@@ -28,7 +28,7 @@ import { useNarrow } from './layout.ts'
 import { AgentLogo, agentLogos } from './agent-logos.tsx'
 import { statusEn, statusLabel, statusZh } from './status.ts'
 import { panelStyles } from './panel-styles.ts'
-import { createSeaMotion, seaApex, seaLayout } from './sea-motion.ts'
+import { breachColumn, createSeaMotion, seaApex, seaLayout, swimBend } from './sea-motion.ts'
 import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from './whale-frames.ts'
 import { executionConfigFields, PlanDetails, ticketModeLabel, ticketReportEn, ticketReportZh } from './ticket-report.tsx'
 
@@ -2040,6 +2040,7 @@ function FleetSeaArt() {
     const ink = new Uint8Array(whaleColumns * whaleRows)
     const nextInk = new Uint8Array(ink.length)
     const poses = swimmingWhaleFrames()
+    const bends = new Float32Array(whaleColumns)
     const motion = createSeaMotion()
     let sampled = -1
     let width = 0
@@ -2077,6 +2078,11 @@ function FleetSeaArt() {
     function paintPose(from: Uint8Array, to: Uint8Array, mix: number, x: number, y: number, step: number, swimmer?: ReturnType<typeof motion.school>) {
       if (swimmer && !swimmer.alpha) return
       const spacing = swimmer ? Math.abs(step) * 1.5 : row
+      if (swimmer) {
+        for (let i = 0; i < whaleColumns; i++) {
+          bends[i] = Math.abs(step) * swimBend(i + 0.5 - whaleColumns / 2, swimmer.stroke, swimmer.pitch)
+        }
+      }
       let lastColor = ''
       // Mirror only the column positions. Every glyph stays upright.
       for (let j = 0; j < whaleRows; j++) {
@@ -2096,10 +2102,8 @@ function FleetSeaArt() {
             lastColor = color
           }
           ctx.globalAlpha = opacity * (swimmer?.alpha ?? 1)
-          const column = i + 0.5 - whaleColumns / 2
-          // Keep the head steady and let the flukes follow the stroke.
-          const bend = swimmer ? swimmer.pitch * column + swimmer.tail * (Math.max(0, column - 6) / 20) ** 2 : 0
-          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], x + column * step, baseline + bend)
+          const dx = swimmer ? i + 0.5 - whaleColumns / 2 : breachColumn(i, layout.foamScale)
+          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], x + dx * step, baseline + (swimmer ? bends[i] : 0))
         }
       }
     }
@@ -2115,7 +2119,9 @@ function FleetSeaArt() {
       ctx.font = fieldFont
       ctx.fillStyle = ocean
       const count = Math.ceil(SEA_SPRAY.length * power * Math.min(1, scene / 185))
-      const spread = Math.min(scene * power, origin, width - origin)
+      // Reserve half a snapped cell and half the largest spray glyph.
+      const margin = layout.inset + cell / 2 + 4
+      const spread = Math.max(0, Math.min(scene * power, origin - margin, width - origin - margin))
       for (let i = 0; i < count; i++) {
         const drop = SEA_SPRAY[i]
         const u = (age - drop.delay) / drop.flight
@@ -2148,13 +2154,13 @@ function FleetSeaArt() {
     }
 
     function paint(t: number) {
-      const { position, mirror, fps } = motion.breach(t)
+      const { position, mirror, fps, offset } = motion.breach(t)
       const stride = cell * mirror
-      const center = width / 2 + 5 * stride
+      const center = width / 2 + offset * layout.range
       // Surface crossings of the rostrum and flukes, in sampled columns.
-      const launch = center + 4 * stride
-      const tail = center + 21 * stride
-      const landing = center - 22 * stride
+      const launch = center + 9.5 * stride
+      const tail = center + 26.5 * stride
+      const landing = center - 16.5 * stride
       const rising = (position - 14) / fps
       const trailing = (position - 50) / fps
       const falling = (position - 62) / fps

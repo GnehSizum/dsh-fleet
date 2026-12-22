@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.tsx'
 import { agentLogos } from '../src/client/agent-logos.tsx'
 import { panelStyles } from '../src/client/panel-styles.ts'
-import { createSeaMotion, seaApex, seaLayout } from '../src/client/sea-motion.ts'
+import { breachColumn, createSeaMotion, seaApex, seaLayout, swimBend } from '../src/client/sea-motion.ts'
 import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
 import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
@@ -58,6 +58,7 @@ it('keeps the swimming poses inside the school bounds without carrying the breac
     expect(Math.min(...columns)).toBeGreaterThanOrEqual(24)
     expect(Math.max(...columns)).toBeLessThan(74)
     expect(ink.every(k => k >= 2 * whaleColumns && k < 22 * whaleColumns)).toBe(true)
+    expect(ink.every(k => k < 15 * whaleColumns || k % whaleColumns < 45 || k % whaleColumns >= 66)).toBe(true)
     // Both the snout and the moving flukes survive the foam filter.
     expect(ink.some(k => k % whaleColumns < 30 && cells[k] >= 5)).toBe(true)
     expect(ink.some(k => k % whaleColumns >= 68 && cells[k] >= 5)).toBe(true)
@@ -80,6 +81,62 @@ it('enlarges the breach within the measured gap and mirrors only between breache
       expect(breach(t - 0.1).position).toBeGreaterThan(110)
       expect(breach(t + 0.1).position).toBeLessThan(8)
     }
+  }
+})
+
+it('holds one random crossing per breach and fits even the outermost foam inside the mask', () => {
+  for (const value of [0, 0.5, 0.999]) {
+    const random = vi.fn(() => value)
+    const { breach } = createSeaMotion(random)
+    random.mockClear()
+    const initial = breach(seaApex)
+    for (let t = 0; t < 108; t += 9) {
+      const { offset } = breach(t)
+      expect(Math.abs(offset)).toBeLessThanOrEqual(1)
+      expect(breach(t + 8.9).offset).toBe(offset)
+      expect(Math.abs(breach(t + 9).offset - offset)).toBeGreaterThan(0.3)
+    }
+    expect(breach(seaApex)).toEqual(initial)
+    expect(random).not.toHaveBeenCalled()
+  }
+  for (const [width, gap] of [[254, 144], [390, 172], [494, 184], [720, 202], [1180, 244]]) {
+    const { cell, inset, range, foamScale } = seaLayout(width, gap)
+    expect(range).toBeGreaterThanOrEqual(0.02 * width)
+    expect(range).toBeLessThanOrEqual(0.22 * width)
+    expect(breachColumn(10, foamScale)).toBe(-32)
+    expect(breachColumn(74, foamScale)).toBe(32)
+    for (const column of [0, 84]) {
+      const edge = Math.abs(breachColumn(column, foamScale)) * cell + cell
+      expect(range + edge + inset).toBeLessThan(width / 2)
+    }
+  }
+})
+
+it('propagates a smooth stroke through the body and keeps the moving flukes above the tabs', () => {
+  const layout = seaLayout(1180, 244)
+  for (const value of [0, 0.999]) {
+    const { school } = createSeaMotion(() => value)
+    const swings: number[] = []
+    let maxChange = 0
+    let clearance = Infinity
+    for (let frame = 0; frame <= 150; frame++) {
+      const { stroke, pitch, depth, pose } = school(frame / 30, 0, layout)
+      const bend = (column: number) => swimBend(column, stroke, pitch)
+      // Subtract pitch and translation by comparing against the chord.
+      const swing = bend(22) + bend(-22) - 2 * bend(0)
+      if (frame) maxChange = Math.max(maxChange, Math.abs(swing - swings[frame - 1]))
+      swings.push(swing)
+      // The last fluke row is 21. Allow another 1.5 cells for glyphs.
+      for (let column = 18.5; column <= 25.5; column++) {
+        const bottom = layout.surface + depth + layout.steps[0] * (9.5 * 1.5 + bend(column) + 1.5)
+        clearance = Math.min(clearance, 244 - bottom)
+      }
+      if (pose > 0.95) expect(bend(22)).toBeLessThan(-12)
+      if (pose < 0.05) expect(bend(22)).toBeGreaterThan(-3)
+    }
+    expect(Math.max(...swings) - Math.min(...swings)).toBeGreaterThan(12)
+    expect(maxChange).toBeLessThan(2)
+    expect(clearance).toBeGreaterThan(0)
   }
 })
 
