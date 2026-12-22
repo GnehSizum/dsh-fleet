@@ -32,6 +32,7 @@
 - **阶段 3（按需 M7）**：先做持久化 Integration Worktree + 人工交付摘要（仅人工合并/推送）；LLM Success Auditor 仅在出现真实跨票语义漏检时启用。
 - **历史与冻结**：M2.5 No-Go/1.5×、M5 `48ebb050…`、M6-Pilot `28c7c66d…` 及历史结果封存不改；M6-Pilot 成本比试点降级为历史可选复现，不再作为默认准入门禁；新真实冒烟按成果/安全验收，usage 仅作观测。
 - 新增真实模型调用、M6-Pilot slot 与宿主 E2E 复验均需另行明确授权。上游 DSH 失败 attempt 遥测独立跟踪，不阻塞成果验收。
+- **工作模式（Default / Orchestrator / Swarm）**　[设计提案](WORK-MODES.md)与[开发计划](WORK-MODES-PLAN.md)待批准，尚未实施。
 
 ## 历史档案
 
