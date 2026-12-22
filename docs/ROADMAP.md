@@ -1,6 +1,8 @@
 # 当前路线
 
-截至 2026-12-21，插件已同步 GitHub 最新主线（v0.29.39）并完成适配：保留 `evidence` 可选配置的旧 Config 序列化与 M5/M6 冻结 hash，`fleet-ops`/评测脚本适配当前 SQLite schema v17；保留本地个人 Google OAuth Agy 桥与 ACP 兼容修复。此前已完成 M6-A、M6-B 离线准备、成本策略 P0/P1、阶段 0 与阶段 1 离线角色闭环；真实 Agy 讨论室与只读 Verifier 直接冒烟已用个人 OAuth 成功完成，完整 Fleet 成果导向 E2E（含团队/返工）仍待宿主授权。团队/Agy/fallback 仍默认关闭；旧 M6-Pilot 成本比试点降级封存；随后进入大型项目体验与按需 M7。各阶段见[精简计划](SIMPLIFICATION-PLAN.md)与[路线](M5-M7-PLAN.md)。
+截至 2026-12-22，[统一沙箱路线](SANDBOX-PLAN.md)已完成 Linux 基础与 S1 离线验证。下一步为 S2 网络与凭据隔离选型，S3 再验证执行证据与验收迁移。
+
+2026-12-21 基线记录，插件已同步 GitHub 最新主线（v0.29.39）并完成适配：保留 `evidence` 可选配置的旧 Config 序列化与 M5/M6 冻结 hash，`fleet-ops`/评测脚本适配当前 SQLite schema v17；保留本地个人 Google OAuth Agy 桥与 ACP 兼容修复。此前已完成 M6-A、M6-B 离线准备、成本策略 P0/P1、阶段 0 与阶段 1 离线角色闭环；真实 Agy 讨论室与只读 Verifier 直接冒烟已用个人 OAuth 成功完成，完整 Fleet 成果导向 E2E（含团队/返工）仍待宿主授权。团队/Agy/fallback 仍默认关闭；旧 M6-Pilot 成本比试点降级封存；随后进入大型项目体验与按需 M7。各阶段见[精简计划](SIMPLIFICATION-PLAN.md)与[路线](M5-M7-PLAN.md)。
 
 | 阶段 | 已交付 |
 | --- | --- |
@@ -15,9 +17,11 @@
 | 成本策略 P1 | 讨论室默认不限 token、缺测继续讨论并放宽时间/输出上限（仍保留轮次/字节/超时/墙钟安全上限与显式正预算模式）；订阅限流/额度错误改为清晰中文提示，HostQuota 默认仅警告不阻断，显式暂停与 10 分钟熔断/不自动切换保持 |
 | 阶段 0 | 截断/二进制证据审阅通过被拒绝（409 `evidence_truncated`，团队生产验收新增 `truncated_evidence` 原因）；讨论室适配器透传代理/locale、允许技术文本中的反引号/花括号、DS 登录凭据隔离与受审版本白名单；Agy bwrap 无模型最小路径探测通过（Agy 仍默认禁用） |
 | 阶段 1-A/B/C（离线完成） | Gate 1 多后端抽象与 `review.backend`（dsh 默认/Codex/Agy/auto）；Codex 只读 Verifier；Agy bwrap 空笼只读 Verifier（个人 Google OAuth 桥、零工具/权限全拒、模型确认）；auto 跨家族路由；Agy bwrap 工作树写笼与静态团队 Agy 双重显式授权（默认仍禁用）；模型身份/隔离审计；讨论室显式 Agy 空笼适配器、`check-agy-cage` 自检；根提示词模板与 E2E 清单；真实 Agy 讨论/只读验收冒烟已通过；M5/M6 hash 不变 |
+| 统一沙箱基础与 S1 | `82ec89a` / `d8c6661` 建立 Linux 原生优先规划、Agy 外笼与 runId 绑定的 v1 启动回执。S1 增加分维度能力匹配、[只读策略报告](OPERATOR.md#沙箱策略报告)与 bwrap 依赖诊断。审批和隔离独立，验收依据不变。 |
 
 ## 下一步
 
+- **沙箱 S2 → S3**　先对比 @vscode/sandbox-runtime 与本地代理，验证网络规则、Agy 认证代理和 Linux ARM64。后续独立持久化执行证据，加入负向回归、macOS Seatbelt 验证及新旧门禁并行比对。依赖与验收条件见[沙箱路线](SANDBOX-PLAN.md)。
 - **阶段 1（离线角色闭环与 Agy 个人 OAuth 桥已完成，完整 Fleet 真实端到端待宿主授权）**：已完成多后端 Gate 1（dsh 默认兼容；Codex 只读；Agy bwrap 空笼只读；auto 跨家族路由）、Agy bwrap 工作树写笼与静态团队 Agy 双重显式授权、模型身份/隔离审计、讨论室 Agy 空笼适配器与 `scripts/check-agy-cage.mjs` 自检、[PRESETS 根会话协调模板](PRESETS.md#根会话协调提示词模板可选)与[阶段 1 真实 E2E 冒烟清单](STAGE1-E2E-SMOKE.md)。Agy 认证改用个人 Google OAuth（先 `agy login`，宿主通过 `secret-tool` 只读查询，仅临时 HOME 注入，不使用 ADC）；真实 Agy 讨论室和只读 Verifier 直接冒烟已通过，完整 Fleet 团队/返工 E2E 仍待宿主显式授权。详见[M5–M7 计划](M5-M7-PLAN.md#下一阶段开发计划2026-12-19-三方复盘)与[Agy bwrap 探测](AGY-BWRAP-PROBE.md)。
 - **阶段 2（大型项目体验）**：`fleet_evidence_file` 分页取证、可配置取证/快照/时间上限与流式实现、node_modules 依赖校验/挂载优化、长命令空闲误杀缓解、团队并发 1–4 可配置（默认仍 2）、轻量多语言反作弊。
 - **阶段 3（按需 M7）**：先做持久化 Integration Worktree + 人工交付摘要（仅人工合并/推送）；LLM Success Auditor 仅在出现真实跨票语义漏检时启用。

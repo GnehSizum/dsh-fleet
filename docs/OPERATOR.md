@@ -41,9 +41,19 @@ Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队
 
 **嵌套编排默认关闸**：Codex 每次启动（含续跑）都要求能力探测确认 `multi_agent` 等特性可禁用，并显式传入 `--disable` 参数关闭所有 `multi_agent*` 特性；探测按 CLI 二进制指纹和配置指纹缓存，探测失败或无法确认时拒绝派工，不静默降级。Antigravity 的 `swarm`、`teamwork`、`workflow`、`subagent` 等嵌套编排工具由 L0 策略直接拒绝；执行期发现违规工具事件或 Codex 内部协作项时，以 `policy_violation` 中止并记录审计与 trace。
 
+### 沙箱策略报告
+
+使用 Fleet 现有回环同源请求头 `x-fleet-request: 1` 访问 `GET /fleet/api/sandbox-policy`。接口只读，不接受策略覆盖，不执行模型命令，不查询登录凭据。无需更改 profile。现有 `codex.sandbox`、`agy.enabled`、`agy.isolation` 继续生效。S1 的分维度要求与 `allowDegraded` 仅供内部规划器使用，生产未开启降级。
+
+- `scope=implement-defaults` 下的 `executors.codex/grok/agy/ds` 展示部署默认的 enforcementLayer、tier、capabilities、degraded、available 和 reason。即使禁用或缺依赖，仍展示所配置的层。规划票及旧工单可能更严格。非 Linux 的原生 CLI 等级为 null。审批和工具裁决不改变等级。各项含义见[能力矩阵](CAPABILITY-MATRIX.md#s1-分维度声明)。
+- 增加 `?ticketId=<工单>&runId=<运行>` 可另取 `launch`。仅接受成对的 ID，缺记录、错绑或无效回执返回 null。旧 v1 缺少的维度保持缺失。该字段只描述这次启动所选的配置，与当前默认计划分开解读。
+- `available` 只反映启用情况、可执行文件查找或 DS 会话控制器，以及所需外笼的预检。遇到 `not_found` 核对宿主 PATH，Agy 外笼核对固定安装位置。遇到 `session_controller_missing` 检查宿主会话服务。实际准入仍须通过原有 guard、路径与认证检查。
+- `bwrap` 单独诊断 Linux x64 外笼。先检查可执行性，读取版本号（格式不识别时为 null），再用空环境、断网、只读挂载和与 Agy 相同的 seccomp 过滤器运行系统 true。每步最多 2 秒。`usernsSeccomp` 为 passed、failed 或 not-run。通过只说明该最小命令成功。
+- `unsupported_platform` 需核对系统与架构。`bwrap_unavailable` 或 `version_probe_failed` 需核对系统 bubblewrap 安装和执行权限。`cage_probe_failed` 需检查用户命名空间限制、宿主安全策略、seccomp、加载器与运行库。接口不输出原始错误或路径，不安装、不提权、不改系统设置。外笼不可用时不回退到工具策略，原生执行器不依赖外笼。
+
 ### 沙箱启动回执
 
-在工单详情的审计列表（最近 100 条）查找 `scheduler / sandbox_launch`，按 `detail.runId` 区分续跑、重试和回退。detail 是 JSON 字符串。v1 示例为
+在工单详情的审计列表（最近 100 条）查找 `scheduler / sandbox_launch`，按 `detail.runId` 区分续跑、重试和回退。detail 是 JSON 字符串。旧版 v1 示例为
 
 ```json
 {
@@ -62,6 +72,7 @@ Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队
 ```
 
 - Linux Codex/Grok 在子进程 spawn 成功后记录 native / cli-args。Agy 在 ACP initialize 响应校验通过后记录 outer-cage / bwrap-args 或 tool-policy / acp-policy。仅有计划、启动失败、初始化失败均不写。启动后任务仍可能失败。
+- S1 的 v1 回执在 capabilities 中增加可选 networkPolicy、credentialPolicy、pathPolicy。审计不做历史回填。
 - `version` 仅保留已有 guard 返回且符合版本格式的 CLI 版本。Grok 当前没有启动版本探测，省略此项。只存白名单字段，不存原始参数、环境、提示词或凭据。`degraded` 仅表示启动等级是否下调。
 - 内部可用 `TicketStore.sandboxReceipt(ticketId, runId)` 按代次和运行标识读取 `IsolationReceipt | undefined`，不受列表条数限制。缺失、旧记录、无效格式或未知 schema 版本均视为无可用声明。沿用详情 audit，未新增默认 API 字段或 trace 事件。
 - 此行只说明启动配置。不能据此认定文件写入受限、Gate 0 通过或团队可生产验收。实测范围与后续条件见[隔离矩阵](CAPABILITY-MATRIX.md#linux-启动策略与证据)。

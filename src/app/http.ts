@@ -9,7 +9,7 @@ import { controlUpdateSchema } from './control.ts'
 import { answerBody, cancelBody, executorKind, inputBody, maxBodyBytes, retryBody, ticketIdSchema, trimmedText } from './requests.ts'
 import type { FleetRuntime } from './runtime.ts'
 
-type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'events' | 'pending' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' |
+type HttpHost = Pick<FleetRuntime, 'status' | 'detail' | 'evidence' | 'events' | 'pending' | 'retryDelivery' | 'cancel' | 'answer' | 'retry' | 'appendInput' | 'recheck' | 'markRead' | 'control' | 'health' | 'sandboxPolicy' |
   'acknowledge' | 'markBatchRead' | 'teams' | 'hostTeams' | 'quota' | 'modelDefaultsView' | 'setModelDefaults' | 'modelOptions'>
 type Endpoint = Pick<WebServer, 'host' | 'port' | 'protocol'>
 const teamCancelBody = z.strictObject({ reason: trimmedText.optional() })
@@ -112,6 +112,15 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           }
           const result = await fleet.hostTeams(id, reason)
           json(res, result.status, result)
+        } else if (req.method === 'GET' && pathname === '/fleet/api/sandbox-policy') {
+          const ticketId = url.searchParams.get('ticketId')
+          const runId = url.searchParams.get('runId')
+          if (url.searchParams.size && (url.searchParams.size !== 2 || !ticketId || !runId ||
+              ticketId.length > 128 || runId.length > 128)) {
+            json(res, 400, { error: 'Expected ticketId and runId together' })
+            return
+          }
+          json(res, 200, await fleet.sandboxPolicy(ticketId && runId ? { ticketId, runId } : undefined))
         } else if (req.method === 'GET' && pathname === '/fleet/api/health') {
           json(res, 200, await fleet.health())
         } else if ((req.method === 'GET' || req.method === 'POST') && pathname === '/fleet/api/quota') {

@@ -63,7 +63,8 @@ function spawnCage(cwd?: string, probe?: string[], provider?: TokenProvider): Ac
   const cage = agyCage(cwd, probe)
   const { args, receipt } = planSandbox({
     fsMode: cwd ? 'workspace-write' : 'read-only', requiredTier: 'os-enforced-fs',
-    gitMetadataPolicy: 'protected', tempDirPolicy: 'private',
+    gitMetadataPolicy: 'protected', tempDirPolicy: 'private', pathPolicy: cwd ? 'worktree' : 'empty',
+    credentialPolicy: probe ? 'none' : 'oauth-copy', ...(probe && { networkPolicy: 'offline' }),
   }, agySandbox, cage)
   const binary = openPrivateFile(join(homedir(), '.local/bin/agy'), true)
   let auth: ReturnType<typeof privateHome> | undefined

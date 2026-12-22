@@ -2,8 +2,9 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { cageArgs, hasAgyCage, spawnCagedAgy, worktreeGuard } from '../src/app/agy-cage.ts'
-import { LinuxBwrapCage } from '../src/app/linux-bwrap.ts'
-import { agySandbox, planCliSandbox, planSandbox, type RuntimeSandboxAdapter } from '../src/app/sandbox.ts'
+import { bwrapPreflight, bwrapProfile, LinuxBwrapCage } from '../src/app/linux-bwrap.ts'
+import { agySandbox, planCliSandbox, planSandbox, sandboxLaunchSchema, type RuntimeSandboxAdapter } from '../src/app/sandbox.ts'
+import { sandboxStatus } from '../src/app/sandbox-status.ts'
 import { tempDir } from './support.ts'
 
 const policy = { fsMode: 'workspace-write', requiredTier: 'os-enforced-fs' } as const
@@ -95,4 +96,107 @@ it('maps native profiles to the exact sandbox flags including resume and auto-re
   expect(planCliSandbox('workspace-write', { runtime: 'codex', mode: 'resume' }).args)
     .toEqual(['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"'])
   expect(planCliSandbox('read-only', { runtime: 'grok' }).args).toEqual(['--sandbox', 'read-only'])
+})
+
+it('requires explicit network, credential and path matches even when tier relaxation is enabled', () => {
+  const outer = { probeCapabilities: () => bwrapProfile('worktree'), buildCageArgs: () => ['caged'] }
+  const requirements = {
+    ...policy, networkPolicy: 'unrestricted', credentialPolicy: 'oauth-copy', pathPolicy: 'worktree',
+  } as const
+  expect(planSandbox(requirements, agySandbox, outer)).toMatchObject({
+    args: ['caged'], receipt: { enforcementLayer: 'outer-cage', degraded: false },
+  })
+  for (const extra of [{ networkPolicy: 'restricted' }, { credentialPolicy: 'proxy' }, { pathPolicy: 'empty' }] as const) {
+    for (const allowDegraded of [false, true]) {
+      const strict = { ...policy, ...extra, allowDegraded }
+      expect(() => planSandbox(strict, agySandbox, outer)).toThrow(/capabilities/)
+      expect(() => planSandbox(strict, native)).toThrow(/capabilities/)
+    }
+  }
+  expect(planSandbox({ ...policy, credentialPolicy: 'runtime-store', allowDegraded: true }, agySandbox)
+    .receipt.degraded).toBe(true)
+  expect(bwrapProfile('probe').capabilities).toMatchObject({ networkPolicy: 'offline', credentialPolicy: 'none' })
+  expect(bwrapProfile('empty').capabilities).toMatchObject({
+    pathPolicy: 'empty', fsMode: 'read-only', networkPolicy: 'unrestricted', credentialPolicy: 'oauth-copy',
+  })
+})
+
+it('reads original v1 without inventing missing dimensions and filters untrusted additions', () => {
+  const receipt = planSandbox(policy, native).receipt
+  const legacy = { schemaVersion: 1, runId: 'run', receipt }
+  expect(sandboxLaunchSchema.parse(legacy)).toEqual(legacy)
+  expect(sandboxLaunchSchema.parse(legacy).receipt.capabilities).not.toHaveProperty('networkPolicy')
+  const current = { ...legacy, receipt: {
+    ...receipt, ...bwrapProfile('worktree'), runtime: 'agy', version: '/private/banner', env: 'private',
+  } }
+  const parsed = sandboxLaunchSchema.parse(current)
+  expect(parsed.receipt.capabilities).toEqual(bwrapProfile('worktree').capabilities)
+  expect(JSON.stringify(parsed)).not.toContain('private/banner')
+  expect(parsed.receipt).not.toHaveProperty('env')
+  const capabilities = { ...receipt.capabilities, credentialPolicy: '/private/secret' }
+  expect(sandboxLaunchSchema.safeParse({ ...legacy, receipt: { ...receipt, capabilities } }).success).toBe(false)
+})
+
+it.runIf(process.platform === 'linux')('keeps approval flags independent of sandbox tier and capability claims', () => {
+  const explicit = planCliSandbox('workspace-write', { runtime: 'codex', mode: 'explicit' })
+  for (const mode of ['auto-review', 'resume'] as const) {
+    const plan = planCliSandbox('workspace-write', { runtime: 'codex', mode })
+    expect(plan.args).not.toEqual(explicit.args)
+    expect(plan.receipt).toEqual(explicit.receipt)
+  }
+  expect(explicit.receipt).toMatchObject({
+    tier: 'os-enforced-fs', degraded: false,
+    capabilities: { networkPolicy: 'unverified', credentialPolicy: 'runtime-store', pathPolicy: 'runtime' },
+  })
+})
+
+it('bounds preflight output to version and diagnostic codes and uses an offline filtered probe', async () => {
+  const run = vi.fn(async (_args: string[], _filter?: Buffer) => 'bubblewrap 0.9.0\n')
+  for (const reason of ['unsupported_platform', 'bwrap_unavailable'] as const) {
+    expect(await bwrapPreflight(() => reason, run)).toMatchObject({ available: false, reason })
+  }
+  expect(run).not.toHaveBeenCalled()
+  const ok = () => undefined
+  expect(await bwrapPreflight(ok, run)).toEqual({ available: true, version: '0.9.0', usernsSeccomp: 'passed' })
+  expect(run.mock.calls[0][0]).toEqual(['--version'])
+  const [args, filter] = run.mock.calls[1]
+  expect(args).toEqual(expect.arrayContaining(['--unshare-all', '--unshare-user', '--seccomp', '/true']))
+  expect(args).not.toContain('--share-net')
+  expect(filter?.length).toBeGreaterThan(0)
+  run.mockRejectedValueOnce(Error('/private/path'))
+  expect(await bwrapPreflight(ok, run)).toEqual({
+    available: false, reason: 'version_probe_failed', version: null, usernsSeccomp: 'not-run',
+  })
+  run.mockResolvedValueOnce('bubblewrap 0.9.0 /private/path').mockRejectedValueOnce(Error('/private/path'))
+  expect(await bwrapPreflight(ok, run)).toEqual({
+    available: false, reason: 'cage_probe_failed', version: null, usernsSeccomp: 'failed',
+  })
+})
+
+it('reports disabled, tool-only and unavailable caged plans without leaking paths or downgrading', async () => {
+  const settings = { codex: 'read-only', agyEnabled: false, agyCaged: false, sessionController: false } as const
+  const missing = () => bwrapPreflight(() => 'bwrap_unavailable')
+  vi.stubEnv('PATH', '/private/missing')
+  vi.stubEnv('HOME', '/private/home')
+  try {
+    const defaults = await sandboxStatus(settings, missing)
+    expect(defaults.executors).toMatchObject({
+      codex: { available: false, capabilities: { fsMode: 'read-only', networkPolicy: 'unverified' } },
+      grok: { enforcementLayer: 'native', capabilities: { fsMode: 'workspace-write' } },
+      agy: { available: false, reason: 'disabled' },
+      ds: { tier: 'tool-policy', reason: 'session_controller_missing' },
+    })
+    const enabled = { ...settings, agyEnabled: true, sessionController: true }
+    const tool = await sandboxStatus(enabled, missing)
+    expect(tool.executors.agy).toMatchObject({ tier: 'tool-policy', reason: 'not_found', degraded: false })
+    expect(tool.executors.ds.available).toBe(true)
+    const caged = await sandboxStatus({ ...enabled, agyCaged: true }, missing)
+    expect(caged.executors.agy).toMatchObject({
+      available: false, reason: 'bwrap_unavailable', enforcementLayer: 'outer-cage', degraded: false,
+      capabilities: bwrapProfile('worktree').capabilities,
+    })
+    expect(JSON.stringify([defaults, tool, caged])).not.toContain('/private/')
+  } finally {
+    vi.unstubAllEnvs()
+  }
 })

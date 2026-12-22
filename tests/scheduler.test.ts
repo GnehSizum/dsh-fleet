@@ -108,7 +108,10 @@ else if (args[0] === 'exec') {
       const { currentRunId: runId, generation } = store.getTicket(target.id)!
       const receipt = {
         runtime: kind, enforcementLayer: 'native', tier: 'os-enforced-fs', evidence: 'cli-args', degraded: false,
-        capabilities: { fsMode: 'workspace-write', gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime' },
+        capabilities: {
+          fsMode: 'workspace-write', gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime',
+          networkPolicy: 'unverified', credentialPolicy: 'runtime-store', pathPolicy: 'runtime',
+        },
         ...(kind === 'codex' && { version: 'codex-cli 0.179.0' }),
       }
       const rows = store.listAudit(target.id, 100).filter(row => row.action === 'sandbox_launch')

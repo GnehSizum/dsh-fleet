@@ -33,6 +33,7 @@ import type { HostQuota } from './quota.ts'
 import { redact } from './redact.ts'
 import type { AnswerRequest, AppendInputRequest, RetryRequest } from './requests.ts'
 import { Scheduler, type AdapterDefaults } from './scheduler.ts'
+import { sandboxStatus } from './sandbox-status.ts'
 import { service } from './service.ts'
 import { attachTools, isFleetRoot, type Delegation } from './tools.ts'
 import { TraceStore, type TraceEntry } from './trace.ts'
@@ -86,6 +87,7 @@ export class FleetRuntime {
   private readonly restrictedVerifiers = new WeakSet<Agent>()
   private readonly worktrees: WorktreeManager
   private readonly agyEnabled: boolean
+  private readonly agyCaged: boolean
   private readonly scheduler: Scheduler
   private readonly traces: TraceStore
   private readonly dsHost: DshHost
@@ -151,10 +153,10 @@ export class FleetRuntime {
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.agyEnabled = agy.enabled === true
+    this.agyCaged = agy.isolation === 'bwrap'
     if (this.agyEnabled) {
-      const caged = agy.isolation === 'bwrap'
-      const guard = caged ? worktreeGuard() : new AgyCapabilityGuard()
-      adapters.set('agy', new AgyAdapter(this.store, caged ? spawnWorktreeAgy : undefined, judge, guard))
+      const guard = this.agyCaged ? worktreeGuard() : new AgyCapabilityGuard()
+      adapters.set('agy', new AgyAdapter(this.store, this.agyCaged ? spawnWorktreeAgy : undefined, judge, guard))
     }
     this.scheduler = new Scheduler(this.store, adapters, {
       maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency, deferRecovery: config.team?.enabled,
@@ -660,6 +662,14 @@ export class FleetRuntime {
 
   control(...args: Parameters<RuntimeOperations['control']>) { return this.operations.control(...args) }
   health() { return this.operations.health() }
+
+  async sandboxPolicy(run?: { ticketId: string; runId: string }) {
+    const defaults = await sandboxStatus({
+      codex: this.scheduler.writeScope('codex'), agyEnabled: this.agyEnabled, agyCaged: this.agyCaged,
+      sessionController: !!service(this.ctx, 'sessionController'),
+    })
+    return { ...defaults, ...(run && { launch: this.store.sandboxReceipt(run.ticketId, run.runId) ?? null }) }
+  }
   startTeam(...args: Parameters<RuntimeOperations['startTeam']>) { return this.operations.startTeam(...args) }
   wait(...args: Parameters<RuntimeOperations['wait']>) { return this.operations.wait(...args) }
   hostTeams(...args: Parameters<RuntimeOperations['hostTeams']>) { return this.operations.hostTeams(...args) }

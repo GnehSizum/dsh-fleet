@@ -45,6 +45,7 @@ function fixture(server = endpoint) {
     acknowledge: vi.fn<FleetRuntime['acknowledge']>(),
     markBatchRead: vi.fn<FleetRuntime['markBatchRead']>(),
     control: vi.fn<Parameters<typeof fleetRoute>[1]['control']>(() => controlView),
+    sandboxPolicy: vi.fn<FleetRuntime['sandboxPolicy']>(),
     health: vi.fn<Parameters<typeof fleetRoute>[1]['health']>(),
     quota: vi.fn<Parameters<typeof fleetRoute>[1]['quota']>() as unknown as FleetRuntime['quota'],
     modelDefaultsView: vi.fn<FleetRuntime['modelDefaultsView']>() as unknown as FleetRuntime['modelDefaultsView'],
@@ -101,6 +102,57 @@ it('returns safe 500 responses with the decoded ticket ID when available', async
   const payload = { error: 'Fleet operation failed', code: 'internal_error' }
   expect(await call(`${prefix}/ticket%20one`)).toEqual({ status: 500, payload: { ...payload, ticketId: 'ticket one' } })
   expect(await call(healthPath)).toEqual({ status: 500, payload: { ...payload, ticketId: null } })
+})
+
+it('exposes sandbox defaults and an optional run-bound declaration only to same-origin readers', async () => {
+  const { fleet, call } = fixture()
+  const path = '/fleet/api/sandbox-policy'
+  expect((await call(path, { headers: { host: headers.host } })).status).toBe(403)
+  expect((await call(path, { method: 'POST' })).status).toBe(404)
+  for (const query of ['ticketId=a', 'runId=r', 'ticketId=a&runId=r&runId=s', 'allowDegraded=true']) {
+    expect((await call(path + '?' + query)).status).toBe(400)
+  }
+  expect(fleet.sandboxPolicy).not.toHaveBeenCalled()
+
+  const stateDir = await tempDir('sandbox-api')
+  let stop: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { stop = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, codex: { sandbox: 'read-only', autoReview: false } }))
+    runtime.mount()
+    runtime.control({ paused: true })
+    fleet.sandboxPolicy.mockImplementation(runtime.sandboxPolicy.bind(runtime))
+    const result = await call(path)
+    expect(result).toMatchObject({ status: 200, payload: {
+      scope: 'implement-defaults', executors: {
+        codex: { capabilities: { fsMode: 'read-only' } }, agy: { reason: 'disabled' },
+      },
+    } })
+    expect(result.payload).not.toHaveProperty('launch')
+    const ticket = store.createTicket({ id: 'a', title: 'Test', brief: 'Test', kind: 'codex',
+      repo: stateDir, cwd: stateDir, branch: 'a' })
+    const runId = store.beginRun(ticket, 'host')!
+    const receipt = {
+      runtime: 'codex', enforcementLayer: 'native', tier: 'os-enforced-fs', degraded: false, evidence: 'cli-args',
+      capabilities: { fsMode: 'workspace-write', gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime' },
+    }
+    store.appendAudit('a', 'scheduler', 'sandbox_launch', JSON.stringify({
+      schemaVersion: 1, runId, receipt: { ...receipt, env: stateDir, version: 'private banner' },
+    }))
+    const actual = await call(path + '?ticketId=a&runId=' + runId)
+    expect(actual.payload.launch).toEqual(receipt)
+    expect(JSON.stringify(actual.payload)).not.toContain(stateDir)
+    expect((await call(path + '?ticketId=b&runId=' + runId)).payload.launch).toBeNull()
+  } finally {
+    store.close()
+    await stop?.()
+    await rm(stateDir, { recursive: true, force: true })
+  }
 })
 
 it('serves degraded health only to authorized GET requests without waiting on health from the ticket list', async () => {

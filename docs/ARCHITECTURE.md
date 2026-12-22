@@ -12,9 +12,15 @@
 - [Scheduler](../src/app/scheduler.ts) 负责队列、并发和取消。[执行与结算](../src/app/scheduler-execution.ts)在同一任务上处理重试及显式启用的交接，等待重新准入时保留路径租约。
 - [TicketStore](../src/store/db.ts) 通过[运行与租约](../src/store/runs.ts)及[记录与事务](../src/store/records.ts)操作同一账本。[成本汇总](../src/store/cost.ts)保留两种预算口径。单票按步骤优先使用已报总数，团队逐次取总数与已知分项之和的较大值，并计入验收、通知等用量。缺测与实测零值分开记录。
 
+## 沙箱策略与可观测性
+
+[统一沙箱 S1](SANDBOX-PLAN.md)把审批与隔离分开。工具策略、Judge、CLI approval 和 autoReview 控制动作审批，均不改变沙箱等级。[规划器](../src/app/sandbox.ts)优先采用满足要求的原生配置。Linux Codex/Grok 使用原生 CLI，Agy 按部署选择 ACP 工具策略或 bwrap，DS 留在宿主工具策略层。外笼失效时拒绝该启动。
+
+[只读报告](OPERATOR.md#沙箱策略报告)复用启动能力声明，独立检查依赖。调度器按 runId 保存 `sandbox_launch` v1，取证快照在截取最近 20 条前排除该事件。默认计划、预检和启动回执均不能替代 Gate 0 或团队隔离证据。
+
 ## 验收与恢复
 
-实现报告进入 ready 后，Gate 0 在宿主控制的隔离环境运行检查，Gate 1 对绑定到当前代次的证据作独立审查。变更证据后须重新取证。详见[验证契约](VERIFIER.md)。团队报告的 `production` 是对已记录工程证据的只读三态判定（accepted/rejected/unproven），调度 `succeeded` 不等于生产验收；`metering` 是独立的只读观测字段，用量缺测不阻断质量验收。顶层证据 `truncated:true`（补丁截断/二进制差异）不能通过审阅，手动/自动 passed 均返回 409 `evidence_truncated`；团队生产验收另核对 `truncated_evidence`。静态团队预算支持显式 `null` 表示该层不设 token 上限，正整数上限继续有效；冻结租约诊断、审计解冻和终态 worktree GC 通过 `fleet-ops` 完成，见[运维手册](OPERATOR.md#运维工具与计量口径m6-a)。自动 Gate 1 默认仍使用 DSH 子会话，`review.backend` 可选 Codex 只读、Agy bwrap 空笼只读或按 builder 家族自动路由；所有外部后端复用同一证据绑定、截断拒绝、反作弊、跨家族与 fail-closed 边界，模型身份/隔离审计记录在既有审计与报告中。Agy 仍默认禁用，仅显式开启并配置 `isolation: bwrap` 后可用于单票/经宿主审批的静态团队；只读/写笼使用宿主 `secret-tool` 读取的个人 Google OAuth 临时凭据桥（需先 `agy login`，不挂载宿主 keyring/DBus/仓库；不使用 ADC）；写笼仅暴露当前 worktree，无共享 Git，生产验收缺隔离审计时标 `agy_isolation_unproven`。个人 OAuth 直接冒烟已通过，完整 Fleet 成果 E2E 仍待宿主单独授权。结果回传失败由补发队列处理，排查时先核对账本、trace 与会话归属，见[运维手册](OPERATOR.md#结果回传与补发队列)。
+实现报告进入 ready 后，Gate 0 在宿主控制的隔离环境运行检查，Gate 1 对绑定到当前代次的证据作独立审查。变更证据后须重新取证。详见[验证契约](VERIFIER.md)。团队报告的 `production` 是对已记录工程证据的只读三态判定（accepted/rejected/unproven），调度 `succeeded` 不等于生产验收；`metering` 是独立的只读观测字段，用量缺测不阻断质量验收。顶层证据 `truncated:true`（补丁截断/二进制差异）不能通过审阅，手动/自动 passed 均返回 409 `evidence_truncated`；团队生产验收另核对 `truncated_evidence`。静态团队预算支持显式 `null` 表示该层不设 token 上限，正整数上限继续有效；冻结租约诊断、审计解冻和终态 worktree GC 通过 `fleet-ops` 完成，见[运维手册](OPERATOR.md#运维工具与计量口径m6-a)。自动 Gate 1 默认仍使用 DSH 子会话，`review.backend` 可选 Codex 只读、Agy bwrap 空笼只读或按 builder 家族自动路由；所有外部后端复用同一证据绑定、截断拒绝、反作弊、跨家族与 fail-closed 边界，模型身份/隔离审计记录在既有审计与报告中。Agy 仍默认禁用，显式开启后单票可用工具策略，静态团队还要求 `isolation: bwrap` 与宿主审批；只读/写笼使用宿主 `secret-tool` 读取的个人 Google OAuth 临时凭据桥（需先 `agy login`，不挂载宿主 keyring/DBus/仓库；不使用 ADC）；写笼仅暴露当前 worktree，无共享 Git，生产验收缺隔离审计时标 `agy_isolation_unproven`。个人 OAuth 直接冒烟已通过，完整 Fleet 成果 E2E 仍待宿主单独授权。结果回传失败由补发队列处理，排查时先核对账本、trace 与会话归属，见[运维手册](OPERATOR.md#结果回传与补发队列)。
 
 ## 决策和扩展边界
 

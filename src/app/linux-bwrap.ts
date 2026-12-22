@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { accessSync, closeSync, constants, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Writable } from 'node:stream'
@@ -6,13 +6,48 @@ import type { OuterCageProvider } from './sandbox.ts'
 
 const bwrap = '/usr/bin/bwrap'
 
-export function hasLinuxBwrap() {
-  if (process.platform !== 'linux' || process.arch !== 'x64') return false
+function bwrapIssue() {
+  if (process.platform !== 'linux' || process.arch !== 'x64') return 'unsupported_platform'
   try {
     accessSync(bwrap, constants.X_OK)
-    return true
   } catch {
-    return false
+    return 'bwrap_unavailable'
+  }
+}
+
+export function hasLinuxBwrap() {
+  return !bwrapIssue()
+}
+
+// Exercise user namespaces and the same seccomp program with no agent, HOME,
+// worktree, inherited environment or network. Never return stderr or raw banners.
+function runProbe(args: string[], filter?: Buffer) {
+  return new Promise<string>((resolve, reject) => {
+    const child = execFile(bwrap, args, {
+      cwd: '/', env: {}, timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 4096,
+    }, (error, stdout) => error ? reject(error) : resolve(stdout))
+    child.stdin?.on('error', reject).end(filter)
+  })
+}
+
+export async function bwrapPreflight(check = bwrapIssue, run = runProbe) {
+  const issue = check()
+  if (issue) return { available: false, reason: issue, version: null, usernsSeccomp: 'not-run' } as const
+  let version: string | null = null
+  try {
+    const banner = await run(['--version'])
+    version = /^bubblewrap (\d{1,4}\.\d{1,4}\.\d{1,4})$/.exec(banner.trim())?.[1] ?? null
+  } catch {
+    return { available: false, reason: 'version_probe_failed', version, usernsSeccomp: 'not-run' } as const
+  }
+  try {
+    const libs = ['/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6']
+    await run(['--die-with-parent', '--unshare-all', '--unshare-user', '--cap-drop', 'ALL',
+      ...libs.flatMap(path => ['--ro-bind', path, path]), '--ro-bind', '/usr/bin/true', '/true',
+      '--remount-ro', '/', '--seccomp', '0', '--', '/true'], socketFilter())
+    return { available: true, version, usernsSeccomp: 'passed' } as const
+  } catch {
+    return { available: false, reason: 'cage_probe_failed', version, usernsSeccomp: 'failed' } as const
   }
 }
 
@@ -75,19 +110,26 @@ interface CageLayout {
   probe: boolean
 }
 
+export function bwrapProfile(layout: 'worktree' | 'empty' | 'probe') {
+  return {
+    tier: 'os-enforced-fs', enforcementLayer: 'outer-cage', evidence: 'bwrap-args',
+    capabilities: {
+      fsMode: layout === 'worktree' ? 'workspace-write' : 'read-only',
+      gitMetadataPolicy: 'protected', tempDirPolicy: 'private',
+      pathPolicy: layout === 'worktree' ? 'worktree' : 'empty',
+      networkPolicy: layout === 'probe' ? 'offline' : 'unrestricted',
+      credentialPolicy: layout === 'probe' ? 'none' : 'oauth-copy',
+    },
+  } as const
+}
+
 export class LinuxBwrapCage implements OuterCageProvider {
   constructor(private readonly layout: CageLayout) {}
 
   probeCapabilities() {
     if (!hasLinuxBwrap()) return undefined
     if (this.layout.worktree !== undefined) checkWorktree(this.layout.worktree)
-    return {
-      tier: 'os-enforced-fs', enforcementLayer: 'outer-cage', evidence: 'bwrap-args',
-      capabilities: {
-        fsMode: this.layout.worktree ? 'workspace-write' : 'read-only',
-        gitMetadataPolicy: 'protected', tempDirPolicy: 'private',
-      },
-    } as const
+    return bwrapProfile(this.layout.worktree ? 'worktree' : this.layout.probe ? 'probe' : 'empty')
   }
 
   buildCageArgs() {

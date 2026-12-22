@@ -18,7 +18,7 @@
 
 ## Linux 启动策略与证据
 
-`src/app/sandbox.ts` 的 `planSandbox` 只为本次启动选择参数。先匹配文件系统模式、Git 元数据和临时目录要求，再按 `host < tool-policy < os-enforced-fs` 检查等级。原生能力足够时不探测外笼。能力不足且提供了适用的外笼时才尝试外笼。无匹配项即拒绝，只有显式 `allowDegraded` 才允许降低等级并标记 `degraded`，不能放宽其他要求。生产调用均未开启降级。
+`src/app/sandbox.ts` 的 `planSandbox` 只为本次启动选择参数。先匹配文件系统模式、网络、凭据、项目路径、Git 元数据和临时目录要求，再按 `host < tool-policy < os-enforced-fs` 检查等级。原生能力足够时不探测外笼。能力不足且提供了适用的外笼时才尝试外笼。无匹配项即拒绝，只有显式 `allowDegraded` 才允许降低等级并标记 `degraded`，不能放宽其他要求。生产调用均未开启降级。
 
 | 路径 | Linux 计划 | 能力依据和边界 |
 | --- | --- | --- |
@@ -26,6 +26,20 @@
 | Grok 1.0.116 | native，os-enforced-fs | 本机帮助有 `--sandbox <PROFILE>`。[官方说明](https://docs.grok.com/build/features/sandbox) 列出 Linux Landlock 和 macOS Seatbelt。workspace 允许写 cwd、临时区和 Grok 状态，read-only 仍允许后两处。strict 允许写 cwd，Fleet 不选它。未实测具体后端、网络限制或 macOS 行为。 |
 | Agy 1.6.1 单票未指定隔离或指定 tool-policy | tool-policy | 保留 ACP 工具裁决，不声明 OS 文件保护。 |
 | Agy bwrap 工单及空目录验收 | outer-cage，os-enforced-fs | Linux x64，使用 /usr/bin/bwrap。本机版本 0.9.0。工单挂载唯一可写项目树，空笼无项目挂载。探针不共享网络、不挂载凭据。缺少 bwrap、userns 被禁或笼内 ACP 探测失败时拒绝对应执行，不转为裸跑。 |
+
+### S1 分维度声明
+
+[策略报告](OPERATOR.md#沙箱策略报告)以 implement 工单为默认视角。表中路径只描述项目挂载或约束来源，临时区与运行时状态单列。网络列描述 IP 目的地限制。
+
+| 执行路径 | networkPolicy | credentialPolicy | pathPolicy | gitMetadataPolicy / tempDirPolicy |
+| --- | --- | --- | --- | --- |
+| Codex / Grok | unverified | runtime-store | runtime | unverified / runtime |
+| Agy ACP 工具策略、DS 宿主工具策略 | unverified | runtime-store | tool-policy | unverified / runtime |
+| Agy bwrap 工单 | unrestricted | oauth-copy | worktree | protected / private |
+| Agy bwrap 空笼审阅 | unrestricted | oauth-copy | empty | protected / private |
+| Agy bwrap 无凭据探针 | offline | none | empty | protected / private |
+
+`runtime-store` 表示认证由执行器或宿主管理，不承诺进程看不到秘密。`oauth-copy` 是进程可读的个人令牌副本，不保证短期有效。`unverified` 不满足限制性要求。`worktree` 不按 ownedPaths 逐文件授权。空笼没有项目挂载。域名过滤、凭据代理和独立执行证据见[后续路线](SANDBOX-PLAN.md)。
 
 ### 本机离线核查（2026-12-22）
 

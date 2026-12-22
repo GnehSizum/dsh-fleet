@@ -5,11 +5,16 @@ const rank = { host: 0, 'tool-policy': 1, 'os-enforced-fs': 2 } as const
 type Tier = keyof typeof rank
 type Runtime = 'codex' | 'grok' | 'agy'
 
+// Approval, autoReview and tool policy govern decisions, never the isolation tier.
+// Optional requirements are exact matches. Unknown capabilities cannot satisfy them.
 export interface SandboxPolicy {
   fsMode: WriteScope
   requiredTier: Tier
   gitMetadataPolicy?: 'protected'
   tempDirPolicy?: 'private'
+  networkPolicy?: 'restricted' | 'offline' | 'unrestricted'
+  credentialPolicy?: 'runtime-store' | 'oauth-copy' | 'proxy' | 'none'
+  pathPolicy?: 'worktree' | 'empty'
   allowDegraded?: boolean
 }
 
@@ -22,6 +27,10 @@ const launchReceipt = z.object({
     fsMode: z.enum(['read-only', 'workspace-write']),
     gitMetadataPolicy: z.enum(['protected', 'unverified']),
     tempDirPolicy: z.enum(['private', 'runtime']),
+    // Legacy v1 records omit these dimensions. Do not infer them from today's defaults.
+    networkPolicy: z.enum(['unverified', 'unrestricted', 'restricted', 'offline']).optional(),
+    credentialPolicy: z.enum(['runtime-store', 'oauth-copy', 'proxy', 'none']).optional(),
+    pathPolicy: z.enum(['runtime', 'tool-policy', 'worktree', 'empty']).optional(),
   }),
   degraded: z.boolean(),
   evidence: z.enum(['cli-args', 'acp-policy', 'bwrap-args']),
@@ -51,10 +60,13 @@ export interface OuterCageProvider {
 
 export function planSandbox(policy: SandboxPolicy, adapter: RuntimeSandboxAdapter, outer?: OuterCageProvider) {
   // Only tier may be relaxed. Never substitute a writable launch for read-only.
-  function fits({ capabilities: caps }: Offer) {
-    return caps.fsMode === policy.fsMode &&
-      (!policy.gitMetadataPolicy || caps.gitMetadataPolicy === policy.gitMetadataPolicy) &&
-      (!policy.tempDirPolicy || caps.tempDirPolicy === policy.tempDirPolicy)
+  function fits({ tier, capabilities: caps }: Offer) {
+    return Object.hasOwn(rank, policy.requiredTier) && Object.hasOwn(rank, tier) && caps.fsMode === policy.fsMode &&
+      (policy.gitMetadataPolicy === undefined || caps.gitMetadataPolicy === policy.gitMetadataPolicy) &&
+      (policy.tempDirPolicy === undefined || caps.tempDirPolicy === policy.tempDirPolicy) &&
+      (policy.networkPolicy === undefined || caps.networkPolicy === policy.networkPolicy) &&
+      (policy.credentialPolicy === undefined || caps.credentialPolicy === policy.credentialPolicy) &&
+      (policy.pathPolicy === undefined || caps.pathPolicy === policy.pathPolicy)
   }
   const native = adapter.probeNativeCapabilities()
   let selected = fits(native) ? native : undefined
@@ -68,7 +80,7 @@ export function planSandbox(policy: SandboxPolicy, adapter: RuntimeSandboxAdapte
   }
   if (!selected) throw Error('Sandbox capabilities unavailable')
   const degraded = rank[selected.tier] < rank[policy.requiredTier]
-  if (degraded && !policy.allowDegraded) throw Error('Insufficient sandbox tier')
+  if (degraded && policy.allowDegraded !== true) throw Error('Insufficient sandbox tier')
   const receipt: IsolationReceipt = { runtime: adapter.runtime, ...selected, degraded }
   return { args: build(), receipt }
 }
@@ -77,7 +89,10 @@ export const agySandbox: RuntimeSandboxAdapter = {
   runtime: 'agy',
   probeNativeCapabilities: () => ({
     tier: 'tool-policy', enforcementLayer: 'tool-policy', evidence: 'acp-policy',
-    capabilities: { fsMode: 'workspace-write', gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime' },
+    capabilities: {
+      fsMode: 'workspace-write', gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime',
+      networkPolicy: 'unverified', credentialPolicy: 'runtime-store', pathPolicy: 'tool-policy',
+    },
   }),
   buildNativeSpawnSpec: () => ['acp'],
 }
@@ -89,12 +104,21 @@ type CliLaunch = { runtime: 'grok' } | {
 }
 
 // Native capabilities describe the requested CLI profile, not an OS attestation.
+export function cliProfile(fsMode: WriteScope) {
+  return {
+    tier: 'os-enforced-fs', enforcementLayer: 'native', evidence: 'cli-args',
+    capabilities: {
+      fsMode, gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime',
+      networkPolicy: 'unverified', credentialPolicy: 'runtime-store', pathPolicy: 'runtime',
+    },
+  } as const
+}
+
 export function planCliSandbox(fsMode: WriteScope, launch: CliLaunch) {
   const adapter: RuntimeSandboxAdapter = {
     runtime: launch.runtime,
     probeNativeCapabilities: () => ({
-      tier: 'os-enforced-fs', enforcementLayer: 'native', evidence: 'cli-args',
-      capabilities: { fsMode, gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime' },
+      ...cliProfile(fsMode),
       ...(launch.runtime === 'codex' && launch.version && { version: launch.version }),
     }),
     buildNativeSpawnSpec() {
