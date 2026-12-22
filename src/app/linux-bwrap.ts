@@ -153,9 +153,11 @@ export class LinuxBwrapCage implements OuterCageProvider {
   }
 
   spawn(args: string[], binary: number, home: number | undefined, env: NodeJS.ProcessEnv,
-    onError: (cause: Error) => void) {
+    onError: (cause: Error) => void, probeChannel?: 'pipe') {
     const { worktree, probe } = this.layout
-    if (probe !== (home === undefined) || (probe && worktree)) throw Error('Invalid cage descriptors')
+    if (probe !== (home === undefined) || (probe && worktree) || (probeChannel && !probe)) {
+      throw Error('Invalid cage descriptors')
+    }
     const files: number[] = []
     try {
       if (worktree) {
@@ -163,8 +165,10 @@ export class LinuxBwrapCage implements OuterCageProvider {
         files.push(openSync(join(worktree, '.git'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK))
       }
       const pinned = home === undefined ? [binary] : [binary, home, ...files]
+      // Only the isolated experiment uses fd 5 as a connected pipe. Never replace HOME.
       const child = spawn(bwrap, args, {
-        cwd: '/', detached: true, stdio: ['pipe', 'pipe', probe ? 'pipe' : 'ignore', 'pipe', ...pinned],
+        cwd: '/', detached: true,
+        stdio: ['pipe', 'pipe', probe ? 'pipe' : 'ignore', 'pipe', ...pinned, ...(probeChannel ? ['pipe' as const] : [])],
         env,
       })
       const filter = child.stdio[3] as Writable
