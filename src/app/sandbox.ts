@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import type { WriteScope } from '../executors/adapter.ts'
 
 const rank = { host: 0, 'tool-policy': 1, 'os-enforced-fs': 2 } as const
@@ -12,22 +13,28 @@ export interface SandboxPolicy {
   allowDegraded?: boolean
 }
 
-export interface SandboxCapabilities {
-  fsMode: WriteScope
-  gitMetadataPolicy: 'protected' | 'unverified'
-  tempDirPolicy: 'private' | 'runtime'
-}
+// Only persist known fields. A guard's --version output is an untrusted CLI banner.
+const launchReceipt = z.object({
+  runtime: z.enum(['codex', 'grok', 'agy']),
+  enforcementLayer: z.enum(['native', 'outer-cage', 'tool-policy', 'host']),
+  tier: z.enum(['host', 'tool-policy', 'os-enforced-fs']),
+  capabilities: z.object({
+    fsMode: z.enum(['read-only', 'workspace-write']),
+    gitMetadataPolicy: z.enum(['protected', 'unverified']),
+    tempDirPolicy: z.enum(['private', 'runtime']),
+  }),
+  degraded: z.boolean(),
+  evidence: z.enum(['cli-args', 'acp-policy', 'bwrap-args']),
+  version: z.string().max(64).regex(/^(?:(?:codex-cli|agy|grok) )?v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.?\d+)?$/).optional().catch(undefined),
+})
 
 // A launch decision, never proof that a child started or the kernel enforced it.
-export interface IsolationReceipt {
-  runtime: Runtime
-  enforcementLayer: 'native' | 'outer-cage' | 'tool-policy' | 'host'
-  tier: Tier
-  capabilities: SandboxCapabilities
-  degraded: boolean
-  evidence: 'cli-args' | 'acp-policy' | 'bwrap-args'
-  version?: string
-}
+export type IsolationReceipt = z.output<typeof launchReceipt>
+export type SandboxCapabilities = IsolationReceipt['capabilities']
+
+export const sandboxLaunchSchema = z.object({
+  schemaVersion: z.literal(1), runId: z.string().min(1), receipt: launchReceipt,
+})
 
 type Offer = Omit<IsolationReceipt, 'runtime' | 'degraded'>
 

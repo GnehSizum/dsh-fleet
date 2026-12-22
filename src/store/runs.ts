@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { supportsReadOnly } from '../contracts.ts'
 import type { DsTurn, ProbeDetails, RunProbe } from '../executors/adapter.ts'
 import { renderContext } from '../app/context.ts'
+import { sandboxLaunchSchema, type IsolationReceipt } from '../app/sandbox.ts'
 import { redact, redactedJson } from '../app/redact.ts'
 import type { ExecutionConfig } from '../app/model-settings.ts'
 import type { PromptMetadata } from '../app/prompt.ts'
@@ -50,6 +51,29 @@ export abstract class RunStore extends TicketRecords {
     if (ticket.currentRunId) return this.getRun(ticket.currentRunId)
     const run = this.db.prepare('SELECT run_id FROM runs WHERE ticket_id = ? AND generation = ?').get(ticket.id, ticket.generation)
     if (run) return this.getRun(String(run.run_id))
+  }
+
+  recordSandboxReceipt(runId: string, receipt: IsolationReceipt): void {
+    this.write(() => {
+      if (!this.isRunCurrent(runId)) return
+      const run = this.getRun(runId)!
+      if (run.kind !== receipt.runtime) throw Error('Sandbox runtime mismatch')
+      const detail = sandboxLaunchSchema.parse({ schemaVersion: 1, runId, receipt })
+      this.insertAudit(run.ticketId, 'scheduler', 'sandbox_launch', JSON.stringify(detail))
+    })
+  }
+
+  sandboxReceipt(ticketId: string, runId: string): IsolationReceipt | undefined {
+    const row = this.db.prepare(`SELECT a.detail, r.kind FROM audit a JOIN runs r USING (ticket_id, generation)
+      WHERE a.ticket_id = ? AND r.run_id = ? AND a.actor = 'scheduler' AND a.action = 'sandbox_launch'
+      ORDER BY a.id DESC LIMIT 1`).get(ticketId, runId)
+    if (!row) return
+    try {
+      const detail = sandboxLaunchSchema.safeParse(JSON.parse(String(row.detail))).data
+      if (detail?.runId === runId && detail.receipt.runtime === row.kind) return detail.receipt
+    } catch {
+      // Malformed or legacy audit detail cannot establish a launch.
+    }
   }
 
   recordProgress(runId: string, summary: string): boolean {

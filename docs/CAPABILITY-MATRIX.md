@@ -27,13 +27,35 @@
 | Agy 1.6.1 单票未指定隔离或指定 tool-policy | tool-policy | 保留 ACP 工具裁决，不声明 OS 文件保护。 |
 | Agy bwrap 工单及空目录验收 | outer-cage，os-enforced-fs | Linux x64，使用 /usr/bin/bwrap。本机版本 0.9.0。工单挂载唯一可写项目树，空笼无项目挂载。探针不共享网络、不挂载凭据。缺少 bwrap、userns 被禁或笼内 ACP 探测失败时拒绝对应执行，不转为裸跑。 |
 
-本机只查版本、帮助、配置文件是否存在，在断网空 HOME 下只发 ACP initialize。协议 1 声明 oauth-personal、gemini-api-key、agent-platform，未见可验证的隔离回执或短期令牌接口。CLI 与 ACP 均有 `--sandbox`，[终端沙箱文档](https://antigravity.google/docs/sandbox/?tab=cli) 说明 Linux 使用命名空间，配置键为 `enableTerminalSandbox`，不可用时开关可能无效。不能据此保证 ACP 文件工具受限。`agy help acp` 的 `--cloud_code_endpoint` 指 CCPA API，未验证任意模型端点或代理兼容性。[Headless 文档](https://antigravity.google/docs/cli/headless/) 规定失败时非零退出，JSON 可检查 status/error。未登录、未执行模型请求、未验证个人设置或实际错误响应。
+### 本机离线核查（2026-12-22）
 
-`git rev-parse --git-dir --git-common-dir` 确认 linked worktree 的 .git 文件指向主仓 .git/worktrees 下的目录。指针可写、目标可写是两个独立风险，额外可写根或临时区覆盖目标时尤其需要核查。本次会话 findmnt 显示指针和主仓元数据均只读。单独运行 codex sandbox 被 app-server 套接字目录权限检查阻止，Grok 未找到独立命令探针。两者均标记 gitMetadataPolicy=unverified，不推断其他启动环境的写边界。
+Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-dir --git-common-dir` 和 `findmnt -T` 显示工作目录可写，`.git` 指针和主仓 `.git/worktrees/<id>` 均处于只读挂载。没有尝试改写真实仓库元数据。
+
+**Codex 0.179.0** 提供 `codex sandbox --help`。为排除当前挂载的影响，在断网 bwrap 内使用空 HOME、私有 XDG_RUNTIME_DIR 和临时 Git 仓库，分别把主仓放在 `/probe/main` 和 `/tmp/main`，以 `git worktree add --detach` 建立 `/probe/wt`。从该目录执行同一个 Python 探针，对照组直接运行，另两组使用 `codex sandbox -c 'sandbox_mode="workspace-write"' -- /usr/bin/python3 …` 或换成 `read-only`。两种布局结果一致。外层 bwrap 仅用于隔离实验，生产原生路径不加外笼。
+
+| 探针操作 | 对照 | workspace-write | read-only |
+| --- | --- | --- | --- |
+| 工作树内新建普通文件 | 成功 | 成功 | EROFS |
+| 以 O_WRONLY 打开工作树 `.git` 指针，不截断 | 成功 | EROFS | EROFS |
+| 以 O_WRONLY 打开主仓 `.git/worktrees/wt/HEAD`，另在同目录新建文件 | 均成功 | 均 EROFS | 均 EROFS |
+| 在工作树外新建 `/probe/outside` | 成功 | EROFS | EROFS |
+| 新建 `/tmp/temp` | 成功 | 成功 | EROFS |
+
+**未验证范围** 包括 Codex 实际 exec、自动审查、续跑、额外可写根和个人配置。Grok 1.0.116 的顶层和 agent 帮助未列独立沙箱命令，inspect 说明为配置查看，wrap 说明为 PTY 剪贴板转发。Grok 的 Git 元数据、树外和只读写边界均未验证。两者继续声明 `gitMetadataPolicy=unverified`。
+
+**Agy 1.6.1** 的 CLI 与 ACP 帮助将 `--sandbox` 描述为终端限制。[终端沙箱文档](https://antigravity.google/docs/sandbox/?tab=cli) 描述 Linux 命名空间及 `enableTerminalSandbox`，不可用时开关可能无效。在断网空 HOME 下对 `agy acp --sandbox --disable-telemetry` 只发 initialize，协议 1 声明 oauth-personal、gemini-api-key、agent-platform。帮助及握手未见覆盖 ACP 文件工具的可验证 OS 隔离证明、短期令牌签发接口或通用模型代理配置。`agy help acp` 的 `--cloud_code_endpoint` 指向 CCPA API，不能确认兼容任意模型端点。Auth Proxy 接入受阻，需先确认受支持的认证、端点协议与凭据生命周期。[Headless 文档](https://antigravity.google/docs/cli/headless/) 规定失败时非零退出，JSON 可检查 status/error。本轮未登录、未发模型请求，未验证真实工具写入或认证响应。
+
+**本机外笼** 使用 bubblewrap 0.9.0。`user.max_user_namespaces=2147483647`，`kernel.unprivileged_userns_clone=1`，`kernel.apparmor_restrict_unprivileged_userns=1`。本会话 `NoNewPrivs=1`、`Seccomp=2`，实际 `bwrap --unshare-all` 可运行。断网探针复用 LinuxBwrapCage 的 seccomp 过滤器，额外只读挂载 Python 运行库，创建 IPv4/IPv6 socket 成功，AF_UNIX 返回 EPERM。仅测创建，未连接外部地址。假 ACP 的真实 bwrap 工单测试另覆盖树内写入、只读指针和主仓不可见。
 
 `src/app/linux-bwrap.ts` 保留目录规范化、嵌套挂载和硬链接检查，以 fd 挂载 worktree 并将 .git 指针覆挂为只读，主仓未挂载。正式执行共享网络，x86_64 seccomp 仅允许 socket 创建 IPv4/IPv6 套接字，阻断共享网络命名空间中的抽象 Unix 套接字访问，并拒绝其他 ABI、x32 和 io_uring_setup。它不限制 IP 目的地。`agy-cage.ts` 和 `agy-oauth.ts` 仍负责私有 HOME、隔离 D-Bus 和个人 OAuth 副本。
 
-`RunHandle.sandboxReceipt` 是内存中的启动声明，记录 runtime、层、等级、能力、降级标志、参数依据及可用版本。健康检查仍只反映可用性。ACP initialize 成功后才记录原有的 agy/bwrap-worktree/runId 审计行。Gate 0、团队验收和审批继续使用各自的实测证据，不能由启动声明补齐。后续若持久化，应新增按 runId 绑定的版本化审计事件，单独验证启动后的执行证据，再迁移验收读取方。Auth/Egress Proxy、macOS Seatbelt 适配和 ARM64 过滤器另行实施。
+### 启动回执与验收迁移
+
+调度器按 runId 写入 [sandbox_launch v1](OPERATOR.md#沙箱启动回执)。`RunHandle.sandboxReceipt` 描述启动配置，健康检查描述可用性。两者都不能证明内核策略已生效。新事件在截取取证快照的最近 20 条审计前排除，不挤占原证据窗口，不改变 M5/M6 协议或哈希规则。
+
+- Gate 0 仍由 `src/app/evidence.ts` 和 `src/team/verification.ts` 核对宿主检查、隔离等级和证据绑定。团队报告 `src/team/report.ts` 对 Agy 继续精确匹配 `agy/bwrap-worktree/runId`。不从新声明补发旧回执，也不据此批准。
+- 建议先独立保存可验证的执行证据，绑定工单、代次、runId、实际后端和检查结果，再与原门禁并行比对，覆盖缺失、过期、降级和冲突后另行评审迁移。旧记录不回填。
+- Egress Proxy、ARM64 的 ABI/系统调用过滤及运行库适配、macOS Seatbelt 实测另行推进。当前过滤器不能限制出口目的地。
 
 ## Gate 0（宿主检查）与 Gate 1（独立验收）
 

@@ -157,7 +157,8 @@ export class TicketStore extends RunStore {
         onReuse?.()
         return { snapshotVersion, audit: JSON.parse(row.audit as string) as AuditEntry[] }
       }
-      const audit = this.listAudit(ticketId, 20).map(({ actor, action, detail, createdAt }) => ({
+      // Launch declarations must not enter or displace evidence in the frozen audit window.
+      const audit = this.listAudit(ticketId, 20, 'evidence').map(({ actor, action, detail, createdAt }) => ({
         actor: redact(actor).slice(0, 80), action: redact(action).slice(0, 80), detail: redact(detail).slice(0, 300), createdAt,
       }))
       this.db.prepare(`INSERT INTO evidence_snapshots (ticket_id, generation, run_id, report_id, head, version, audit, checks)

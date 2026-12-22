@@ -111,6 +111,10 @@ export class AgyAdapter implements AgentAdapter {
 
     const runId = store.getTicket?.(ticketId)?.currentRunId
     const transport = this.transport(cwd)
+    const initializedAcp = Promise.withResolvers<boolean>()
+    const sandboxReceipt = transport.sandboxReceipt && {
+      ...transport.sandboxReceipt, ...(capability?.version && { version: capability.version }),
+    }
     let externalId = ''
     let finalText = ''
     let reportOffset = 0
@@ -244,6 +248,7 @@ export class AgyAdapter implements AgentAdapter {
     const prompt = async (): Promise<RunResult> => {
       if (stopped) return stopped
       initialized.parse(await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} }))
+      initializedAcp.resolve(true)
       if (transport.isolation && runId) store.appendAudit(ticketId, 'agy', transport.isolation, runId)
       if (stopped) return stopped
       const params = { cwd, mcpServers: [] }
@@ -322,6 +327,7 @@ export class AgyAdapter implements AgentAdapter {
           error instanceof AcpError ? error.details : cause?.code)
       } finally {
         permissionLifetime.abort()
+        initializedAcp.resolve(false)
         transport.input.end()
         escalate()
         closed = await transport.closed
@@ -339,7 +345,7 @@ export class AgyAdapter implements AgentAdapter {
 
     const result = done()
     return {
-      sandboxReceipt: transport.sandboxReceipt,
+      sandboxReceipt, sandboxReady: initializedAcp.promise,
       get externalId() { return externalId || resumeId || '' },
       done: result,
       async cancel(reason) {

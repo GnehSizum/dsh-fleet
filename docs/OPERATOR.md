@@ -41,6 +41,31 @@ Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队
 
 **嵌套编排默认关闸**：Codex 每次启动（含续跑）都要求能力探测确认 `multi_agent` 等特性可禁用，并显式传入 `--disable` 参数关闭所有 `multi_agent*` 特性；探测按 CLI 二进制指纹和配置指纹缓存，探测失败或无法确认时拒绝派工，不静默降级。Antigravity 的 `swarm`、`teamwork`、`workflow`、`subagent` 等嵌套编排工具由 L0 策略直接拒绝；执行期发现违规工具事件或 Codex 内部协作项时，以 `policy_violation` 中止并记录审计与 trace。
 
+### 沙箱启动回执
+
+在工单详情的审计列表（最近 100 条）查找 `scheduler / sandbox_launch`，按 `detail.runId` 区分续跑、重试和回退。detail 是 JSON 字符串。v1 示例为
+
+```json
+{
+  "schemaVersion": 1,
+  "runId": "example-run",
+  "receipt": {
+    "runtime": "codex",
+    "enforcementLayer": "native",
+    "tier": "os-enforced-fs",
+    "capabilities": { "fsMode": "workspace-write", "gitMetadataPolicy": "unverified", "tempDirPolicy": "runtime" },
+    "degraded": false,
+    "evidence": "cli-args",
+    "version": "codex-cli 0.179.0"
+  }
+}
+```
+
+- Linux Codex/Grok 在子进程 spawn 成功后记录 native / cli-args。Agy 在 ACP initialize 响应校验通过后记录 outer-cage / bwrap-args 或 tool-policy / acp-policy。仅有计划、启动失败、初始化失败均不写。启动后任务仍可能失败。
+- `version` 仅保留已有 guard 返回且符合版本格式的 CLI 版本。Grok 当前没有启动版本探测，省略此项。只存白名单字段，不存原始参数、环境、提示词或凭据。`degraded` 仅表示启动等级是否下调。
+- 内部可用 `TicketStore.sandboxReceipt(ticketId, runId)` 按代次和运行标识读取 `IsolationReceipt | undefined`，不受列表条数限制。缺失、旧记录、无效格式或未知 schema 版本均视为无可用声明。沿用详情 audit，未新增默认 API 字段或 trace 事件。
+- 此行只说明启动配置。不能据此认定文件写入受限、Gate 0 通过或团队可生产验收。实测范围与后续条件见[隔离矩阵](CAPABILITY-MATRIX.md#linux-启动策略与证据)。
+
 ## 权限模型
 
 - **L0 策略**检查 Antigravity 和 DeepSeek 的工具与作用范围。已知只读工具、边界内文件编辑及明确允许的命令可通过。红带命令和越界写入直接拒绝。缺少可核实范围的请求默认拒绝。Antigravity 在返回 ACP 权限选项前等待裁决，并在收到工作树和 `/tmp` 之外的写入通知时取消会话。**Antigravity 单票的 tool-policy 路径没有可强制执行的只读文件系统沙箱**：ACP 的 `--sandbox` 帮助仅声明终端限制，未提供可验证的文件工具强制隔离；Fleet 依赖 L0 拦截与独立 worktree，部分 `write_file` 可能在通知前写入，取消无法回滚已发生的写入。审阅/只读用途必须在合并前检查 diff；详情页也会显示此限制。DS worker 在工具执行前等待裁决。

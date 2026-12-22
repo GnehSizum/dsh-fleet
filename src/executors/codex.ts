@@ -291,7 +291,7 @@ export class CodexAdapter implements AgentAdapter {
     }
     const result = done().catch((error: Error) => failure('codex_error', error.message))
     return {
-      sandboxReceipt: plan.receipt,
+      sandboxReceipt: plan.receipt, sandboxReady: child.spawned,
       get externalId() { return externalId },
       done: result,
       async cancel(reason) {

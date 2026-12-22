@@ -141,6 +141,10 @@ export function runProcess(command: string, args: string[], options: Options) {
   const { cwd, timeoutMs, signal, input, env, onStdout } = options
   signal?.throwIfAborted()
   const child = spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  const spawned = new Promise<boolean>(resolve => {
+    child.once('spawn', () => resolve(true))
+    child.once('error', () => resolve(false))
+  })
   const identity = processIdentity(child.pid)
   let stopError: Error | undefined
   let killTimer: NodeJS.Timeout | undefined
@@ -189,5 +193,5 @@ export function runProcess(command: string, args: string[], options: Options) {
     })
   })
   child.stdin.end(input)
-  return { done, stop, identity }
+  return { done, stop, identity, spawned }
 }

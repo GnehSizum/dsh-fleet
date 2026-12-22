@@ -6,6 +6,8 @@ import { maxAttempts, Scheduler } from '../src/app/scheduler.ts'
 import { TraceStore } from '../src/app/trace.ts'
 import { Config } from '../src/deployment.ts'
 import { failure, type AgentAdapter, type RunHandle, type RunProbe, type RunResult, type StartSpec } from '../src/executors/adapter.ts'
+import { CodexAdapter } from '../src/executors/codex.ts'
+import { GrokAdapter } from '../src/executors/grok.ts'
 import { executorFailure, resumeUnavailable, type FailureCategory } from '../src/executors/errors.ts'
 import type { AgentKind } from '../src/contracts.ts'
 import { TicketStore } from '../src/store/db.ts'
@@ -82,6 +84,56 @@ function schedule(adapter: AgentAdapter, maxConcurrent: number, timeoutMs = 5_00
     ...options,
   })
 }
+
+it.runIf(process.platform === 'linux').each(['codex', 'grok'] as const)(
+  'audits %s only after spawn and keeps declarations out of evidence', async kind => {
+    const target = ticket('worker', kind)
+    await mkdir(target.cwd)
+    for (let i = 0; i < 20; i++) store.appendAudit(target.id, 'host', 'prior', String(i))
+    const report = { state: 'ready', summary: 'ok' }
+    await writeFile(join(dir, kind), `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args[0] === '--version') console.log('codex-cli 0.179.0')
+else if (args[0] === 'features') console.log('multi_agent deprecated true')
+else if (args[0] === 'exec') {
+  process.getBuiltinModule('node:fs').writeFileSync(args[args.indexOf('-o') + 1], '${JSON.stringify(report)}')
+} else console.log(JSON.stringify({stopReason:'end_turn', structuredOutput:${JSON.stringify(report)}}))
+`, { mode: 0o700 })
+    vi.stubEnv('PATH', dir)
+    vi.stubEnv('HOME', dir)
+    vi.stubEnv('CODEX_HOME', dir)
+    try {
+      scheduler = schedule(kind === 'codex' ? new CodexAdapter(dir) : new GrokAdapter(dir), 1)
+      expect(await scheduler.enqueue(target)).toMatchObject({ ok: true })
+      const { currentRunId: runId, generation } = store.getTicket(target.id)!
+      const receipt = {
+        runtime: kind, enforcementLayer: 'native', tier: 'os-enforced-fs', evidence: 'cli-args', degraded: false,
+        capabilities: { fsMode: 'workspace-write', gitMetadataPolicy: 'unverified', tempDirPolicy: 'runtime' },
+        ...(kind === 'codex' && { version: 'codex-cli 0.179.0' }),
+      }
+      const rows = store.listAudit(target.id, 100).filter(row => row.action === 'sandbox_launch')
+      expect(rows).toHaveLength(1)
+      expect(rows[0].actor).toBe('scheduler')
+      expect(JSON.parse(rows[0].detail)).toEqual({ schemaVersion: 1, runId, receipt })
+      expect(store.sandboxReceipt(target.id, runId!)).toEqual(receipt)
+      expect(store.sandboxReceipt('other', runId!)).toBeUndefined()
+      const snapshot = store.evidenceSnapshot({ ticketId: target.id, generation, runId: runId!, reportId: '1', head: 'a' })
+      expect(snapshot.audit).toEqual(store.listAudit(target.id, 100).filter(row => row.action !== 'sandbox_launch').slice(0, 20))
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+it('does not audit a plan when Grok fails to spawn', async () => {
+  vi.stubEnv('PATH', dir)
+  try {
+    scheduler = schedule(new GrokAdapter(dir), 1)
+    expect(await scheduler.enqueue(ticket('missing', 'grok'))).toMatchObject({ ok: false })
+    expect(store.listAudit('missing', 100).some(row => row.action === 'sandbox_launch')).toBe(false)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
 
 it.each([
   { kind: 'codex', mode: 'plan', model: '', effort: 'low' },

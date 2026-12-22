@@ -142,7 +142,7 @@ export class GrokAdapter implements AgentAdapter {
     const done = finish().finally(() => rm(dir, { recursive: true, force: true }))
       .catch(() => failure('grok_error', 'Grok temporary directory cleanup failed'))
     return {
-      sandboxReceipt: plan.receipt,
+      sandboxReceipt: plan.receipt, sandboxReady: child.spawned,
       get externalId() { return externalId },
       done,
       async cancel() {

@@ -155,6 +155,46 @@ it('audits model selection failure and continues with the ACP session default', 
   expect(store.runForTicket(store.getTicket('model')!)).toMatchObject({ model: 'acp-default', modelSource: 'config' })
 })
 
+const cageReceipt = {
+  runtime: 'agy', enforcementLayer: 'outer-cage', tier: 'os-enforced-fs', degraded: false, evidence: 'bwrap-args',
+  capabilities: { gitMetadataPolicy: 'protected', tempDirPolicy: 'private', fsMode: 'workspace-write' },
+} as const
+
+it('keeps old isolation evidence independent of sanitized, versioned launch declarations', () => {
+  const id = 'launch'
+  const runId = store.beginRun(ticket(id), 'host')!
+  const unsafe = { ...cageReceipt, version: '1.6.1 PRIVATE_BANNER', env: 'PRIVATE_ENV',
+    capabilities: { ...cageReceipt.capabilities, extra: 'PRIVATE_EXTRA' } }
+  store.recordSandboxReceipt(runId, unsafe)
+  expect(JSON.stringify(store.listAudit(id, 100))).not.toContain('PRIVATE_')
+  for (let i = 0; i < 100; i++) store.appendAudit(id, 'policy', 'tool_call', '{}')
+  store.close()
+  store = new TicketStore(join(dir, 'fleet.sqlite'))
+  expect(store.sandboxReceipt(id, runId)).toEqual(cageReceipt)
+  expect(store.listAudit(id, 100).some(row => row.action === 'sandbox_launch')).toBe(false)
+  expect(store.hasAgyIsolationReceipt(id, runId)).toBe(false)
+  store.appendAudit(id, 'scheduler', 'sandbox_launch', JSON.stringify({ schemaVersion: 2, runId, receipt: cageReceipt }))
+  expect(store.sandboxReceipt(id, runId)).toBeUndefined()
+  store.appendAudit(id, 'scheduler', 'sandbox_launch', 'invalid JSON')
+  expect(store.sandboxReceipt(id, runId)).toBeUndefined()
+
+  const legacy = ticket('legacy')
+  store.appendAudit(legacy.id, 'agy', 'bwrap-worktree', 'old')
+  expect(store.hasAgyIsolationReceipt(legacy.id, 'old')).toBe(true)
+  expect(store.sandboxReceipt(legacy.id, 'old')).toBeUndefined()
+})
+
+it('does not audit either receipt when the ACP server fails initialize', async () => {
+  const server = new MockAcpServer(() => {})
+  vi.spyOn(server, 'send').mockImplementationOnce(() => server.close(1))
+  const adapter = new AgyAdapter(store, () => ({
+    ...server.transport, isolation: 'bwrap-worktree', sandboxReceipt: cageReceipt,
+  }))
+  expect(await schedule(adapter).enqueue(ticket('bad-init'))).toMatchObject({ ok: false })
+  expect(store.listAudit('bad-init', 100).map(row => row.action)).not.toContain('sandbox_launch')
+  expect(store.hasAgyIsolationReceipt('bad-init', store.getTicket('bad-init')!.currentRunId!)).toBe(false)
+})
+
 it.each(['load', 'resume', 'new'] as const)('uses %s to recover an ACP turn', async (via) => {
   const audit = vi.spyOn(store, 'appendAudit')
   const target = ticket('recover-acp')
@@ -174,8 +214,19 @@ it.each(['load', 'resume', 'new'] as const)('uses %s to recover an ACP turn', as
   const fresh = new MockAcpServer((frame, mock) => {
     if (frame.method === 'session/prompt') mock.send(mock.message(text), { id: frame.id, result: { stopReason: 'end_turn' } })
   })
-  const transport = vi.fn().mockReturnValueOnce(server.transport).mockReturnValueOnce(fresh.transport)
-  expect(await schedule(new AgyAdapter(store, transport)).enqueue(recovered)).toMatchObject({ ok: true, finalText: text, report })
+  const caged = (mock: MockAcpServer) => ({ ...mock.transport, isolation: 'bwrap-worktree', sandboxReceipt: cageReceipt })
+  const transport = vi.fn().mockReturnValueOnce(caged(server)).mockReturnValueOnce(caged(fresh))
+  const adapter = new AgyAdapter(store, transport, undefined, { ensure: async () => ({ ok: true, version: '1.6.1' }) })
+  expect(await schedule(adapter).enqueue(recovered)).toMatchObject({ ok: true, finalText: text, report })
+  const rows = store.listAudit(target.id, 100).filter(row => row.action === 'sandbox_launch')
+  const ids = rows.map(row => JSON.parse(row.detail).runId)
+  expect(ids).toHaveLength(via === 'new' ? 2 : 1)
+  expect(new Set(ids).size).toBe(ids.length)
+  expect(ids[0]).toBe(store.getTicket(target.id)!.currentRunId)
+  for (const id of ids) {
+    expect(store.hasAgyIsolationReceipt(target.id, id)).toBe(true)
+    expect(store.sandboxReceipt(target.id, id)).toEqual({ ...cageReceipt, version: '1.6.1' })
+  }
   const expected = ['initialize', 'session/load']
   if (via !== 'load') expected.push('session/resume')
   if (via !== 'new') expected.push('session/set_model', 'session/prompt')
@@ -566,6 +617,7 @@ it('fails closed when the Antigravity ACP capability guard is unavailable', asyn
     code: 'nested_guard_unavailable', category: 'config', retryable: false,
   } })
   expect(transport).not.toHaveBeenCalled()
+  expect(store.listAudit('agy-guard', 100).map(row => row.action)).not.toContain('sandbox_launch')
 })
 
 it('keeps worker isolation opt-in', () => {

@@ -64,6 +64,8 @@ export interface AgentAdapter {
 
 export interface RunHandle {
   readonly sandboxReceipt?: IsolationReceipt
+  /** True only after CLI spawn or validated ACP initialize. A plan alone is insufficient. */
+  readonly sandboxReady?: Promise<boolean>
   readonly externalId: string
   done: Promise<RunResult>
   cancel(reason: string): Promise<void>

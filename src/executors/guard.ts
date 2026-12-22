@@ -10,7 +10,7 @@ export type GuardProbeResult =
   | { ok: false; code: string; message: string }
 
 export interface GuardProbe {
-  ensure(): Promise<{ ok: true } | { ok: false; code: string; message: string }>
+  ensure(): Promise<{ ok: true; version?: string } | { ok: false; code: string; message: string }>
 }
 
 export type AgyProbeResult =

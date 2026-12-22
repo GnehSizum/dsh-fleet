@@ -68,8 +68,19 @@ export function executionSession(job: Job, settings: AdapterDefaults, store: Tic
     lastToolNames = new Map()
     monitor?.start()
     try {
+      const runId = currentRun()
       handle = await launch()
       if (signal.aborted) stop()
+      if (handle.sandboxReceipt && await handle.sandboxReady) {
+        try {
+          store.recordSandboxReceipt(runId, handle.sandboxReceipt)
+        } catch (error) {
+          // A failed audit write must not release the worktree while the child is alive.
+          await handle.cancel('Sandbox audit failed').catch(() => { job.stopFailed = true })
+          await handle.done
+          throw error
+        }
+      }
       const outcome = await handle.done
       if (outcome.usage && store.isRunCurrent(currentRun())) store.recordUsage(currentRun(), outcome.usage)
       const reported = outcome.usage?.model ?? (outcome.ok ? outcome.report?.usage?.model : undefined)

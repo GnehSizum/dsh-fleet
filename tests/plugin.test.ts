@@ -9,6 +9,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { judgeRevision } from '../src/app/judge.ts'
 import { planTemplateVersion, recoveryNote, reportContract, templateVersion } from '../src/app/prompt.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
+import { planCliSandbox } from '../src/app/sandbox.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
 import { attachTools } from '../src/app/tools.ts'
 import type { Subagents } from '../src/app/verifier.ts'
@@ -174,6 +175,8 @@ it('accepts optional plan mode for Codex and Grok and collects the audited plann
   }
   const start = vi.spyOn(CodexAdapter.prototype, 'start').mockResolvedValue({
     externalId: 'planning-thread', cancel: async () => {},
+    sandboxReady: Promise.resolve(true),
+    sandboxReceipt: planCliSandbox('read-only', { runtime: 'codex', mode: 'explicit' }).receipt,
     done: Promise.resolve({ ok: true, finalText: JSON.stringify(report), report }),
   })
   try {
@@ -198,6 +201,12 @@ it('accepts optional plan mode for Codex and Grok and collects the audited plann
     const detail = runtime.detail(ticketId)!
     expect(detail).toMatchObject({ report, promptVersion: planTemplateVersion, promptFragments: ['base', 'plan'] })
     expect(detail.report?.artifacts).toBeUndefined()
+    if (process.platform === 'linux') {
+      expect(JSON.parse(detail.audit.find(row => row.action === 'sandbox_launch')!.detail)).toMatchObject({
+        schemaVersion: 1, runId: detail.ticket.currentRunId,
+        receipt: { runtime: 'codex', enforcementLayer: 'native', capabilities: { fsMode: 'read-only' } },
+      })
+    }
     expect(JSON.parse(detail.audit.find(({ action }) => action === 'ready')!.detail))
       .toEqual({ mode: 'plan', summary: report.summary, plan: report.plan })
     expect(detail.trace).toContainEqual(expect.objectContaining({ event: 'launch', mode: 'plan', promptVersion: planTemplateVersion }))

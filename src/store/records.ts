@@ -175,10 +175,11 @@ export abstract class TicketRecords {
     })
   }
 
-  listAudit(ticketId: string, limit: number): AuditEntry[] {
+  listAudit(ticketId: string, limit: number, scope: 'all' | 'evidence' = 'all'): AuditEntry[] {
     const rows = this.db.prepare(`SELECT actor, action, detail, created_at AS createdAt,
       CASE WHEN actor IN ('judge', 'l3') AND json_valid(detail) THEN json_extract(detail, '$.revision') END AS revision
-      FROM audit WHERE ticket_id = ? ORDER BY id DESC LIMIT ?`).all(ticketId, limit) as unknown as AuditEntry[]
+      FROM audit WHERE ticket_id = ? AND (? = 'all' OR actor != 'scheduler' OR action != 'sandbox_launch')
+      ORDER BY id DESC LIMIT ?`).all(ticketId, scope, limit) as unknown as AuditEntry[]
     return rows.map(({ revision, ...entry }) => ({
       ...entry, ...(['judge', 'l3'].includes(entry.actor) && { revision: typeof revision === 'number' ? revision : 'unknown' }),
     }))
