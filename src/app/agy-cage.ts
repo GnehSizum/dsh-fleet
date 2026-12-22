@@ -47,9 +47,10 @@ export function openPrivateFile(path: string, binary = false) {
   }
 }
 
-export function agyCage(worktree?: string, probe?: string[]) {
+export function agyCage(worktree?: string, probe?: string[], purpose: 'acp' | 'canary' = 'acp') {
   return new LinuxBwrapCage({
     binaryPath: '/agy', command: probe ?? ['acp'], worktree, probe: !!probe, emptyCwd: cageCwd,
+    testTools: !!worktree && !probe && purpose === 'acp',
     directories: ['/tmp/home', '/tmp/home/.gemini', '/tmp/data', cageCwd],
   })
 }
@@ -99,7 +100,7 @@ function spawnCage(cwd?: string, probe?: string[], provider?: TokenProvider): Ac
     auth = probe ? undefined : privateHome(provider)
     let error: Error | undefined
     const onError = (cause: Error) => { error = cause }
-    const child = cage.spawn(args, binary, auth?.fd, { ...(cwd && { PATH: '/bin' }), ...cageEnv }, onError)
+    const child = cage.spawn(args, binary, auth?.fd, cageEnv, onError)
     let stderr = ''
     child.stdin?.on('error', onError)
     child.stdout?.on('error', onError)

@@ -38,6 +38,10 @@
 | Agy 1.6.1 显式启用且指定 tool-policy | tool-policy | 保留 ACP 工具裁决，无 OS 文件边界，不能用于生产验收。 |
 | Agy bwrap 工单及空目录验收 | outer-cage，os-enforced-fs | Linux x64，使用 /usr/bin/bwrap。本机版本 0.9.0。工单挂载唯一可写项目树，空笼无项目挂载。探针不共享网络、不挂载凭据。缺少 bwrap、userns 被禁或笼内 ACP 探测失败时拒绝对应执行，不转为裸跑。 |
 
+仅 Agy bwrap `implement` 写笼增加[只读测试工具链](OPERATOR.md#agy-实现票测试工具链)，包括 Bash、env、固定运行库、当前 Node 与同前缀 npm、可选 pnpm。保留私有 HOME 和临时区、只读 `.git` 指针、共享 IP 网络与 AF_UNIX 拒绝。不挂载主仓 Git 目录、宿主 HOME、SSH/Git 凭据、密钥环或外部项目依赖。工具裁决与 OAuth 副本生命周期不变，脚本可读取本次副本。空笼审阅和探针不增加工具。
+
+Linux x64 bwrap 0.9.0 下，临时 linked worktree 与 fake ACP 验证了 `run_command` 经模拟裁决后执行 `bash -c 'npm test'`、`node test.js` 输出及退出码上报。Gate 0 在独立只读笼执行相同命令，夹具结果与报告一致。真实模型和完整团队生产验收仍待主会话单独审批后按 [P1 清单](OPERATOR.md#agy-p1-真实验收清单)复验。
+
 ### S1 分维度声明
 
 派工台「设置 → 沙箱策略与依赖预检」的[策略报告](OPERATOR.md#沙箱策略报告)以 implement 工单为默认视角。单次启动声明在「工单详情 → 权限摘要 → 沙箱启动回执」按代次查看。两个入口均不提供内核执行证明或生产验收结论。表中路径只描述项目挂载或约束来源，临时区与运行时状态单列。网络列描述 IP 目的地限制。
@@ -95,7 +99,7 @@ Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-d
 | Codex 0.179.0 read-only | 树内外均拒写 | 同上 | /tmp 和合成 HOME 根下新文件均拒写 |
 | Grok | 无免模型独立入口，unsupported | 未测试 | 未测试 |
 
-Agy 在正式布局用固定 /bin/sh 代替 /agy，保留共享网络与 seccomp，只执行文件和环境检查。Codex 在断网 bwrap 内先确认对照路径可写，再执行原生 sandbox。外笼提供空 HOME 和隔离环境。合成存储检查只观察指定文件、环境标记和无总线地址，不能证明个人存储不可读。未测试网络、嵌套、真实 CLI 工作流、OAuth、密钥环、其他架构或 macOS Seatbelt。S1 能力声明保持原值。
+Agy 合成探针用固定 /bin/sh 代替 /agy，保留共享网络与 seccomp，只执行文件和环境检查，不挂载写笼测试工具链。Codex 在断网 bwrap 内先确认对照路径可写，再执行原生 sandbox。外笼提供空 HOME 和隔离环境。合成存储检查只观察指定文件、环境标记和无总线地址，不能证明个人存储不可读。未测试网络、嵌套、真实 CLI 工作流、OAuth、密钥环、其他架构或 macOS Seatbelt。S1 能力声明保持原值。
 
 ### S3-B 影子范围
 

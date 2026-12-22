@@ -68,7 +68,7 @@ Fleet 加载时决定是否注册 Agy。旧 profile 省略的字段仍保持省�
 **待主会话单独授权执行。** 离线夹具、预检和启动声明均不能完成此清单。使用独立测试仓库、已授权账户和限额，逐项记录脱敏的运行 ID、结论和失败原因。不要采集原始命令输出、凭据内容、邮箱、私有路径或审批文件。
 
 1. **团队与审批**　明确启用团队和 `agy.enabled: true`、`agy.isolation: bwrap`。按[团队接口](#团队只读接口m6-b)核对一次性主机审批、文件哈希白名单、会话、基线、模型、预算与计划摘要。安排一张最小 Agy 实现票和依赖任务。无有效审批不得启动，批准后仅允许约定范围内的变更。
-2. **回执与生产判定**　核对本代 ticketId、runId、模型和用量。须有同一运行的 `agy / bwrap-worktree / runId` 审计，另查 `sandbox_launch` 为 `outer-cage / bwrap-args`。核对隔离 Gate 0、跨家族独立验收、证据摘要和集成检查。仅当 [production.status](VERIFIER.md#团队生产验收矩阵) 为 `accepted` 且原因列表为空时通过。缺少专用回执应为 `agy_isolation_unproven`，不能用团队 `succeeded` 补证。
+2. **回执与生产判定**　在独立测试仓库设置 `scripts.test = node test.js`，要求实现票经 `run_command` 执行 `npm test`，按实际退出码报告。将同一命令列入 `context.commands`，由 Gate 0 独立执行并核对，排查 `integrity_mismatch`。核对本代 ticketId、runId、模型和用量。须有同一运行的 `agy / bwrap-worktree / runId` 审计，另查 `sandbox_launch` 为 `outer-cage / bwrap-args`。核对隔离 Gate 0、跨家族独立验收、证据摘要和集成检查。仅当 [production.status](VERIFIER.md#团队生产验收矩阵) 为 `accepted` 且原因列表为空时通过。缺少专用回执应为 `agy_isolation_unproven`，不能用团队 `succeeded` 补证。
 3. **取消与超时**　分票验证运行中取消、总时限和空闲时限。检查已建会话的取消通知，未退出时按两个 5 秒宽限期升级到进程组 TERM、KILL。确认终态和审计一致、无迟到授权、无下游派发或重复交接。退出无法确认时保持阻塞或冻结，禁止重用工作树。
 4. **重启与清理**　分开验证正常停机和隔离环境中的异常中断。核对旧进程身份、进程组、租约、代次和审批绑定，无重复执行或重复回执。成功、初始化失败、未登录、认证失败、取消和超时后均只查本轮进程、fd、临时 HOME 和 OAuth 副本的存在性及权限，确认无残留。检查健康、策略、日志、审计和报告无敏感信息。宿主被强杀时可能来不及清理宿主临时目录，不能假定重启会自动删除。发现残留或 `cleanup_failed` 时停止验收，核实归属和进程退出后由授权人员处置，禁止批量清扫。
 
@@ -369,11 +369,15 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 按 `deny` 处理。 |
 | `prompt` | 可选静态字符串 `boundary`、`verification`、`teamNotes`，详见[工单提示词](#工单提示词)。 |
 
-Agy 写笼适用于 Linux x86-64，使用 `/usr/bin/bwrap`、当前用户的 `~/.local/bin/agy` 和个人 Google OAuth。先执行 `agy login`，宿主通过 `/usr/bin/secret-tool` 只读查询 `service=gemini username=antigravity`，个人订阅不使用 ADC。缺失或不安全时拒绝启动。每次调用仅绑定私有临时 HOME（0700，令牌文件 0600），不挂载宿主密钥环或 DBus。刷新不回写宿主，临时 HOME、TMPDIR 和应用数据目录，退出即丢弃，本地会话续跑不保证可用。仅当前工单目录同路径可写，拒绝嵌套挂载、硬链接文件和特殊文件。`.git` 指针只读，不挂载共享 Git 目录。笼内提供 `/bin/sh`，不提供 Git 或完整构建环境。由宿主提取补丁并核对范围，`ownedPaths` 不构成文件系统写权限。
-
-写笼沿用验收器的 IP 联网和 seccomp 限制，未按目标域名过滤。笼内进程可读个人令牌副本，仅运行可信程序。真实认证和模型调用需宿主另行授权验证。团队生产报告核对本轮 ACP 初始化后的 `bwrap-worktree` 审计记录，最近 1000 条内缺少匹配记录时标为 `agy_isolation_unproven`。
+Agy 写笼适用于 Linux x86-64，使用 `/usr/bin/bwrap`、当前用户的 `~/.local/bin/agy` 和个人 Google OAuth。先执行 `agy login`，宿主通过 `/usr/bin/secret-tool` 只读查询 `service=gemini username=antigravity`，个人订阅不使用 ADC。缺失或不安全时拒绝启动。每次调用仅绑定私有临时 HOME（0700，令牌文件 0600），不挂载宿主密钥环或 DBus。刷新不回写宿主，临时 HOME、TMPDIR 和应用数据目录，退出即丢弃，本地会话续跑不保证可用。仅当前工单目录同路径可写，拒绝嵌套挂载、硬链接文件和特殊文件。`.git` 指针只读，不挂载共享 Git 目录。由宿主提取补丁并核对范围，`ownedPaths` 不构成文件系统写权限。
 
 Worktree 位于 `<stateDir>/work/<ticketId>`，分支为 `fleet/<slug>-<short-id>`，结束或取消后仍保留。每个代次的 `diff` 产物保存 `git status --porcelain` 和 `git diff --stat`，已提交改动可从工作树的分支历史查看。结构化 trace 追加到 `<stateDir>/traces/<ticketId>.jsonl`。派工及首次排队的 `attempt` 为 0，执行尝试从 1 开始，每个执行事件关联相应 `runId`。交接原子结束并绑定执行代次，迟到的事件或结果记为 `stale_result`。
+
+### Agy 实现票测试工具链
+
+仅 bwrap 工作树写笼在 `/bin/sh` 之外只读挂载 `/bin/bash`、`/usr/bin/env`、必要运行库和 Node 工具。与 Gate 0 一样，从运行 Fleet 的 `process.execPath` 定位 Node 和同前缀的 `lib/node_modules/npm/bin/npm-cli.js`，有 `lib/node_modules/pnpm/bin/pnpm.mjs` 时一并提供。仅挂载 Node 和所选包目录，笼内 `PATH=/tools:/usr/bin:/bin`。使用可信、独立的 Node 安装，启动写笼时检查必需路径及权限，缺失或别名不安全时拒绝启动，不在宿主补跑。注册和空笼探测不检查这套工具。其他动态库布局、Git、完整构建环境及外部项目依赖不在支持范围内。
+
+`bash -c 'npm test'` 可运行自包含测试。npm 默认离线，用户配置指向 `/dev/null`，缓存放在私有 `/tmp`。不挂载宿主 HOME、SSH/Git 凭据或外部项目 `node_modules`。命令仍需通过原有工具裁决，npm 离线设置不限制脚本联网。写笼保留共享 IP 网络和 seccomp 对 AF_UNIX 的限制。测试脚本与 Agy 一样可读本次 OAuth 副本，仅运行可信代码。真实认证和模型调用需宿主另行授权验证。团队生产报告核对本轮 ACP 初始化后的 `bwrap-worktree` 审计记录，最近 1000 条内缺少匹配记录时标为 `agy_isolation_unproven`。
 
 ### 单票验证隔离
 

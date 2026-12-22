@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Judge, type ToolJudge } from '../src/app/judge.ts'
 import { Scheduler, type AdapterDefaults } from '../src/app/scheduler.ts'
+import { runVerification, summarizeVerification } from '../src/app/verification.ts'
 import { Config } from '../src/deployment.ts'
 import type { AgentKind } from '../src/contracts.ts'
 import { failure, type AgentAdapter, type AgentEvent, type RunResult } from '../src/executors/adapter.ts'
@@ -627,6 +628,29 @@ it('keeps runtime activation and isolation defaults out of serialized profiles',
   expect(Config({ stateDir: dir, agy: { isolation: 'tool-policy' } }).agy.enabled).toBeUndefined()
 })
 
+it.runIf(hasAgyCage())('rejects missing or aliased npm before OAuth without falling back to PATH', async () => {
+  const repo = await makeRepo(dir)
+  const { dir: cwd } = await new WorktreeManager(dir).create({ repo, ticketId: 'tools', slug: 'tools' })
+  const provider = vi.fn()
+  const node = process.execPath
+  const prefix = join(dir, 'prefix')
+  const npm = join(prefix, 'lib/node_modules/npm')
+  await mkdir(join(prefix, 'bin'), { recursive: true })
+  await mkdir(join(prefix, 'lib/node_modules'), { recursive: true })
+  await writeFile(join(prefix, 'bin/node'), 'fixture', { mode: 0o700 })
+  try {
+    process.execPath = join(prefix, 'bin/node')
+    expect(() => spawnWorktreeAgy(cwd, provider)).toThrow('测试工具链不可用')
+    await mkdir(join(cwd, 'bin'))
+    await writeFile(join(cwd, 'bin/npm-cli.js'), 'fixture', { mode: 0o700 })
+    await symlink(cwd, npm)
+    expect(() => spawnWorktreeAgy(cwd, provider)).toThrow('测试工具链不可用')
+    expect(provider).not.toHaveBeenCalled()
+  } finally {
+    process.execPath = node
+  }
+})
+
 it.runIf(hasAgyCage())('runs fake ACP with only the linked worktree writable across the host boundary', async () => {
   const repo = await makeRepo(dir)
   const manager = new WorktreeManager(dir)
@@ -657,10 +681,30 @@ it.runIf(hasAgyCage())('runs fake ACP with only the linked worktree writable acr
   const gitdir = pointer.trim().slice('gitdir: '.length)
   expect(gitdir.startsWith(join(repo, '.git/worktrees') + '/')).toBe(true)
   const blocked = [repo, gitdir, other.dir, dir, dir + '/.ssh', dir + '/.aws', repo + '/.git', cwd + '/escape']
+  const tested = { ...report, tests: [{ command: 'npm test', exitCode: 0 }] }
+  await writeFile(join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'node test.js' } }))
+  await writeFile(join(cwd, 'test.js'), "console.log('worker-test-ok', process.version)\n")
+  // Gate 0 runs the same npm script with a read-only tree and a different HOME.
+  await writeFile(join(cwd, 'worker-check.cjs'), `
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+assert.equal(process.execPath, '/tools/node')
+assert.equal(process.env.HOME, '/tmp/home')
+assert.equal(process.env.TMPDIR, '/tmp')
+for (const path of ['/bin/bash', '/tools/node', '/tools/npm', '/tools/npm-lib']) {
+  assert.throws(() => fs.accessSync(path, fs.constants.W_OK), /EACCES|EROFS/)
+}
+assert.equal(fs.existsSync('/usr/bin/git'), false)
+assert.equal(fs.existsSync('node_modules'), false)
+require('node:net').connect('/tmp/no-bus').on('error', error => {
+  assert.equal(error.code, 'EPERM')
+  fs.writeFileSync('tested', process.version)
+})
+`)
   await writeFile(binary, `#!/bin/sh
 set -eu
 case "$*" in
-  --version) [ ! -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && [ ! -e '${cwd}' ] || exit 7; echo fake; exit 0 ;;
+  --version) [ ! -e /bin/bash ] && [ ! -e /tools ] && [ ! -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && [ ! -e '${cwd}' ] || exit 7; echo fake; exit 0 ;;
   'acp --help') echo --stdio >&2; exit 0 ;;
 esac
 [ "$1" = acp ] && [ "$PWD" = '${cwd}' ] || exit 1
@@ -687,8 +731,15 @@ case "$prompt" in *hang*) read -r cancel; exit 0 ;; esac
 echo '{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"test","toolCall":{"name":"write_file","toolCallId":"w","locations":[{"path":"${cwd}/result"}]},"options":[{"optionId":"yes","kind":"allow_once"}]}}'
 read -r permission
 case "$permission" in *'"optionId":"yes"'*) echo ok > result ;; *) exit 6 ;; esac
+echo '{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"test","toolCall":{"name":"run_command","toolCallId":"t","args":{"CommandLine":"npm test"}},"options":[{"optionId":"yes","kind":"allow_once"}]}}'
+read -r permission
+case "$permission" in *'"optionId":"yes"'*) ;; *) exit 10 ;; esac
+output=$(bash -c 'npm test') || exit $?
+case "$output" in *'worker-test-ok ${process.version}') ;; *) exit 11 ;; esac
+node worker-check.cjs
+if [ -d /tools/pnpm-lib ]; then pnpm --version >/dev/null; fi
 echo '${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'test',
-    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })}'
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(tested) } } } })}'
 case "$prompt" in *drift*) observed=unexpected ;; *) observed=${model} ;; esac
 printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"model":"%s","inputTokens":4,"outputTokens":5,"totalTokens":9}}}\\n' "$observed"
 `, { mode: 0o700 })
@@ -702,15 +753,26 @@ printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"mode
       expect(() => fstatSync(binary)).toThrow(/EBADF/)
       expect(() => fstatSync(home!)).toThrow(/EBADF/)
       return transport
-    })
+    }, { async review({ command, cwd: path }) {
+      return { decision: command === 'npm test' && path === cwd ? 'allow' : 'deny', reason: 'fixture', cached: false }
+    } })
     const controller = new AbortController()
     const events: AgentEvent[] = []
     const worker = ticket('worker')
     const runId = store.beginRun(worker, 'host')
     const spec = { ticketId: worker.id, cwd, model, mode: 'implement', sandbox: 'workspace-write',
-      signal: controller.signal, prompt: 'report', timeoutMs: 3000, onEvent: (e: AgentEvent) => events.push(e) } as const
+      signal: controller.signal, prompt: 'report', timeoutMs: 6000, onEvent: (e: AgentEvent) => events.push(e) } as const
     const handle = await adapter.start(spec)
-    expect(await handle.done).toMatchObject({ ok: true, report, usage: { model, totalTokens: 9 } })
+    const result = await handle.done
+    expect(result).toMatchObject({ ok: true, report: tested, usage: { model, totalTokens: 9 } })
+    if (!result.ok || !result.report) throw Error('Missing worker report')
+    expect(await readFile(join(cwd, 'tested'), 'utf8')).toBe(process.version)
+    const host = await runVerification(cwd, ['npm test'], Config({ stateDir: dir }).verification, controller.signal,
+      async () => { expect(await readFile(join(cwd, '.git'), 'utf8')).toBe(pointer) })
+    expect(host).toMatchObject([{ isolation: 'bwrap', exitCode: 0, output: expect.stringContaining('worker-test-ok') }])
+    expect(summarizeVerification(true, host, result.report.tests)).toMatchObject({
+      integrityMismatch: false, gate0: { status: 'passed', executed: 1, workerReported: 1 },
+    })
     expect(handle.sandboxReceipt).toMatchObject({
       runtime: 'agy', enforcementLayer: 'outer-cage', tier: 'os-enforced-fs', degraded: false,
       capabilities: { gitMetadataPolicy: 'protected', tempDirPolicy: 'private', fsMode: 'workspace-write' },

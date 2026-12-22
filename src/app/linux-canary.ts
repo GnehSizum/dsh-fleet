@@ -89,11 +89,10 @@ async function agyLayout(root: string, empty: boolean) {
   const home = join(root, empty ? 'review-home' : 'worker-home')
   mkdirSync(home, { mode: 0o700 })
   writeFileSync(join(home, 'fixture'), '')
-  const cage = agyCage(empty ? undefined : join(root, 'wt'))
+  const cage = agyCage(empty ? undefined : join(root, 'wt'), undefined, 'canary')
   if (!cage.probeCapabilities()) throw Error('No cage')
   const args = cage.buildCageArgs()
-  // Keep production mounts, fd numbers, network namespace and seccomp unchanged.
-  // Only /agy's pinned executable and its command are replaced. Never load OAuth.
+  // Keep the synthetic filesystem probe independent of the worker test tools and OAuth.
   if (args.pop() !== 'acp') throw Error('Unknown cage command')
   args.push('-c', script, 'probe', empty ? 'empty' : 'worktree', root, empty ? 'read-only' : 'workspace-write', '/outside')
   const shell = openSync('/bin/sh', constants.O_RDONLY)
@@ -173,7 +172,7 @@ exec /codex sandbox -c "sandbox_mode=\\"$1\\"" -- /bin/sh -c "$2" probe codex /p
 export function fixtureConfig(runtime: 'agy' | 'codex' | 'grok', mode: WriteScope) {
   if (runtime === 'codex') return [codexEnv, codexArgs('/codex', mode)]
   if (runtime === 'agy') return [cageEnv, gitFixture, script,
-    agyCage('/probe/wt').buildCageArgs(), agyCage().buildCageArgs()]
+    agyCage('/probe/wt', undefined, 'canary').buildCageArgs(), agyCage().buildCageArgs()]
   return null
 }
 

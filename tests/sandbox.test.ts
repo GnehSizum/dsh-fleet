@@ -3,7 +3,7 @@ import { globSync, readFileSync } from 'node:fs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { cageArgs, hasAgyCage, spawnCagedAgy, worktreeGuard } from '../src/app/agy-cage.ts'
+import { agyCage, cageArgs, hasAgyCage, spawnCagedAgy, worktreeGuard } from '../src/app/agy-cage.ts'
 import { bwrapPreflight, bwrapProfile, LinuxBwrapCage } from '../src/app/linux-bwrap.ts'
 import { agySandbox, cliProfile, planCliSandbox, planSandbox, sandboxLaunchSchema, type RuntimeSandboxAdapter } from '../src/app/sandbox.ts'
 import { sandboxStatus } from '../src/app/sandbox-status.ts'
@@ -87,6 +87,14 @@ it('keeps probe, linked tree and empty review mount layouts separate', () => {
   expect(probe.slice(-3)).toEqual(['--', '/agy', '--version'])
   const args = cageArgs('/work/ticket').join(' ')
   expect(args).toContain('--share-net --cap-drop ALL')
+  expect(args).toContain('--ro-bind /bin/bash /bin/bash --ro-bind /usr/bin/env /usr/bin/env')
+  expect(args).toContain('--ro-bind-fd 8 /tools/node --ro-bind-fd 9 /tools/npm-lib --symlink /tools/npm-lib/bin/npm-cli.js /tools/npm')
+  expect(args).toContain('--setenv PATH /tools:/usr/bin:/bin')
+  expect(args).not.toContain(process.execPath)
+  for (const layout of [probe, cageArgs(), agyCage('/probe/wt', undefined, 'canary').buildCageArgs()]) {
+    expect(layout.join(' ')).not.toMatch(/\/tools\/|\/bin\/bash|\/usr\/bin\/env|npm_config/)
+    expect(layout.slice(layout.indexOf('--seccomp'), layout.indexOf('--chdir'))).toEqual(['--seccomp', '3'])
+  }
   expect(args).toContain('--bind-fd 6 /work/ticket --ro-bind-fd 7 /work/ticket/.git --remount-ro /')
   expect(args).toContain('--seccomp 3 --chdir /work/ticket -- /agy acp')
   expect(cageArgs()).not.toContain('/bin/sh')
