@@ -15,6 +15,7 @@ import type { AnswerRequest, AppendInputRequest, RetryRequest } from '../app/req
 import type { FleetQuota } from '../app/quota-probe.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 import { QuotaFooter, quotaEn, quotaZh } from './quota.tsx'
+import { SandboxDetails, SandboxReport, sandboxEn, sandboxRun, sandboxZh, type SandboxPolicyReport } from './sandbox.tsx'
 import type { TraceEvent } from '../app/trace.ts'
 import { executorKinds, grokEfforts, maxInputLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
 import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
@@ -44,6 +45,7 @@ const healthApi = '/fleet/api/health'
 const zh = {
   ...statusZh,
   ...quotaZh,
+  ...sandboxZh,
   teams: '团队', teamId: '团队 ID', noTeams: '暂无团队', teamError: '团队信息暂不可用', teamBudget: '已知用量 / 预算上限',
   teamUnlimited: '未设 token 上限', teamMetering: '计量观测（不影响验收）',
   teamFrozen: '冻结', teamIntegration: '集成', teamProduction: '生产验收', teamCancel: '取消团队', teamConfirm: '确认取消团队',
@@ -63,7 +65,7 @@ const zh = {
   limitsHint: '默认全局 4 槽，各池最多 2 槽。例如 Codex 和 DeepSeek 各占 2 槽时，Antigravity 也要等待。暂停或调低上限不会中断在途任务，只限制后续启动。',
   repoLimitHint: '部署配置 schedule.repoConcurrency 默认为 0。设为正整数后，各仓库轮流派工，每个仓库最多同时运行该数量的工单。',
   backoffHint: '临时错误退避期间仍显示运行中，但会释放槽位，到期重新排队。熔断不终止在途任务，后续启动或重试会被拒绝，符合条件时可降级。',
-  permissions: '权限摘要', scope: '派工上限', writable: '可写', readOnly: '只读', sandbox: '实际沙箱',
+  permissions: '权限摘要', scope: '派工上限', writable: '可写', readOnly: '只读', sandbox: '沙箱配置',
   toolPolicy: '工具策略（无独立沙箱保证）', tempRoots: '可写临时目录', noWrites: '不可写', executorManaged: '由执行器管理，范围未知',
   judgeRevision: '启动时审查修订号', delegateRevision: '派工时审查修订号', latestVerdict: '最近一次最终裁决',
   allow: '允许', deny: '拒绝', staleVerdict: '审查期间设置变更，原裁决失效', noVerdict: '暂无工具裁决记录',
@@ -166,6 +168,7 @@ const zh = {
 const en: Record<keyof typeof zh, string> = {
   ...statusEn,
   ...quotaEn,
+  ...sandboxEn,
   teams: 'Teams', teamId: 'Team ID', noTeams: 'No teams', teamError: 'Team information unavailable', teamBudget: 'Known usage / budget',
   teamUnlimited: 'No token limit', teamMetering: 'Metering (informational only)',
   teamFrozen: 'Frozen', teamIntegration: 'Integration', teamProduction: 'Production acceptance', teamCancel: 'Cancel team',
@@ -185,7 +188,7 @@ const en: Record<keyof typeof zh, string> = {
   limitsHint: 'By default there are 4 shared slots and a limit of 2 per pool. If Codex and DeepSeek each use 2, Antigravity must wait. Pausing or lowering limits leaves active tasks running and limits new starts.',
   repoLimitHint: 'The deployment setting schedule.repoConcurrency defaults to 0. Set a positive integer to rotate between repositories and cap concurrent tickets per repository.',
   backoffHint: 'Backoff releases the slot while the ticket still shows as running. Retries rejoin the queue. An open circuit leaves active tasks running and rejects new starts and retries. Eligible tasks may fall back.',
-  permissions: 'Permissions', scope: 'Dispatch limit', writable: 'Writable', readOnly: 'Read only', sandbox: 'Effective sandbox',
+  permissions: 'Permissions', scope: 'Dispatch limit', writable: 'Writable', readOnly: 'Read only', sandbox: 'Sandbox configuration',
   toolPolicy: 'Tool policy (no separate sandbox guaranteed)', tempRoots: 'Writable temporary paths', noWrites: 'None', executorManaged: 'Executor-managed, scope unknown',
   judgeRevision: 'Judge revision at launch', delegateRevision: 'Judge revision at dispatch', latestVerdict: 'Latest final verdict',
   allow: 'Allowed', deny: 'Denied', staleVerdict: 'Settings changed during review. Verdict expired.', noVerdict: 'No recorded tool verdict',
@@ -362,7 +365,7 @@ function usePolling<T>(path: string | undefined, revision: number, intervalMs = 
       stop()
       if (document.visibilityState !== 'visible') return
       void refresh()
-      timer = setInterval(() => { if (!pending.current) void refresh() }, intervalMs)
+      if (intervalMs > 0) timer = setInterval(() => { if (!pending.current) void refresh() }, intervalMs)
     }
     update()
     document.addEventListener('visibilitychange', update)
@@ -919,7 +922,17 @@ function AnswerCard({ attention, answer, saving, actionError, onEdit, onSubmit, 
   </form>
 }
 
-function PermissionSummary({ t, data: { ticket, permissions } }: { t: T; data: TicketDetailData }) {
+function SandboxQuery({ t, path, launch }: { t: T; path: string; launch: boolean }) {
+  // Both queries run the deployment preflight. Refresh on demand instead of repeatedly spawning probes.
+  const { data, error, refresh } = usePolling<SandboxPolicyReport>(path, 0, 0)
+  return <>
+    <SandboxReport t={t} data={data} error={error} launch={launch} />
+    <button type="button" onClick={() => void refresh()}>{t('refresh')}</button>
+  </>
+}
+
+function PermissionSummary({ t, data }: { t: T; data: TicketDetailData }) {
+  const { ticket, permissions } = data
   const [selected, setSelected] = useState<number>()
   const generation = selected ?? ticket.generation
   const run = permissions.find(entry => entry.generation === generation)
@@ -954,6 +967,9 @@ function PermissionSummary({ t, data: { ticket, permissions } }: { t: T; data: T
         {' · '}{verdict.reason === 'stale_verdict' ? t('staleVerdict') : verdict.reason}
       </> : t(mode || run?.kind === 'grok' ? 'nativeSandboxVerdict' : 'noVerdict')}</p>
     </div>
+    <SandboxDetails t={t} run={sandboxRun(data, generation)}>
+      {(path, launch) => <SandboxQuery t={t} path={path} launch={launch} />}
+    </SandboxDetails>
   </section>
 }
 
@@ -1710,6 +1726,11 @@ function Panel({ t, initialSession }: { t: T; initialSession?: string }) {
         <TeamPanel tab={activeTab} team={control.data?.team} revision={revision} t={t} onChange={refresh} />
         <DispatchSettings t={t} control={control} />
         <GlobalModelDefaults t={t} />
+        {activeTab === 'settings' && <section className="fleet-settings-section">
+          <SandboxDetails t={t}>
+            {(path, launch) => <SandboxQuery t={t} path={path} launch={launch} />}
+          </SandboxDetails>
+        </section>}
         <DispatchHelp t={t} />
       </div>
     </div>

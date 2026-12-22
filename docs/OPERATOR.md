@@ -43,6 +43,11 @@ Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队
 
 ### 沙箱策略报告
 
+派工台提供两个默认折叠的只读入口。展开时查询，展开后可点「刷新」重查。每次查询都会触发依赖预检，页面不定时轮询这两个入口。
+
+- 「设置 → 沙箱策略与依赖预检」列出实现工单的部署默认计划和 bwrap 诊断。先看可用性和原因，再读配置。即使预检通过，也不能据此认定某次运行已隔离或通过生产验收。
+- 「工单详情 → 权限摘要 → 沙箱启动回执」跟随代次选择器，默认查看当前代次。核对运行 ID 后再读声明。缺少运行 ID、没有有效回执或旧版缺失字段时显示「未记录」，不引用部署默认值补齐。查询失败时单独提示，可刷新重试。启动声明（Launch declaration）不能证明内核已执行策略。
+
 使用 Fleet 现有回环同源请求头 `x-fleet-request: 1` 访问 `GET /fleet/api/sandbox-policy`。接口只读，不接受策略覆盖，不执行模型命令，不查询登录凭据。无需更改 profile。现有 `codex.sandbox`、`agy.enabled`、`agy.isolation` 继续生效。S1 的分维度要求与 `allowDegraded` 仅供内部规划器使用，生产未开启降级。
 
 - `scope=implement-defaults` 下的 `executors.codex/grok/agy/ds` 展示部署默认的 enforcementLayer、tier、capabilities、degraded、available 和 reason。即使禁用或缺依赖，仍展示所配置的层。规划票及旧工单可能更严格。非 Linux 的原生 CLI 等级为 null。审批和工具裁决不改变等级。各项含义见[能力矩阵](CAPABILITY-MATRIX.md#s1-分维度声明)。

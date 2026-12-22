@@ -29,7 +29,7 @@
 
 ### S1 分维度声明
 
-[策略报告](OPERATOR.md#沙箱策略报告)以 implement 工单为默认视角。表中路径只描述项目挂载或约束来源，临时区与运行时状态单列。网络列描述 IP 目的地限制。
+派工台「设置 → 沙箱策略与依赖预检」的[策略报告](OPERATOR.md#沙箱策略报告)以 implement 工单为默认视角。单次启动声明在「工单详情 → 权限摘要 → 沙箱启动回执」按代次查看。两个入口均不提供内核执行证明或生产验收结论。表中路径只描述项目挂载或约束来源，临时区与运行时状态单列。网络列描述 IP 目的地限制。
 
 | 执行路径 | networkPolicy | credentialPolicy | pathPolicy | gitMetadataPolicy / tempDirPolicy |
 | --- | --- | --- | --- | --- |

@@ -689,6 +689,46 @@ export const panelStyles = `
 .fleet-panel .fleet-team-detail { display: grid; gap: .4rem; margin-block-start: .5rem; font-size: var(--fleet-label-size); }
 .fleet-panel .fleet-settings-section h2 { font-size: .875rem; font-weight: 600; letter-spacing: normal; }
 .fleet-panel .fleet-settings-page .fleet-muted { font-size: var(--fleet-label-size); }
+.fleet-panel .fleet-sandbox { min-inline-size: 0; overflow-wrap: anywhere; }
+.fleet-panel .fleet-sandbox > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--fleet-gap);
+  min-block-size: var(--fleet-target-min);
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.fleet-panel .fleet-sandbox > summary::before {
+  content: '';
+  flex: none;
+  inline-size: 6px;
+  block-size: 6px;
+  border-block-end: 1.5px solid;
+  border-inline-end: 1.5px solid;
+  transform: rotate(-45deg);
+}
+.fleet-panel .fleet-sandbox[open] > summary::before { transform: rotate(45deg); }
+.fleet-panel .fleet-sandbox > summary:focus-visible { outline: 2px solid var(--fleet-accent); outline-offset: 2px; }
+.fleet-panel .fleet-sandbox-body, .fleet-panel .fleet-sandbox-executors {
+  display: grid;
+  gap: .75rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+.fleet-panel .fleet-sandbox-body { margin-block-start: .5rem; }
+.fleet-panel .fleet-sandbox-body > button { justify-self: start; }
+.fleet-panel .fleet-sandbox-executors { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+.fleet-panel .fleet-sandbox section { border-block-start: 1px solid var(--fleet-line); padding-block-start: .75rem; }
+.fleet-panel .fleet-sandbox h3 { margin-block-end: .5rem; }
+.fleet-panel .fleet-sandbox-warning { color: var(--fleet-warning); }
+.fleet-panel .fleet-sandbox dl {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: .25rem var(--fleet-gap);
+  margin: 0;
+}
+.fleet-panel .fleet-sandbox dt { color: var(--fleet-muted); }
+.fleet-panel .fleet-sandbox dd { margin: 0; }
 .fleet-panel .fleet-settings-section input {
   min-block-size: var(--fleet-setting-height);
 }
