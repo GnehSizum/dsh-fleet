@@ -17,7 +17,11 @@ import type { TicketStage } from '../src/store/db.ts'
 
 it('shows Grok in the panel and supports filtering by its executor kind', () => {
   expect(agentLogos.grok.name).toBe('Grok')
-  expect(decodeURIComponent(agentLogos.grok.src)).toContain('viewBox="0 0 64 64"')
+  const [header, data] = agentLogos.grok.src.split(',')
+  expect(header).toBe('data:image/png;base64')
+  const png = Buffer.from(data, 'base64')
+  expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
+  expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([64, 64])
   expect(healthTicketFilters({ type: 'executor', kind: 'grok', reason: 'not_found' })).toMatchObject({ kind: 'grok' })
 })
 

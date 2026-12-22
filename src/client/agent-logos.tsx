@@ -1,4 +1,4 @@
-// Transparent brand marks and an original fish emblem for Grok.
+// Transparent brand marks.
 export const agentLogos = {
   codex: {
     name: 'Codex',
@@ -6,11 +6,7 @@ export const agentLogos = {
   },
   grok: {
     name: 'Grok',
-    src: 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-      <path fill="#80d7ff" stroke="#177eb3" stroke-width="2" stroke-linejoin="round" d="M15 32 3 19Q3 30 7 32Q3 36 3 45L15 35Q36 59 61 32Q39 5 15 32Z"/>
-      <path fill="#12557d" d="M43 28a3 3 0 1 0 6 0 3 3 0 0 0-6 0"/>
-      <path fill="none" stroke="#12557d" stroke-width="3.5" stroke-linecap="round" d="M38 24a10 10 0 1 0 3 9h-8m-9 7 17-18"/>
-    </svg>`),
+    src: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAFCElEQVR42u2ba4hVVRTHf3fUGV9N0owxI5qJZuqkZk2ZWlRIWTkGQdZElJBS4IcQNMIgipTIUIIIe9CTwMSIkQJDkoroaUVThJNOWgb2cBr1TmrmnZnbh7PE6/HsfV57nYLjgv3pnrP/63/22nuv14UzkmsZMSDH5GcAhaqckr8CmA78lFfyG4FCXsn/CDTklfwh4JY8kp8p5Df4f/gv9sE5wBRgLFAPDAXKwGHgDzmYdgBHHZLfCvQCk4GurAnXAC3AC0An0C+EbaMX+AZYC1wJVKVc+TJwb9bExwLrgD8jEA4be4CHgLoY+LOBorz/HZCZzzMSWA8cd0DcP/4CVgPDI5DvqXgvs4NvEdCtQNw/fgGuN+gwq2Lly8DOFFsosgwX56KcwTgKPAtMMFx1Rd/zK7TJjwLaUxDqj3gwdgOrgHMjHHiVc4/RPuh2xzzMngHuAKYCZ8tVXABqgSbgdnnmZ3lnL7AsZN9fHkC+DHyvfdjtinilbQTmxPQ7ChKxDQp57jLgoAH7RS3yg4CPIpDfJquqJc0W8mVguRbwmhDix4Clyp5mM3AgRI9WDeBZQJ8F9ICYu6ZcEvG6ne8auEpcVBNgEbj0f0K+DNzkGvyukMPuBmXyF8d0tBa6BC8AHRaw1crkpyeIK5a6VGCeBagDqFYm35XAyVrjUokNFqAFiuSnGchvF/+iaNFrsyslBkskFgTSrnjdTQX2+/D+9pl2E1Ay6LbblSJzLV/5PiXyFwWQ/0G2g1/etsQZ9S6UecQAUJIUl2tpkvRYJdZrlnjgbssCObmZNhsm/0SB/BTgd18SZFGEiNT0AVa6UGqHYfJ1jslP9pFvByZFfHefQcdXXCjWY5h8iWPyv1XMvV4O36jyoUHHrWkVG2gxrxsdkZ8E/CpzHgRuTTDHJoOO28PIhYnNwTnigPyFwPtAI/CFJEuSFC2PJdA/UrKwZPktbap5opBvwKsBXEXyiq2JaG9aCyhJInJowG91Kcl/IMmVFmCLgwxVkBTTWgCyP4NkfEJlL5CV75QIb4uDrTTBcjuk/gCdltg8iaLbJF831/Jx467+eTF1jyWPG07YrpjnwHjgc+Aax/5Dq3agNt8CcF0M8s9b9moaedOgW5+rWGCYRGFBIG0R3h+Nl+/XiBobgH+S+ABxpc3ylWeEXJWNivmCJy3W+aBLoJstQB+TQQEyQMbJFW2KVEe5BBuIPSG5MmPyVcB7Fn3e0AB9C3tWuCXDD/CwRZc+Sag4l8ewJyEPuzY7SwLEVlF+SQt4OfZyWGsG5JeItZUtvslILfBHDaCHgGuViVcDTxGeCldthwnqAtlHcKLSpcwGvo1Afq2mEgM4PVHZgdckESZ1eAXTOFdlQazqHaJ1kLSh3Am2gNMTomHh8PnA03I4nrCWl4HFeF0dDcAQvF7CeokM75R02F6iV4DejZk+iy0F4DNOrbgMsTw/DXgdnVa5oPu+Jotr5wTgcxZTu1pi+/4MiJfE+VJv9x0jHmC/OB82WcjJ5Kbm6MBr1FCXGuBT+dqLI75Ti9fO1qNAvBt4AN1K9Cn7/lU5wJK4uHVionscEO8UJ6w2y2BjFV5xcqaDoGWOhK1fYq7kVo7jwFfAE2LqBc1VDpJlwP14hcVdjjEH49UCxuF1fQ7jZAvsfry0+E7MeX51uQf4mpz+r+Y2cSrOyiP5eeKlVeeRfDNeE0Qu/0vXKKafWxnNGcmv/AsJ+2xpYKNxSAAAAABJRU5ErkJggg==',
   },
   agy: {
     name: 'Antigravity',
