@@ -55,6 +55,10 @@ it('runs a workspace task over a UTF-8 prompt file and reports the observed mode
   const observed = { ...usage, model: 'grok-4.7-build' }
   expect(await handle.done).toEqual({ ok: true, finalText: JSON.stringify(report),
     report: { state: 'ready', summary: '已完成' }, usage: observed })
+  if (process.platform === 'linux') expect(handle.sandboxReceipt).toMatchObject({
+    runtime: 'grok', tier: 'os-enforced-fs', enforcementLayer: 'native', degraded: false,
+    capabilities: { fsMode: 'workspace-write', gitMetadataPolicy: 'unverified' },
+  })
   expect(handle.externalId).toBe('run-1')
   expect(events).toContainEqual({ type: 'started', externalId: 'run-1' })
   expect(events).toContainEqual({ type: 'usage', ...observed })

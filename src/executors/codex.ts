@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { planCliSandbox } from '../app/sandbox.ts'
 import { maxModelLength } from '../contracts.ts'
 import type { AgentAdapter, AgentEvent, RunHandle, RunResult, StartSpec, TicketMode } from './adapter.ts'
 import { failure } from './adapter.ts'
@@ -171,6 +172,9 @@ export class CodexAdapter implements AgentAdapter {
         async cancel() {} }
     }
     if (signal.aborted) return aborted()
+    const plan = planCliSandbox(sandbox, {
+      runtime: 'codex', mode: resumeId ? 'resume' : autoReview ? 'auto-review' : 'explicit', version: capability.version,
+    })
     const previous = resumeId && this.store?.codexThreadUsage(spec.ticketId, resumeId)
     await mkdir(this.tempDir, { recursive: true, mode: 0o700 })
     const dir = await mkdtemp(join(this.tempDir, 'codex-'))
@@ -253,15 +257,14 @@ export class CodexAdapter implements AgentAdapter {
       let args: string[]
       if (resumeId) {
         args = ['exec', 'resume', resumeId, ...capability.disableArgs, '--json', '--skip-git-repo-check',
-          '-c', `sandbox_mode="${sandbox}"`, '-c', 'approval_policy="never"']
+          ...plan.args]
         if (effort) args.push('-c', `model_reasoning_effort=${effort}`)
         if (model) args.push('--model', model)
         args.push('-o', last, '--output-schema', schema, '-')
       } else {
-        // `-s` and `--approve-for-me` are mutually exclusive in Codex; auto-review pins its own sandbox.
         args = ['exec', ...capability.disableArgs, '--json', '-C', cwd, '--skip-git-repo-check',
           '-c', `model_reasoning_effort=${effort ?? 'medium'}`]
-        args.push(...(autoReview ? ['--approve-for-me'] : ['-s', sandbox]))
+        args.push(...plan.args)
         if (planning) args.push('-c', 'approval_policy="never"')
         if (model) args.push('--model', model)
         args.push('--output-schema', schema, '-o', last, '-')
@@ -288,6 +291,7 @@ export class CodexAdapter implements AgentAdapter {
     }
     const result = done().catch((error: Error) => failure('codex_error', error.message))
     return {
+      sandboxReceipt: plan.receipt,
       get externalId() { return externalId },
       done: result,
       async cancel(reason) {

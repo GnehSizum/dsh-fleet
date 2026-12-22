@@ -147,6 +147,10 @@ it.each([false, true])('enforces read-only and writes the strict plan schema (re
     const handle = resume ? await adapter.resume(planSpec, 'plan-thread') : await adapter.start(planSpec)
     const result = await handle.done
     expect(result, JSON.stringify(result)).toMatchObject({ ok: true, report: { plan: planningReport.plan } })
+    if (process.platform === 'linux') expect(handle.sandboxReceipt).toMatchObject({
+      runtime: 'codex', tier: 'os-enforced-fs', enforcementLayer: 'native', version: 'codex-cli test',
+      capabilities: { fsMode: 'read-only', gitMetadataPolicy: 'unverified' }, degraded: false,
+    })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

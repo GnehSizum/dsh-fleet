@@ -582,7 +582,10 @@ it.runIf(hasAgyCage())('runs fake ACP with only the linked worktree writable acr
   const binary = join(dir, '.local/bin/agy')
   for (const path of ['.local/bin', '.ssh', '.aws']) await mkdir(join(dir, path), { recursive: true })
   await symlink(repo, join(cwd, 'escape'))
-  const blocked = [repo, other.dir, dir, dir + '/.ssh', dir + '/.aws', repo + '/.git', cwd + '/escape']
+  const pointer = await readFile(join(cwd, '.git'), 'utf8')
+  const gitdir = pointer.trim().slice('gitdir: '.length)
+  expect(gitdir.startsWith(join(repo, '.git/worktrees') + '/')).toBe(true)
+  const blocked = [repo, gitdir, other.dir, dir, dir + '/.ssh', dir + '/.aws', repo + '/.git', cwd + '/escape']
   await writeFile(binary, `#!/bin/sh
 set -eu
 case "$*" in
@@ -593,7 +596,7 @@ esac
 for d in ${blocked.map(path => "'" + path + "'").join(' ')}; do
   if (echo bad > "$d/probe") 2>/dev/null; then exit 2; fi
 done
-[ ! -e '${repo}/README.md' ] && [ ! -e '${other.dir}/README.md' ] || exit 3
+[ ! -e '${gitdir}/HEAD' ] && [ ! -e '${repo}/README.md' ] && [ ! -e '${other.dir}/README.md' ] || exit 3
 if (echo bad > .git) 2>/dev/null || (echo bad > /adc.json) 2>/dev/null; then exit 4; fi
 [ ! -e /adc.json ] && [ ! -e /tmp/no-bus ] && [ "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/tmp/no-bus ] || exit 8
 token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
@@ -629,7 +632,13 @@ printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"mode
     const runId = store.beginRun(worker, 'host')
     const spec = { ticketId: worker.id, cwd, model, mode: 'implement', sandbox: 'workspace-write',
       signal: controller.signal, prompt: 'report', timeoutMs: 3000, onEvent: (e: AgentEvent) => events.push(e) } as const
-    expect(await (await adapter.start(spec)).done).toMatchObject({ ok: true, report, usage: { model, totalTokens: 9 } })
+    const handle = await adapter.start(spec)
+    expect(await handle.done).toMatchObject({ ok: true, report, usage: { model, totalTokens: 9 } })
+    expect(handle.sandboxReceipt).toMatchObject({
+      runtime: 'agy', enforcementLayer: 'outer-cage', tier: 'os-enforced-fs', degraded: false,
+      capabilities: { gitMetadataPolicy: 'protected', tempDirPolicy: 'private', fsMode: 'workspace-write' },
+    })
+    expect(await readFile(join(cwd, '.git'), 'utf8')).toBe(pointer)
     expect(await readFile(join(cwd, 'result'), 'utf8')).toBe('ok\n')
     expect(events.some(e => e.type === 'spawned')).toBe(true)
     expect(store.listAudit(worker.id, 10)).toContainEqual(expect.objectContaining({

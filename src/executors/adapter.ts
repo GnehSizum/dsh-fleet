@@ -1,3 +1,4 @@
+import type { IsolationReceipt } from '../app/sandbox.ts'
 import { redact } from '../app/redact.ts'
 import type { Report, Usage } from '../reports/schema.ts'
 import type { ToolCall } from '../permissions/policy.ts'
@@ -62,6 +63,7 @@ export interface AgentAdapter {
 }
 
 export interface RunHandle {
+  readonly sandboxReceipt?: IsolationReceipt
   readonly externalId: string
   done: Promise<RunResult>
   cancel(reason: string): Promise<void>

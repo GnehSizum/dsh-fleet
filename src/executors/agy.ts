@@ -339,6 +339,7 @@ export class AgyAdapter implements AgentAdapter {
 
     const result = done()
     return {
+      sandboxReceipt: transport.sandboxReceipt,
       get externalId() { return externalId || resumeId || '' },
       done: result,
       async cancel(reason) {

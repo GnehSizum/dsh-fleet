@@ -5,6 +5,7 @@ import type { ReasoningEffort } from '../contracts.ts'
 import { ProcessStop, runProcess } from '../executors/process.ts'
 import { tokens, type TokenSummary } from '../store/cost.ts'
 import { modelIdentity } from './model-identity.ts'
+import { planCliSandbox } from './sandbox.ts'
 import { verdictSchema } from './review.ts'
 import { verifierPrefix, verifierPrompt } from './verifier.ts'
 
@@ -57,7 +58,8 @@ export async function runCodexVerifier(evidence: object, model: string | undefin
     const path = join(root, 'verdict.json')
     await mkdir(cwd, { mode: 0o700 })
     await writeFile(path, JSON.stringify(schema), { mode: 0o600 })
-    const args = ['-a', 'never', 'exec', '-s', 'read-only', '--ephemeral', '--no-subagents',
+    const plan = planCliSandbox('read-only', { runtime: 'codex', mode: 'explicit' })
+    const args = ['-a', 'never', 'exec', ...plan.args, '--ephemeral', '--no-subagents',
       '--disable', 'multi_agent', '--disable', 'multi_agent_v2', '--disable', 'shell_tool',
       '--disable', 'apps', '--disable', 'hooks', '--ignore-user-config', '--ignore-rules',
       '--skip-git-repo-check', '--json', '--output-schema', path, '-m', verifier.model]

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
+import { agySandbox, planSandbox, type IsolationReceipt } from '../app/sandbox.ts'
 import type { ProcessIdentity } from './adapter.ts'
 import { processIdentity, signalProcessGroup } from './process.ts'
 
@@ -9,6 +10,7 @@ type RpcNotification = { method: string; params?: unknown }
 type RpcResponse = { id: RpcId; result?: unknown; error?: { code?: number; message?: string; data?: unknown } }
 
 export interface AcpTransport {
+  sandboxReceipt?: IsolationReceipt
   isolation?: 'bwrap-worktree'
   identity?: ProcessIdentity
   input: Writable
@@ -23,7 +25,8 @@ const forwardedEnv = ['PATH', 'HOME', 'LANG', 'http_proxy', 'https_proxy', 'all_
 export function spawnAcp(cwd: string): AcpTransport {
   const env = Object.fromEntries(forwardedEnv.map((key) => [key, process.env[key]]))
   env.AGY_CLI_DISABLE_AUTO_UPDATE = '1'
-  const child = spawn('agy', ['acp'], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  const plan = planSandbox({ fsMode: 'workspace-write', requiredTier: 'tool-policy' }, agySandbox)
+  const child = spawn('agy', plan.args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
   const identity = processIdentity(child.pid)
   let stderr = ''
   let error: Error | undefined
@@ -34,7 +37,7 @@ export function spawnAcp(cwd: string): AcpTransport {
   const closed = new Promise<{ code: number | null; stderr: string; error?: Error }>((resolve) => {
     child.once('close', (code) => resolve({ code, stderr, error }))
   })
-  return { input: child.stdin, output: child.stdout, identity, closed,
+  return { sandboxReceipt: plan.receipt, input: child.stdin, output: child.stdout, identity, closed,
     signal: (signal) => signalProcessGroup(child, signal) }
 }
 

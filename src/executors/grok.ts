@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { grokEffortSchema } from '../app/model-settings.ts'
+import { planCliSandbox } from '../app/sandbox.ts'
 import { maxModelLength } from '../contracts.ts'
 import { parseReport } from '../reports/parse.ts'
 import { codexPlanReportSchema, codexReportSchema, usageSchema } from '../reports/schema.ts'
@@ -67,6 +68,7 @@ export class GrokAdapter implements AgentAdapter {
 
     // Leave room for the terminating NUL in a Unix socket address, including on macOS.
     const root = Buffer.byteLength(join(this.tempDir, 'grok-XXXXXX/leader.sock')) > 103 ? tmpdir() : this.tempDir
+    const plan = planCliSandbox(mode === 'plan' ? 'read-only' : spec.sandbox, { runtime: 'grok' })
     let dir: string | undefined
     let child: ReturnType<typeof runProcess>
     try {
@@ -75,7 +77,7 @@ export class GrokAdapter implements AgentAdapter {
       const promptFile = join(dir, 'prompt.txt')
       await writeFile(promptFile, prompt, { mode: 0o600 })
       const args = [
-        '--sandbox', mode === 'plan' || spec.sandbox === 'read-only' ? 'read-only' : 'workspace',
+        ...plan.args,
         '--permission-mode', 'bypassPermissions', '--disable-web-search', '--no-subagents', '--no-memory',
         '--leader-socket', join(dir, 'leader.sock'), '--cwd', cwd,
       ]
@@ -140,6 +142,7 @@ export class GrokAdapter implements AgentAdapter {
     const done = finish().finally(() => rm(dir, { recursive: true, force: true }))
       .catch(() => failure('grok_error', 'Grok temporary directory cleanup failed'))
     return {
+      sandboxReceipt: plan.receipt,
       get externalId() { return externalId },
       done,
       async cancel() {
