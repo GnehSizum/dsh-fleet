@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.tsx'
 import { agentLogos } from '../src/client/agent-logos.tsx'
 import { panelStyles } from '../src/client/panel-styles.ts'
+import { createSeaMotion, seaApex, seaLayout } from '../src/client/sea-motion.ts'
 import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
 import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
@@ -60,6 +61,68 @@ it('keeps the swimming poses inside the school bounds without carrying the breac
     // Both the snout and the moving flukes survive the foam filter.
     expect(ink.some(k => k % whaleColumns < 30 && cells[k] >= 5)).toBe(true)
     expect(ink.some(k => k % whaleColumns >= 68 && cells[k] >= 5)).toBe(true)
+  }
+})
+
+it('enlarges the breach within the measured gap and mirrors only between breaches', () => {
+  for (const [width, gap] of [[254, 144], [390, 144], [720, 202], [1180, 244]]) {
+    const { cell, row, surface, scene } = seaLayout(width, gap)
+    expect(cell).toBeGreaterThan(Math.min(scene / 57, width / whaleColumns))
+    expect(43 * cell).toBeLessThan(width / 2)
+    expect(surface - 19.5 * row - cell).toBeGreaterThan(0)
+    expect(surface + 4.5 * row + cell).toBeLessThan(gap)
+  }
+  for (const value of [0, 0.999]) {
+    const { breach } = createSeaMotion(() => value)
+    expect(breach(seaApex).position).toBe(51)
+    expect(breach(seaApex).mirror).toBe(value ? 1 : -1)
+    for (let t = 9; t <= 108; t += 9) {
+      expect(breach(t - 0.1).position).toBeGreaterThan(110)
+      expect(breach(t + 0.1).position).toBeLessThan(8)
+    }
+  }
+})
+
+it('keeps all six fish swimming head first through fades, turns and loop boundaries', () => {
+  let seed = 17
+  const { school } = createSeaMotion(() => ((seed = Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32)
+  for (const [width, gap] of [[254, 144], [390, 144], [720, 202], [1180, 244]]) {
+    const layout = seaLayout(width, gap)
+    for (const side of [0, 1]) {
+      const left = side * width / 2
+      const right = left + width / 2
+      const step = layout.steps[side]
+      const headings = new Set<string>()
+      let last = school(0, side, layout)
+      const initial = last
+      let minForward = Infinity
+      let clearance = Infinity
+      let maxFade = 0
+      for (let frame = 1; frame <= 150 * 30; frame++) {
+        const current = school(frame / 30, side, layout)
+        const { x, depth, direction, alpha, fish } = current
+        if (alpha && last.alpha) minForward = Math.min(minForward, direction * (x - last.x))
+        clearance = Math.min(clearance, x - left - 26 * step, right - x - 26 * step,
+          gap - layout.surface - depth - 18.5 * step)
+        maxFade = Math.max(maxFade, Math.abs(alpha - last.alpha))
+        for (const [j, small] of fish.entries()) {
+          const before = last.fish[j]
+          maxFade = Math.max(maxFade, Math.abs(small.alpha - before.alpha))
+          if (!small.alpha) continue
+          headings.add(small.glyph)
+          const facing = small.glyph === '><>' ? 1 : -1
+          clearance = Math.min(clearance, small.x - left - 16, right - small.x - 16,
+            facing * (x - small.x) - 26 * step, gap - layout.surface - small.depth - 8)
+          if (before.alpha) minForward = Math.min(minForward, facing * (small.x - before.x))
+        }
+        last = current
+      }
+      expect(school(0, side, layout)).toEqual(initial)
+      expect(headings).toEqual(new Set(['><>', '<><']))
+      expect(minForward).toBeGreaterThan(0)
+      expect(clearance).toBeGreaterThan(0)
+      expect(maxFade).toBeLessThan(0.06)
+    }
   }
 })
 
