@@ -29,13 +29,30 @@ export function breachColumn(column: number, foamScale: number) {
   return offset - Math.sign(offset) * Math.max(0, Math.abs(offset) - 32) * (1 - foamScale)
 }
 
-// Undo the arch of the airborne poses and propagate a stroke from the
-// snout to the flukes. All distances here are in local character cells.
-export function swimBend(column: number, stroke: number, pitch: number) {
-  const rear = fade((column + 6) / 29)
-  const arch = 4 * fade(-column / 22) + 8 * rear
-  const wave = Math.sin(stroke - (column + 24) * 0.052)
-  return pitch * column - arch + (1.4 + 7.1 * rear) * wave
+// A single travelling wave grows from the shoulders to the tail stock.
+// Place each cross-section along the normal. Beyond the stock continue
+// along its tangent so both tips rotate together without bending the fin.
+export function swimColumn(i: number, swimmer: { tailPhase: number; pitch: number; direction: number }) {
+  const { tailPhase, pitch, direction } = swimmer
+  const amplitude = 4.8
+  const lag = 1.5
+  const u = Math.max(0, Math.min(1, (i - 10) / 30))
+  const phase = tailPhase + lag * (1 - u)
+  const envelope = fade(u)
+  const wave = Math.sin(phase)
+  // Derivative of pitch * x + amplitude * envelope * sin(phase), in cells per column.
+  const slope = pitch + amplitude * (6 * u * (1 - u) * wave - lag * envelope * Math.cos(phase)) / 30
+  const cos = 1 / Math.sqrt(1 + slope * slope)
+  const sin = slope * cos
+  const x = Math.min(i, 40) - 24
+  const fin = Math.max(0, i - 40)
+  // The resting silhouette faces left. Mirror positions and normals together.
+  return {
+    x: -direction * (x + fin * cos),
+    y: pitch * x + amplitude * envelope * wave + fin * sin,
+    nx: direction * sin,
+    ny: cos,
+  }
 }
 
 // A pass owns its direction until every member has faded out. Sample once
@@ -82,7 +99,7 @@ export function createSeaMotion(random = Math.random) {
     const u = clock % 1
     const stroke = u * period * beat + phase
     const wave = stroke * 0.32
-    const flukes = stroke - 2.4
+    const tailPhase = stroke - 2.4
     // Reserve the whole formation, including its trailing fish, in one half.
     const gap = Math.min(40, width * 0.041)
     const edge = Math.min(52, width * 0.05)
@@ -92,7 +109,7 @@ export function createSeaMotion(random = Math.random) {
     // Push as the flukes sweep through neutral, coast at each reversal.
     // Even with a delayed beat the glide derivative stays at least 0.32.
     function forward(lag: number) {
-      const glide = u + 0.68 * Math.sin(2 * flukes - lag) / (2 * period * beat)
+      const glide = u + 0.68 * Math.sin(2 * tailPhase - lag) / (2 * period * beat)
       const distance = edge + radius + trail + travel * (0.58 * fade(u) + 0.42 * glide)
       return side * width / 2 + (direction > 0 ? distance : width / 2 - distance)
     }
@@ -100,9 +117,7 @@ export function createSeaMotion(random = Math.random) {
     const opacity = (delay: number) => fade((u - arrival - delay) / 0.12) * fade((departure + delay - u) / 0.12)
     return {
       x: forward(0), depth, direction, alpha: opacity(0),
-      // Later atlas poses lift the flukes (negative canvas y).
-      pose: 0.5 - 0.5 * Math.sin(flukes),
-      stroke, pitch: -0.055 * Math.cos(wave),
+      tailPhase, pitch: -0.055 * Math.cos(wave),
       fish: [0, 1, 2].map(j => ({
         glyph: direction > 0 ? '><>' : '<><',
         x: forward(j + 1) - direction * (radius + gap * (j === 1 ? 1.15 : 1.8)),

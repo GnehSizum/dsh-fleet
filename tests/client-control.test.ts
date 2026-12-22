@@ -3,8 +3,8 @@ import { expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.tsx'
 import { agentLogos } from '../src/client/agent-logos.tsx'
 import { panelStyles } from '../src/client/panel-styles.ts'
-import { breachColumn, createSeaMotion, seaApex, seaLayout, swimBend } from '../src/client/sea-motion.ts'
-import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
+import { breachColumn, createSeaMotion, seaApex, seaLayout, swimColumn } from '../src/client/sea-motion.ts'
+import { readWhaleFrame, swimColumns, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
 import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
 import { isNarrow } from '../src/client/layout.ts'
 import { ticketAction } from '../src/app/control.ts'
@@ -46,23 +46,45 @@ it('decodes complete whale grids and clears the reused buffer between breaches',
   expect(cells.some(Boolean)).toBe(false)
 })
 
-it('keeps the swimming poses inside the school bounds without carrying the breach spray', () => {
-  const poses = swimmingWhaleFrames()
-  expect(poses).toHaveLength(7)
-  const source = new Uint8Array(whaleColumns * whaleRows)
-  for (const [index, cells] of poses.entries()) {
-    readWhaleFrame(48 + index, source)
-    expect(cells.every((level, k) => !level || level === source[k])).toBe(true)
-    const ink = [...cells.keys()].filter(k => cells[k])
-    const columns = ink.map(k => k % whaleColumns)
-    expect(Math.min(...columns)).toBeGreaterThanOrEqual(24)
-    expect(Math.max(...columns)).toBeLessThan(74)
-    expect(ink.every(k => k >= 2 * whaleColumns && k < 22 * whaleColumns)).toBe(true)
-    expect(ink.every(k => k < 15 * whaleColumns || k % whaleColumns < 45 || k % whaleColumns >= 66)).toBe(true)
-    // Both the snout and the moving flukes survive the foam filter.
-    expect(ink.some(k => k % whaleColumns < 30 && cells[k] >= 5)).toBe(true)
-    expect(ink.some(k => k % whaleColumns >= 68 && cells[k] >= 5)).toBe(true)
+it('joins the horizontal silhouette through the tail stock and preserves the fork throughout a stroke', () => {
+  const tip = swimColumns.length - 1
+  for (let i = 1; i <= tip; i++) {
+    expect(swimColumns[i].some(cell => swimColumns[i - 1].some(other => cell.offset === other.offset))).toBe(true)
   }
+  const tips = swimColumns[tip].map(cell => cell.offset)
+  expect(Math.min(...tips)).toBeLessThan(-4)
+  expect(Math.max(...tips)).toBeGreaterThan(4)
+  expect(tips.every(offset => Math.abs(offset) > 3)).toBe(true)
+
+  let reach = 0
+  let height = 0
+  let turn = 0
+  for (const pitch of [-0.055, 0, 0.055]) {
+    for (let frame = 0; frame < 72; frame++) {
+      const pose = { direction: -1, pitch, tailPhase: frame * Math.PI / 36 }
+      const root = swimColumn(40, pose)
+      const end = swimColumn(tip, pose)
+      // Both tips follow the same tangent, without stretching or shearing.
+      expect(end.x - root.x).toBeCloseTo((tip - 40) * root.ny)
+      expect(end.y - root.y).toBeCloseTo(-(tip - 40) * root.nx)
+      expect(end.nx).toBe(root.nx)
+      expect(end.ny).toBe(root.ny)
+      let last = swimColumn(0, pose)
+      for (const [i, column] of swimColumns.entries()) {
+        const current = swimColumn(i, pose)
+        turn = Math.max(turn, Math.abs(current.nx - last.nx))
+        for (const { offset } of column) {
+          reach = Math.max(reach, Math.abs(current.x + offset * current.nx))
+          height = Math.max(height, Math.abs(current.y + offset * current.ny))
+        }
+        last = current
+      }
+    }
+  }
+  expect(turn).toBeLessThan(0.05)
+  // Include glyph edges in the reserved school bounds.
+  expect(reach + 1.5).toBeLessThan(26)
+  expect(height + 1.5).toBeLessThan(15)
 })
 
 it('enlarges the breach within the measured gap and mirrors only between breaches', () => {
@@ -112,37 +134,37 @@ it('holds one random crossing per breach and fits even the outermost foam inside
   }
 })
 
-it('propagates a smooth stroke through the body and keeps the moving flukes above the tabs', () => {
+it('leads the tail with the body and sweeps smoothly through neutral in either direction', () => {
   const layout = seaLayout(1180, 244)
   for (const value of [0, 0.999]) {
     const { school } = createSeaMotion(() => value)
     const swings: number[] = []
     let maxChange = 0
-    let clearance = Infinity
     for (let frame = 0; frame <= 150; frame++) {
-      const { stroke, pitch, depth, pose } = school(frame / 30, 0, layout)
-      const bend = (column: number) => swimBend(column, stroke, pitch)
-      // Subtract pitch and translation by comparing against the chord.
-      const swing = bend(22) + bend(-22) - 2 * bend(0)
+      const pose = school(frame / 30, 0, layout)
+      const head = swimColumn(0, pose)
+      const tail = swimColumn(40, pose)
+      const tip = swimColumn(47, pose)
+      expect((head.x - tip.x) * pose.direction).toBeGreaterThan(46)
+      const swing = tip.y - 23 * pose.pitch
       if (frame) maxChange = Math.max(maxChange, Math.abs(swing - swings[frame - 1]))
       swings.push(swing)
-      // The last fluke row is 21. Allow another 1.5 cells for glyphs.
-      for (let column = 18.5; column <= 25.5; column++) {
-        const bottom = layout.surface + depth + layout.steps[0] * (9.5 * 1.5 + bend(column) + 1.5)
-        clearance = Math.min(clearance, 244 - bottom)
+      if (Math.abs(Math.sin(pose.tailPhase)) < 0.1) {
+        const down = Math.sign(Math.cos(pose.tailPhase))
+        expect((swimColumn(24, pose).y - tail.y + 16 * pose.pitch) * down).toBeGreaterThan(0)
+        expect((tip.y - tail.y - 7 * pose.pitch) * down).toBeLessThan(0)
       }
-      if (pose > 0.95) expect(bend(22)).toBeLessThan(-12)
-      if (pose < 0.05) expect(bend(22)).toBeGreaterThan(-3)
     }
-    expect(Math.max(...swings) - Math.min(...swings)).toBeGreaterThan(12)
-    expect(maxChange).toBeLessThan(2)
-    expect(clearance).toBeGreaterThan(0)
+    expect(Math.max(...swings) - Math.min(...swings)).toBeGreaterThan(9)
+    expect(maxChange).toBeLessThan(0.7)
   }
 })
 
 it('keeps all six fish swimming head first through fades, turns and loop boundaries', () => {
   let seed = 17
-  const { school } = createSeaMotion(() => ((seed = Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32)
+  const random = vi.fn(() => ((seed = Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32)
+  const { school } = createSeaMotion(random)
+  random.mockClear()
   for (const [width, gap] of [[254, 144], [390, 144], [720, 202], [1180, 244]]) {
     const layout = seaLayout(width, gap)
     for (const side of [0, 1]) {
@@ -158,9 +180,13 @@ it('keeps all six fish swimming head first through fades, turns and loop boundar
       for (let frame = 1; frame <= 150 * 30; frame++) {
         const current = school(frame / 30, side, layout)
         const { x, depth, direction, alpha, fish } = current
-        if (alpha && last.alpha) minForward = Math.min(minForward, direction * (x - last.x))
+        if (alpha && last.alpha) {
+          const head = x + step * swimColumn(0, current).x
+          const before = last.x + step * swimColumn(0, last).x
+          minForward = Math.min(minForward, direction * (head - before))
+        }
         clearance = Math.min(clearance, x - left - 26 * step, right - x - 26 * step,
-          gap - layout.surface - depth - 18.5 * step)
+          layout.surface + depth - 15 * step, gap - layout.surface - depth - 15 * step)
         maxFade = Math.max(maxFade, Math.abs(alpha - last.alpha))
         for (const [j, small] of fish.entries()) {
           const before = last.fish[j]
@@ -175,6 +201,7 @@ it('keeps all six fish swimming head first through fades, turns and loop boundar
         last = current
       }
       expect(school(0, side, layout)).toEqual(initial)
+      expect(random).not.toHaveBeenCalled()
       expect(headings).toEqual(new Set(['><>', '<><']))
       expect(minForward).toBeGreaterThan(0)
       expect(clearance).toBeGreaterThan(0)

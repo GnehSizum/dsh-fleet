@@ -28,8 +28,8 @@ import { useNarrow } from './layout.ts'
 import { AgentLogo, agentLogos } from './agent-logos.tsx'
 import { statusEn, statusLabel, statusZh } from './status.ts'
 import { panelStyles } from './panel-styles.ts'
-import { breachColumn, createSeaMotion, seaApex, seaLayout, swimBend } from './sea-motion.ts'
-import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from './whale-frames.ts'
+import { breachColumn, createSeaMotion, seaApex, seaLayout, swimColumn } from './sea-motion.ts'
+import { readWhaleFrame, swimColumns, whaleColumns, whaleRows } from './whale-frames.ts'
 import { executionConfigFields, PlanDetails, ticketModeLabel, ticketReportEn, ticketReportZh } from './ticket-report.tsx'
 
 const ns = 'dshFleet'
@@ -2039,8 +2039,6 @@ function FleetSeaArt() {
     let colors = SEA_DAY
     const ink = new Uint8Array(whaleColumns * whaleRows)
     const nextInk = new Uint8Array(ink.length)
-    const poses = swimmingWhaleFrames()
-    const bends = new Float32Array(whaleColumns)
     const motion = createSeaMotion()
     let sampled = -1
     let width = 0
@@ -2072,28 +2070,18 @@ function FleetSeaArt() {
         sampled = index
       }
       ctx.font = whaleFont
-      paintPose(ink, nextInk, position - index, center, surface, cell * mirror)
-    }
-
-    function paintPose(from: Uint8Array, to: Uint8Array, mix: number, x: number, y: number, step: number, swimmer?: ReturnType<typeof motion.school>) {
-      if (swimmer && !swimmer.alpha) return
-      const spacing = swimmer ? Math.abs(step) * 1.5 : row
-      if (swimmer) {
-        for (let i = 0; i < whaleColumns; i++) {
-          bends[i] = Math.abs(step) * swimBend(i + 0.5 - whaleColumns / 2, swimmer.stroke, swimmer.pitch)
-        }
-      }
+      const mix = position - index
       let lastColor = ''
       // Mirror only the column positions. Every glyph stays upright.
       for (let j = 0; j < whaleRows; j++) {
-        const depth = j + 0.5 - (swimmer ? 12 : 22)
-        const baseline = y + depth * spacing
-        const fade = swimmer ? 1 : Math.min(1, Math.max(0, (5 - depth) / 9))
+        const depth = j + 0.5 - 22
+        const baseline = surface + depth * row
+        const fade = Math.min(1, Math.max(0, (5 - depth) / 9))
         if (!fade) continue
         for (let i = 0; i < whaleColumns; i++) {
           const k = j * whaleColumns + i
-          if (!from[k] && !to[k]) continue
-          const level = from[k] + (to[k] - from[k]) * mix
+          if (!ink[k] && !nextInk[k]) continue
+          const level = ink[k] + (nextInk[k] - ink[k]) * mix
           const opacity = Math.min(1, (level / 5.2) ** 2) * fade
           if (opacity < 0.06) continue
           const color = level >= 5 ? colors.deep : level >= 4 ? colors.blue : colors.sky
@@ -2101,9 +2089,9 @@ function FleetSeaArt() {
             ctx.fillStyle = color
             lastColor = color
           }
-          ctx.globalAlpha = opacity * (swimmer?.alpha ?? 1)
-          const dx = swimmer ? i + 0.5 - whaleColumns / 2 : breachColumn(i, layout.foamScale)
-          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], x + dx * step, baseline + (swimmer ? bends[i] : 0))
+          ctx.globalAlpha = opacity
+          const dx = breachColumn(i, layout.foamScale)
+          ctx.fillText(SEA_CODE[(i + j * 23) % SEA_CODE.length], center + dx * cell * mirror, baseline)
         }
       }
     }
@@ -2137,10 +2125,23 @@ function FleetSeaArt() {
       for (let side = 0; side < school.length; side++) {
         const { step, font, fish } = school[side]
         const swimmer = motion.school(t, side, layout)
-        const pose = (poses.length - 1) * swimmer.pose
-        const index = Math.floor(pose)
-        ctx.font = font
-        paintPose(poses[index], poses[Math.ceil(pose)], pose - index, swimmer.x, surface + swimmer.depth, -swimmer.direction * step, swimmer)
+        if (swimmer.alpha) {
+          ctx.font = font
+          let lastLevel = 0
+          for (let i = 0; i < swimColumns.length; i++) {
+            const { x, y, nx, ny } = swimColumn(i, swimmer)
+            for (const { offset, level, glyph } of swimColumns[i]) {
+              if (level !== lastLevel) {
+                ctx.fillStyle = level === 5 ? colors.deep : level === 4 ? colors.blue : colors.sky
+                ctx.globalAlpha = swimmer.alpha * (level / 5.2) ** 2
+                lastLevel = level
+              }
+              ctx.fillText(SEA_CODE[glyph % SEA_CODE.length],
+                swimmer.x + step * (x + offset * nx),
+                surface + swimmer.depth + step * (y + offset * ny))
+            }
+          }
+        }
 
         for (let j = 0; j < fish.length; j++) {
           const small = swimmer.fish[j]

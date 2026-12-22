@@ -26,25 +26,32 @@ export function readWhaleFrame(frame: number, cells: Uint8Array) {
   return offset
 }
 
-// Around the apex the head and flukes are level. Exclude the plume below
-// the belly and the waterline so swimming whales carry no surface spray.
-export function swimmingWhaleFrames() {
-  return Array.from({ length: 7 }, (_, index) => {
-    const cells = new Uint8Array(whaleColumns * whaleRows)
-    readWhaleFrame(48 + index, cells)
-    for (let j = 0; j < whaleRows; j++) {
-      for (let i = 0; i < whaleColumns; i++) {
-        const k = j * whaleColumns + i
-        // The flukes rise three rows across these poses. Keep their soft
-        // edges but discard the detached bright droplets under the back.
-        const underBack = j >= 15 && i >= 45
-        const fluke = i >= 66 && i <= 73 && j <= 21 - index / 2
-        if (j >= 22 || cells[k] < 3 || (underBack && (!fluke || cells[k] < 4))) cells[k] = 0
-      }
-    }
-    return cells
-  })
-}
+// Horizontal swimmer, facing left. Shades use the breach palette. The
+// centre line is row 8 and the narrow tail stock ends at column 40.
+const swimmer = [
+  '                         34',
+  '                       4554',
+  '                     45554',
+  '           34445555555555543',
+  '       345555555555555555555543               34',
+  '    3455555555555555555555555555543         3454',
+  '  455555544444444455555555555555555543    35554',
+  ' 555555555555555555555555555555555555555555554',
+  '4555555  555555555555555555555555555555555554',
+  '4555555555555555555544444444444455554444455554',
+  ' 3444455555444555555544444333333          45554',
+  '    3333444443455555443333                  3454',
+  '        333333345555543                        4',
+  '                 455554',
+  '                   34454',
+  '                      34',
+]
+
+export const swimColumns = Array.from({ length: 48 }, (_, i) =>
+  swimmer.flatMap((line, j) => {
+    const level = Number(line[i])
+    return level ? [{ level, offset: (j - 8) * 1.35, glyph: i + j * 23 }] : []
+  }))
 
 const frames = [
   "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB5CBBBB.",
