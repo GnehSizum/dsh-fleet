@@ -59,6 +59,22 @@ Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队
 
 [本机复验](SANDBOX-S2-EGRESS.md)仅限独占回环假服务和受控 `.test` 名。发现直连、目标越权、泄漏或残留时立即断开实验，等待进程退出，检查连接和临时目录，必要时撤销授权。
 
+### S3-A 执行证据
+
+显式离线测试在已装锁定依赖的源码树执行。第一条只用模拟结果，第二条额外要求 Linux x64、/usr/bin/bwrap、Git、可用用户命名空间与可信 PATH 下的原生 Codex 或支持的 npm Linux x64 布局。显式本机测试在依赖缺失时会失败，普通测试跳过三项本机用例。均不需要登录或模型。
+
+```sh
+pnpm test tests/sandbox-canary.test.ts
+FLEET_CANARY_LOCAL=1 pnpm test tests/sandbox-canary.test.ts --reporter=verbose
+```
+
+内部入口位于 [src/store/canary.ts](../src/store/canary.ts)。在可信宿主已领取 runId、固化 writeScope 后调用一次 `await probeRun(store, runId)`。推荐在 worker 启动前调用，探针没有启动 worker 的权限或回退路径。只使用合成树，绝不挂载票据 cwd。不自动接入调度、API、Gate 0 或团队验收。Agy 固定测 bwrap 工作树和空笼两套布局，不能用于证明 tool-policy。Codex 只测 sandbox_mode，不继承个人配置。详见[结果与边界](CAPABILITY-MATRIX.md#s3-a-合成文件系统探测)。
+
+- SQLite v17 的可选表 `sandbox_canaries(id, run_id, payload)` 在首次显式探测时建表，run_id 外键关联 runs，随运行级联删除。M5/M6 读取器最高支持 v17，原逐级迁移、备份和冻结协议不变。读取不建表，不回填。先插入 NULL，进程结束后在另一短事务中重查活动运行及绑定再填入 JSON。中断留空，同一 runId 多条一律冲突，重新验证须用新运行。
+- v1 限定 scope 为 `synthetic-filesystem`。绑定 ticketId、generation、runId、runtime、fsMode、backend、backendVersion、platform、policyDigest、configFingerprint、degraded、startedAt/finishedAt（Unix 毫秒）、worktree 和可选空笼结果。Agy 的版本指 bwrap，Codex 指原生 CLI。只接受数字三段版本，不存原始输出、路径或凭据。策略按固定字段、排序后的 S1 能力键及禁降级标记计算 SHA-256，配置摘要另含探针版本、内核版本、平台、后端、标准化布局与探针脚本。未绑定二进制内容和用户配置。
+- `readRunCanary(store, runId)` 读取唯一可解析记录，仅供诊断。`runFilesystemVerdict(store, expected, backendVersion)` 从当前工单和运行复核，expected 含上述工单、代次、运行、执行器与文件模式，版本须由可信宿主独立提供。v1 从开始起有效 5 分钟。仅全部文件项 verified 才能返回该范围的 verified。观察违例为 failed，缺失、超时、错误、漂移、错绑、降级、未来时间、过期或冲突为 unverified。无免模型探针或不支持的平台为 unsupported。启动声明只能否决冲突，不能补齐证据。
+- 进程限时，退出清理临时目录。异常时停止使用该结果，检查本次临时目录 `fleet-canary-*` 有无残留。不要使用真实工作树、登录材料或公网服务补测。停用时停止调用即可，保留历史记录。
+
 ### 沙箱启动回执
 
 在工单详情的审计列表（最近 100 条）查找 `scheduler / sandbox_launch`，按 `detail.runId` 区分续跑、重试和回退。detail 是 JSON 字符串。旧版 v1 示例为
@@ -428,7 +444,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 ## SQLite 升级与回滚
 
-1. 升级前停止使用该 `stateDir` 的 DSH 实例，再用新版插件启动。首次启动会把 WAL 刷入主库，在同目录生成 `fleet.sqlite.bak-v<旧 schema 版本>`，然后逐级迁移。当前版本使用 schema 15，早期无版本标记的数据库按 schema 0 处理。启动失败时可根据错误中的版本和备份路径定位，迁移事务失败会回滚。
+1. 升级前停止使用该 `stateDir` 的 DSH 实例，再用新版插件启动。首次启动会把 WAL 刷入主库，在同目录生成 `fleet.sqlite.bak-v<旧 schema 版本>`，然后逐级迁移。当前版本使用 schema 17，早期无版本标记的数据库按 schema 0 处理。启动失败时可根据错误中的版本和备份路径定位，迁移事务失败会回滚。
 2. 回滚前停止 DSH。先将当前的 `fleet.sqlite` 和现存的 `fleet.sqlite-wal`、`fleet.sqlite-shm` 一并移到另一个目录留存；将与旧插件版本对应的升级前备份**复制**为原位置的 `fleet.sqlite`，再用旧插件启动。
 3. 检查工单和近期报告。恢复的数据库停在备份创建时点，备份后写入的数据仍在第二步留存的数据库文件中。详见[数据库迁移设计](archive/design.md#sqlite-schema-升级)。
 

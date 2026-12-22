@@ -6,6 +6,12 @@
 
 返工遇到待答问题时，只有发起工单的根会话能通过 `fleet_answer` 转交用户明确给出的答案。授权由用户决定，worker 和 Verifier 均不能自行授权。
 
+## S3-A 的验收边界
+
+[合成文件系统探针](OPERATOR.md#s3-a-执行证据)独立运行和存储。它只回答特定版本、配置和临时布局下的文件操作是否符合预期。网络、嵌套和真实凭据隔离为 unsupported。没有对实际 worker、宿主验证命令或审阅进程给出隔离证明。macOS host 仍为 unisolated，Seatbelt 未验证。
+
+S3-A 不读取探针来决定 Gate 0、Gate 1、团队调度或 production，不改变 evidenceDigest、审计窗口、宿主缓存和 Agy 旧回执规则。S3-B 先在 EvidenceCollector、teamGate 和 teamReport 对同一运行及证据快照做独立影子比较，缺失、过期、错绑、版本或策略漂移、降级、失败、冲突和不支持的必需能力均不得放行。完成差异核对和恢复、回滚演练后再评审切换。
+
 ## 按需调用 fleet_verify
 
 工单进入 `ready` 不会自动启动验收。仅记录结论时调用 `fleet_verify({"ticketId":"ticket-example"})`。如允许本轮发现缺陷时直接返工，可调用以下参数。

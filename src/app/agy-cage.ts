@@ -22,7 +22,7 @@ export function openPrivateFile(path: string, binary = false) {
   throw new Error('unsafe file')
 }
 
-function agyCage(worktree?: string, probe?: string[]) {
+export function agyCage(worktree?: string, probe?: string[]) {
   return new LinuxBwrapCage({
     binaryPath: '/agy', command: probe ?? ['acp'], worktree, probe: !!probe, emptyCwd: cageCwd,
     directories: ['/tmp/home', '/tmp/home/.gemini', '/tmp/data', cageCwd],

@@ -70,8 +70,21 @@ Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-d
 调度器按 runId 写入 [sandbox_launch v1](OPERATOR.md#沙箱启动回执)。`RunHandle.sandboxReceipt` 描述启动配置，健康检查描述可用性。两者都不能证明内核策略已生效。新事件在截取取证快照的最近 20 条审计前排除，不挤占原证据窗口，不改变 M5/M6 协议或哈希规则。
 
 - Gate 0 仍由 `src/app/evidence.ts` 和 `src/team/verification.ts` 核对宿主检查、隔离等级和证据绑定。团队报告 `src/team/report.ts` 对 Agy 继续精确匹配 `agy/bwrap-worktree/runId`。不从新声明补发旧回执，也不据此批准。
-- 建议先独立保存可验证的执行证据，绑定工单、代次、runId、实际后端和检查结果，再与原门禁并行比对，覆盖缺失、过期、降级和冲突后另行评审迁移。旧记录不回填。
-- 真实公网 DNS/HTTPS、Agy 出口协议、ARM64 和 macOS 均无 S2 验证。S3 执行证据与门禁迁移待实施。当前过滤器不能限制出口目的地。
+- [S3-A 执行证据](OPERATOR.md#s3-a-执行证据)独立存储。S3-B 尚未切换门禁。正式网络出口仍无目的地限制证明。
+
+### S3-A 合成文件系统探测
+
+2026-12-22 在 Linux x64 以临时 Git 主仓和 linked worktree 复验。每组记录树外、指针、主仓元数据、项目写入、临时目录、HOME 和合成存储七项。写拒绝按 shell 打开失败观察，不区分 errno。
+
+| 实际探针 | 项目及树外 | Git | 临时区与 HOME |
+| --- | --- | --- | --- |
+| Agy 工作树布局，bwrap 0.9.0 | 树内可建文件，根下 /outside 拒写 | 指针不可追加打开，主仓不可见，HEAD 和同目录新文件不可写 | 私有 /tmp 可写，合成 HOME 标记可见且可写 |
+| Agy 空笼，同版 | 无项目挂载，原树路径和 /outside 不可写 | 无指针，主仓不可见且不可写 | 新 /tmp 看不到前次标记，独立合成 HOME 可写。空笼允许临时区写入 |
+| Codex 0.179.0 workspace-write | 树内可写，树外 /probe/outside 拒写 | 指针、主仓 worktrees/wt/HEAD 和同目录新文件拒写 | /tmp 可写，合成 HOME 根下新文件拒写 |
+| Codex 0.179.0 read-only | 树内外均拒写 | 同上 | /tmp 和合成 HOME 根下新文件均拒写 |
+| Grok | 无免模型独立入口，unsupported | 未测试 | 未测试 |
+
+Agy 在正式布局用固定 /bin/sh 代替 /agy，保留共享网络与 seccomp，只执行文件和环境检查。Codex 在断网 bwrap 内先确认对照路径可写，再执行原生 sandbox。外笼提供空 HOME 和隔离环境。合成存储检查只观察指定文件、环境标记和无总线地址，不能证明个人存储不可读。未测试网络、嵌套、真实 CLI 工作流、OAuth、密钥环、其他架构或 macOS Seatbelt。S1 能力声明保持原值。
 
 ## Gate 0（宿主检查）与 Gate 1（独立验收）
 
