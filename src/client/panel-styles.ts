@@ -907,7 +907,7 @@ button.fleet-session-badge {
 .fleet-quota [data-tone="warning"] { color: var(--fleet-warning); }
 .fleet-quota [data-tone="danger"] { color: var(--fleet-danger); }
 .fleet-quota-popover {
-  --quota-width: min(360px, 100% - 16px);
+  --quota-width: min(320px, 100% - 16px);
   --quota-offset: clamp(8px, var(--quota-bottom, 8px), 100dvh - 7rem);
   box-sizing: border-box;
   position: fixed;
@@ -949,7 +949,7 @@ button.fleet-session-badge {
   min-inline-size: 0;
   color: var(--fleet-text);
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 700;
 }
 .fleet-quota-header .fleet-quota-logo {
   flex: none;
