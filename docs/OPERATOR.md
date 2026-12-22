@@ -192,6 +192,12 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 
 高级管理界面、外部目录和额度适配可后续评估独立的 `fleet-console`，当前无需安装。
 
+### Grok 额度
+
+侧栏按 Codex、Antigravity、Grok、DeepSeek 排列。`POST /fleet/api/quota?source=grok` 可单独刷新 Grok 缓存。Grok Build 1.0.116 的 shell 路由不支持计划额度 JSON，Fleet 在临时目录用 Python 3 标准库创建伪终端，确认菜单中的 `/usage` 后才回车。仅由 CLI 使用已有登录，探针不提交模型提示词、不选择遥测选项。需要 Linux 或 macOS、可用的 PTY，以及 PATH 中的 `python3` 和 `grok`。
+
+进度条表示已用量，周用量 1% 显示为剩余 99%。多个窗口取最低剩余比例，详情按浏览器本地时间显示重置时间。成功缓存 5 分钟，超时上限 20 秒。CLI 菜单或输出格式变化、需要交互登录或无法创建终端时，可能无法获取额度。该数据仅用于展示，不参与派工。
+
 ### 模型默认值
 
 普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析模型和推理强度。全局默认在派工台「设置」中配置（默认展开），会话默认在右侧栏「本会话模型默认」中配置（默认收起、留空即继承全局）。配置入口为 `codex.model/effort`、`grok.model/effort`、`agy.model`、`ds.model/reasoningEffort`。每个 agent 还可选「推荐模式」：该层不固定模型和 effort，`fleet_delegate` 会要求主 agent 按任务显式选择 model（及 Codex/Grok/DeepSeek effort）后重试。Agy 忽略推理强度。静态团队按经审批的计划冻结模型和档位。Fleet 保留参数格式及枚举校验，具体组合由执行器判定，不再预查目录。Gate 1 仍按实际模型身份检查跨家族验收。
@@ -240,7 +246,7 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | `fallback` | 默认关闭。只有同时显式配置 `agy: { enabled: true }` 和 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
-| `grok` | 默认启用。省略 `model` 时跟随 CLI，`effort` 默认为 `high`，支持 `low`、`medium`、`high`、`xhigh`。目录由 `grok models` 提供。额度面板不查询 Grok。 |
+| `grok` | 默认启用。省略 `model` 时跟随 CLI，`effort` 默认为 `high`，支持 `low`、`medium`、`high`、`xhigh`。目录由 `grok models` 提供。额度面板使用 [Grok 额度](#grok-额度)探测。 |
 | `agy.isolation` | 省略或 `tool-policy` 沿用原 ACP 权限策略。静态团队的 Agy 任务仅允许 `implement`，须同时开启团队、设置 `agy: { enabled: true, isolation: bwrap }`，并将宿主审批文件哈希加入白名单。计划中的 `effort` 仅作为审批元数据保留，ACP 只传模型 ID。团队不自动交接。 |
 | `agy` | 默认禁用，设置 `enabled: true` 才启用。仅设置模型、超时或池容量不会启用。禁用时直接派工、回答、重试、追加输入和请求返工返回 400（`agy_disabled`）。恢复时排队票失败，无法确认结束的运行票保持阻塞，重新启用后再核查。默认 `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |

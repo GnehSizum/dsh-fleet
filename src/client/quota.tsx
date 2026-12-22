@@ -11,6 +11,8 @@ const warningThreshold = 10
 
 export const quotaZh = {
   quotaTitle: '执行器额度', quotaPlan: '套餐', quotaCredits: '点数', quotaWeek: '每周', quotaFiveHours: '5 小时',
+  quotaDay: '每日', quotaMonth: '每月', quotaGrokLogin: '请先登录 Grok Build。',
+  quotaGrokMissing: '请检查 PATH 中的 grok 和 python3。', quotaGrokFailed: '无法读取 Grok Build 的 /usage。',
   quotaPrimary: '主窗口', quotaSecondary: '次窗口', quotaReset: '{time} 重置', quotaUpdated: '检测于 {time}', quota_ok: '正常', quotaLow: '低额度', quotaRailLow: '低额度',
   quota_expired: '登录已过期', quota_unconfigured: '未配置', quota_error: '读取失败',
   quotaDeepSeekKey: '设置 DEEPSEEK_API_KEY', quotaAgyOld: '需要 Antigravity CLI 1.1.11 或更新版本。',
@@ -21,6 +23,8 @@ export const quotaZh = {
 
 export const quotaEn: Record<keyof typeof quotaZh, string> = {
   quotaTitle: 'Executor quota', quotaPlan: 'Plan', quotaCredits: 'Credits', quotaWeek: 'Weekly', quotaFiveHours: '5 hours',
+  quotaDay: 'Daily', quotaMonth: 'Monthly', quotaGrokLogin: 'Sign in to Grok Build first.',
+  quotaGrokMissing: 'Check that grok and python3 are on PATH.', quotaGrokFailed: 'Could not read Grok Build /usage.',
   quotaPrimary: 'Primary window', quotaSecondary: 'Secondary window', quotaReset: 'Resets {time}', quotaUpdated: 'Checked {time}', quota_ok: 'Available', quotaLow: 'Low quota', quotaRailLow: 'Low',
   quota_expired: 'Login expired', quota_unconfigured: 'Not configured', quota_error: 'Unavailable',
   quotaDeepSeekKey: 'Set DEEPSEEK_API_KEY', quotaAgyOld: 'Requires Antigravity CLI 1.1.11 or newer.',
@@ -31,7 +35,7 @@ export const quotaEn: Record<keyof typeof quotaZh, string> = {
 
 function tone(state: QuotaState | undefined, remaining?: number) {
   if (state?.status === 'expired' || state?.status === 'error') return 'danger'
-  if (remaining !== undefined && remaining < warningThreshold) return 'warning'
+  if ((!state || state.status === 'ok') && remaining !== undefined && remaining < warningThreshold) return 'warning'
   return 'muted'
 }
 
@@ -49,12 +53,13 @@ function displayBalance(balance: NonNullable<FleetQuota['ds']['balances']>[numbe
 }
 
 function summary(data: FleetQuota | undefined, t: T) {
-  const remaining = { codex: minimum(data?.codex.windows), agy: minimum(data?.agy.windows), ds: undefined }
+  const remaining = { codex: minimum(data?.codex.windows), agy: minimum(data?.agy.windows), grok: minimum(data?.grok?.windows), ds: undefined }
   const balance = data?.ds.balances?.[0]
   return quotaSources.map((kind) => {
     const state = data?.[kind]
+    if (state?.refreshing && !state.checkedAt) return { kind, text: t('quotaRefreshPending'), color: 'muted', priority: Infinity }
     const value = remaining[kind]
-    const text = state && state.status !== 'ok' ? t(`quota_${state.status}`)
+    const text = data && !state ? t('quota_unconfigured') : state && state.status !== 'ok' ? t(`quota_${state.status}`)
       : value !== undefined ? displayPercent(value) : kind === 'ds' && balance ? displayBalance(balance) : '—'
     const color = kind === 'ds' && state?.status === 'ok' && balance ? 'accent' : tone(state, value)
     const priority = color === 'danger' ? -2 : state?.status === 'unconfigured' ? warningThreshold : value ?? Infinity
@@ -66,6 +71,8 @@ function windowName(label: string, t: T) {
   const name = label.toLowerCase()
   if (['week', 'weekly', 'weekly limit remaining'].includes(name)) return t('quotaWeek')
   if (['5h', 'five hour', 'five hour limit remaining'].includes(name)) return t('quotaFiveHours')
+  if (name === 'day') return t('quotaDay')
+  if (name === 'month') return t('quotaMonth')
   if (name === 'primary') return t('quotaPrimary')
   if (name === 'secondary') return t('quotaSecondary')
   return label
@@ -77,15 +84,19 @@ const issueLabels: Record<QuotaIssueCode, keyof typeof quotaZh> = {
 }
 
 function QuotaStatusLine({ state, kind, remaining, t }: {
-  state: QuotaState & { checkedAt: number }; kind: QuotaSource; remaining?: number; t: T
+  state: QuotaState & { checkedAt: number; refreshing?: boolean }; kind: QuotaSource; remaining?: number; t: T
 }) {
-  const cause = state.error ? issueLabels[state.error] : undefined
+  if (!state.checkedAt && state.refreshing) return <p>{t('quotaRefreshPending')}</p>
+  const cause = kind === 'grok' && state.error === 'not_found' ? 'quotaGrokMissing'
+    : kind === 'grok' && state.error === 'command_failed' ? 'quotaGrokFailed'
+    : state.error ? issueLabels[state.error] : undefined
   const level = tone(state, remaining)
   const checked = new Date(state.checkedAt)
   return <div className="fleet-quota-status">
     <p data-tone={level}>
       {t(level === 'warning' ? 'quotaLow' : `quota_${state.status}`)}
       {kind === 'ds' && state.status === 'unconfigured' && <> · {t('quotaDeepSeekKey')}</>}
+      {kind === 'grok' && state.status === 'unconfigured' && <> · {t('quotaGrokLogin')}</>}
       {cause && <> · {t(cause)}</>}
     </p>
     <small><time dateTime={checked.toISOString()} title={checked.toLocaleString()}>
@@ -128,6 +139,16 @@ function QuotaDetails({ data, t }: { data: FleetQuota; t: T }) {
         remaining={window.remainingPercent} resetsAt={window.resetsAt} t={t} />)}</dl>}
     </section>
     <section>
+      <h3><img className="fleet-quota-logo" src={agentLogos.grok.src} alt="" /> {agentLogos.grok.name}</h3>
+      {data.grok ? <QuotaStatusLine state={data.grok} kind="grok" remaining={minimum(data.grok.windows)} t={t} />
+        : <p>{t('quota_unconfigured')}</p>}
+      {data.grok?.status === 'ok' && <dl>
+        {data.grok.plan && <div><dt>{t('quotaPlan')}</dt><dd>{data.grok.plan}</dd></div>}
+        {data.grok.windows?.map((window, i) => <WindowLine key={i} label={windowName(window.label, t)}
+          remaining={window.remainingPercent} resetsAt={window.resetsAt} t={t} />)}
+      </dl>}
+    </section>
+    <section>
       <h3>{agentLogos.ds.name}</h3>
       <QuotaStatusLine state={data.ds} kind="ds" t={t} />
       {data.ds.balances && <dl>{data.ds.balances.map(({ currency, total }, i) =>
@@ -147,7 +168,13 @@ export function QuotaFooter({ wide, t, data, error, refresh }: {
   const warnings = items.filter(item => item.color === 'warning')
   const compact = (warnings.length ? warnings : items)
     .reduce((lowest, item) => item.priority < lowest.priority ? item : lowest)
-  const tooltip = items.map(({ kind, text, color }) => `${agentLogos[kind].name} ${color === 'warning' ? t('quotaLow') + ' ' : ''}${text}`).join(' · ')
+  const grokWindows = data?.grok?.status === 'ok' ? data.grok.windows : undefined
+  const grokMinimum = minimum(grokWindows)
+  const tooltip = items.map(({ kind, text, color }) => {
+    const reset = kind === 'grok' ? grokWindows?.find(window => window.remainingPercent === grokMinimum)?.resetsAt : undefined
+    const suffix = reset ? ` (${t('quotaReset', { time: date.format(new Date(reset)) })})` : ''
+    return `${agentLogos[kind].name} ${color === 'warning' ? t('quotaLow') + ' ' : ''}${text}${suffix}`
+  }).join(' · ')
 
   const position = useCallback(() => {
     const rect = button.current?.getBoundingClientRect()
@@ -179,6 +206,7 @@ export function QuotaFooter({ wide, t, data, error, refresh }: {
         </span>)}
       </span>
       <span className="fleet-quota-compact" data-tone={compact.color} aria-hidden="true">
+        <img className="fleet-quota-logo" src={agentLogos[compact.kind].src} alt="" />{' '}
         {agentLogos[compact.kind].name} {compact.color === 'warning' && t('quotaLow') + ' '}{compact.text}
       </span>
       <span className="fleet-quota-rail" data-tone={compact.color} aria-hidden="true">

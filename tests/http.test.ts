@@ -768,7 +768,7 @@ it('resolves legacy denied runs and dispatches without indexed attempts', async 
 
 it('serves the restored quota endpoint and validates source and method', async () => {
   const { fleet, call } = fixture()
-  const quota = { codex: {}, agy: {}, ds: {} }
+  const quota = { codex: {}, agy: {}, grok: {}, ds: {} }
   expect((await call('/fleet/api/quota', { headers: { host: headers.host } })).status).toBe(403)
   const quotaMock = fleet.quota as unknown as ReturnType<typeof vi.fn>
   quotaMock.mockResolvedValue(quota)
@@ -782,7 +782,10 @@ it('serves the restored quota endpoint and validates source and method', async (
   expect(fleet.quota).toHaveBeenCalledWith(true)
 
   quotaMock.mockClear()
-  expect((await call('/fleet/api/quota?source=grok')).status).toBe(400)
+  expect((await call('/fleet/api/quota?source=grok')).status).toBe(200)
+  expect(fleet.quota).toHaveBeenCalledWith(false, 'grok')
+  quotaMock.mockClear()
+  expect((await call('/fleet/api/quota?source=grok&source=ds')).status).toBe(400)
   expect((await call('/fleet/api/quota?source=invalid')).status).toBe(400)
   expect(fleet.quota).not.toHaveBeenCalled()
 })

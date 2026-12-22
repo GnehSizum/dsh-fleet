@@ -48,7 +48,7 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 ## 安全与配置
 
-- Grok 默认启用。请先在宿主机登录 Grok Build CLI，确保 DSH 的 `PATH` 可找到 `grok`。示例请求「用 `fleet_delegate`，指定 `kind="grok"`、`mode="plan"`、`repo="/absolute/path/to/repo"`，只读规划 README 更新」。实施工单使用独立 worktree 和 Grok 的 `workspace` 沙箱，规划使用 `read-only`。CLI 使用 `bypassPermissions`，禁用网络搜索、子代理和记忆。Fleet 不读取登录文件，不查询 Grok 额度。
+- Grok 默认启用。请先在宿主机登录 Grok Build CLI，确保 DSH 的 `PATH` 可找到 `grok`。示例请求「用 `fleet_delegate`，指定 `kind="grok"`、`mode="plan"`、`repo="/absolute/path/to/repo"`，只读规划 README 更新」。实施工单使用独立 worktree 和 Grok 的 `workspace` 沙箱，规划使用 `read-only`。CLI 使用 `bypassPermissions`，禁用网络搜索、子代理和记忆。Fleet 不读取 Grok 登录文件内容。额度面板通过 Grok Build 的 `/usage` 展示剩余比例，探测要求和限制见[操作手册](docs/OPERATOR.md#grok-额度)。
 - `pools.grok` 默认 2，`grok.model` 留空时使用 CLI 默认模型，`grok.effort` 默认为 `high`，可选 `low`、`medium`、`high`、`xhigh`。派工台支持全局和会话覆盖。健康检查只查询版本，模型列表来自 `grok models`。长时间无输出且工作树无变化时可能触发空闲超时。
 - [配置示例](examples/fleet.config.yml)列出模型、并发与验证选项。Antigravity（Agy）默认禁用。要直接派工，在 Fleet 部署配置中设置 `agy: { enabled: true }`。旧配置的 `agy.model`、`agy.timeoutMs` 和 `pools.agy` 仍可解析，均不会启用适配器。Codex → Agy 自动交接还需单独设置 `fallback: { enabled: true }`，默认关闭。Agy 无强制只读文件系统沙箱，独立 worktree 和路径租约不能替代权限隔离。
 - 单票 Gate 0 默认使用 Linux Bubblewrap，隔离失败即报错。显式选择宿主执行会以宿主账号运行代码，详见[隔离要求](docs/OPERATOR.md#单票验证隔离)。

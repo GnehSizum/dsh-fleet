@@ -5,6 +5,9 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
+import { parseGrokQuota, runGrokUsage, type GrokQuota } from './grok-quota.ts'
+
+export { parseGrokQuota, type GrokQuota, type GrokWindow } from './grok-quota.ts'
 
 export type QuotaStatus = 'ok' | 'expired' | 'error' | 'unconfigured'
 export type QuotaIssueCode = 'version_old' | 'version_unknown' | 'not_found' | 'timeout' | 'command_failed' |
@@ -28,13 +31,14 @@ type QuotaSnapshot = {
 export type FleetQuota = {
   codex: CodexQuota & QuotaSnapshot
   agy: AgyQuota & QuotaSnapshot
+  grok: GrokQuota & QuotaSnapshot
   ds: DeepSeekQuota & QuotaSnapshot
 }
 
 const codexUrl = 'https://chatgpt.com/backend-api/wham/usage'
 const balanceUrl = 'https://api.deepseek.com/user/balance'
 // `agy -p /usage` measures ~7 s on macOS; a cold CLI plus network needs more than 10 s.
-const probeTimeoutMs = { codex: 8_000, agy: 20_000, ds: 8_000 }
+const probeTimeoutMs = { codex: 8_000, agy: 20_000, grok: 20_000, ds: 8_000 }
 const snapshotWaitMs = 150
 // A first load has no value to show yet; wait for the CLI/API instead of reporting a false failure.
 const firstLoadWaitMs = 10_000
@@ -222,11 +226,13 @@ type QuotaDependencies = {
   home?: string
   fetch?: typeof fetch
   runAgy?: (args: string[], signal: AbortSignal) => Promise<string>
+  runGrok?: (signal: AbortSignal) => Promise<string>
   now?: () => number
 }
 
 export function createQuotaService({
   env = process.env, home = homedir(), fetch: get = fetch, now = Date.now,
+  runGrok = signal => runGrokUsage(env, home, signal),
   runAgy = async (args, signal) => {
     const childEnv = { ...env }
     delete childEnv.DEEPSEEK_API_KEY
@@ -275,6 +281,15 @@ export function createQuotaService({
     }
   }, now, { status: 'error', error: 'command_failed' })
 
+  const grok = cached<GrokQuota>('grok', async (signal) => {
+    try {
+      return parseGrokQuota(await runGrok(signal), now())
+    } catch (error) {
+      if (signal.aborted) return { status: 'error', error: 'timeout' }
+      return { status: 'error', error: missing(error) ? 'not_found' : 'command_failed' }
+    }
+  }, now, { status: 'error', error: 'command_failed' })
+
   const ds = cached<DeepSeekQuota>('ds', async (signal) => {
     const key = await readDeepSeekKey(env, home, signal)
     if (!key) return { status: 'unconfigured' }
@@ -287,7 +302,7 @@ export function createQuotaService({
     return quota.status === 'ok' ? quota : { status: 'error', error: 'output_invalid' }
   }, now, { status: 'error', error: 'request_failed' })
 
-  const sources = { codex, agy, ds }
+  const sources = { codex, agy, grok, ds }
   return async (force = false, source, mode) => {
     const selected = source ? [sources[source]] : Object.values(sources)
     const firstLoad = selected.some(item => !item.ready())
@@ -304,6 +319,6 @@ export function createQuotaService({
         clearTimeout(timer)
       }
     }
-    return { codex: codex.snapshot(), agy: agy.snapshot(), ds: ds.snapshot() }
+    return { codex: codex.snapshot(), agy: agy.snapshot(), grok: grok.snapshot(), ds: ds.snapshot() }
   }
 }

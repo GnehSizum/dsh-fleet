@@ -409,6 +409,11 @@ function useQuotaPolling() {
     document.addEventListener('visibilitychange', update)
     return () => { stop(); document.removeEventListener('visibilitychange', update) }
   }, [refresh])
+  useEffect(() => {
+    if (!result.data?.grok?.refreshing) return
+    const timer = setTimeout(() => { if (!pending.current) void refresh() }, 2_000)
+    return () => clearTimeout(timer)
+  }, [result.data, refresh])
   return { ...result, refresh }
 }
 

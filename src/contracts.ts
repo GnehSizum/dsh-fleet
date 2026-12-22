@@ -1,6 +1,6 @@
 // Shared runtime values for the plugin and browser. Keep this module free of Node and schema dependencies.
 export const executorKinds = ['codex', 'agy', 'ds', 'grok'] as const
-export const quotaSources = ['codex', 'agy', 'ds'] as const
+export const quotaSources = ['codex', 'agy', 'grok', 'ds'] as const
 export type AgentKind = typeof executorKinds[number]
 
 export const maxInputLength = 4_000
