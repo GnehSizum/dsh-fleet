@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { canarySchema, canaryTarget, executeCanary, filesystemVerdict, type CanaryIdentity } from '../app/sandbox-canary.ts'
+import { canarySchema, canaryTarget, executeCanary, filesystemCheck, type CanaryIdentity } from '../app/sandbox-canary.ts'
 import { bwrapProfile } from '../app/linux-bwrap.ts'
 import { cliProfile } from '../app/sandbox.ts'
 import type { TicketStore } from './db.ts'
@@ -39,40 +39,58 @@ export async function probeRun(store: TicketStore, runId: string) {
   return evidence
 }
 
-export function readRunCanary(store: TicketStore, runId: string) {
+function readProbe(store: TicketStore, runId: string) {
   return store.teamTransaction(db => {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sandbox_canaries'").get()) return
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sandbox_canaries'").get()) {
+      return { reason: 'missing' }
+    }
     const rows = db.prepare('SELECT payload FROM sandbox_canaries WHERE run_id = ? LIMIT 2').all(runId)
-    if (rows.length !== 1 || !rows[0].payload) return
+    if (rows.length !== 1) return { reason: rows.length ? 'conflict' : 'missing' }
+    if (rows[0].payload === null) return { reason: 'interrupted' }
     try {
       const evidence = canarySchema.safeParse(JSON.parse(String(rows[0].payload))).data
-      if (evidence?.runId === runId) return evidence
+      if (evidence) return { evidence }
     } catch {
       // Corrupt data supplies no evidence.
     }
+    return { reason: 'invalid' }
   }, 'read')
 }
 
+export function readRunCanary(store: TicketStore, runId: string) {
+  const { evidence } = readProbe(store, runId)
+  if (evidence?.runId === runId) return evidence
+}
+
 export function runFilesystemVerdict(store: TicketStore, expected: CanaryIdentity, backendVersion: string | null) {
+  return runFilesystemCheck(store, expected, backendVersion, Date.now()).status
+}
+
+export function runFilesystemCheck(store: TicketStore, expected: CanaryIdentity, backendVersion: string | null, now: number) {
   return store.teamTransaction(db => {
+    const reject = (reason: string) => ({ status: 'unverified' as const, reason })
     const { ticketId, generation, runtime, runId, fsMode } = expected
-    const row = readRunCanary(store, runId)
+    const { evidence: row, reason } = readProbe(store, runId)
+    if (!row) return reject(reason)
     const run = store.getRun(runId)
-    if (!row || !run?.startedAt || !isDeepStrictEqual(current(store, runId), expected) ||
-        row.startedAt < run.startedAt || (run.finishedAt !== null && row.finishedAt > run.finishedAt)) return 'unverified'
+    if (!run?.startedAt || !isDeepStrictEqual(current(store, runId), expected)) return reject('binding_mismatch')
+    if (row.startedAt < run.startedAt || (run.finishedAt !== null && row.finishedAt > run.finishedAt)) {
+      return reject('outside_run')
+    }
     // Launch declarations can contradict the probe, never supply missing observations.
     const launches = db.prepare(`SELECT 1 FROM audit WHERE ticket_id = ? AND generation = ?
       AND actor = 'scheduler' AND action = 'sandbox_launch' LIMIT 2`).all(ticketId, generation)
     if (launches.length) {
       const receipt = store.sandboxReceipt(ticketId, runId)
       const profile = runtime === 'agy' ? bwrapProfile('worktree') : cliProfile(fsMode)
-      if (launches.length !== 1 || !receipt || receipt.degraded || receipt.tier !== profile.tier ||
+      if (receipt?.degraded) return reject('launch_degraded')
+      if (launches.length !== 1 || !receipt || receipt.tier !== profile.tier ||
           receipt.enforcementLayer !== profile.enforcementLayer || receipt.evidence !== profile.evidence ||
           !isDeepStrictEqual(receipt.capabilities, profile.capabilities) ||
           (runtime === 'codex' && receipt.version && receipt.version.replace(/^(codex-cli )?v?/, '') !== backendVersion)) {
-        return 'unverified'
+        return reject('launch_conflict')
       }
     }
-    return filesystemVerdict([row], canaryTarget(expected), backendVersion)
+    return filesystemCheck([row], canaryTarget(expected), backendVersion, now)
   }, 'read')
 }

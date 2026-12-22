@@ -77,18 +77,33 @@ export async function executeCanary(input: CanaryIdentity): Promise<CanaryEviden
 // come from the caller, never the saved payload. No latest-wins arbitration.
 export function filesystemVerdict(rows: readonly unknown[], expected: ReturnType<typeof canaryTarget>,
   backendVersion: string | null, now = Date.now()): z.infer<typeof status> {
-  const row = rows.length === 1 && canarySchema.safeParse(rows[0]).data
-  if (!row || !Number.isSafeInteger(now)) return 'unverified'
+  return filesystemCheck(rows, expected, backendVersion, now).status
+}
+
+export function filesystemCheck(rows: readonly unknown[], expected: ReturnType<typeof canaryTarget>,
+  backendVersion: string | null, now: number) {
+  const reject = (reason: string) => ({ status: 'unverified' as const, reason })
+  if (rows.length !== 1) return reject(rows.length ? 'conflict' : 'missing')
+  const row = canarySchema.safeParse(rows[0]).data
+  if (!row) return reject('invalid')
   const { ticketId, generation, runId, runtime, fsMode } = row
-  if (runtime === 'agy' && fsMode !== 'workspace-write') return 'unverified'
+  if (runtime === 'agy' && fsMode !== 'workspace-write') return reject('binding_mismatch')
   const target = canaryTarget({ ticketId, generation, runId, runtime, fsMode })
-  if (!isDeepStrictEqual(expected, target) || row.policyDigest !== target.policyDigest ||
-      row.backend !== target.backend || row.configFingerprint !== target.configFingerprint ||
-      row.platform !== target.platform || row.degraded || row.startedAt > row.finishedAt ||
-      row.finishedAt > now || now - row.startedAt >= 300_000) return 'unverified'
-  if (runtime === 'grok' || target.platform !== 'linux-x64') return 'unsupported'
-  if (!backendVersion || row.backendVersion !== backendVersion || (runtime === 'agy') !== !!row.empty) return 'unverified'
+  if (!isDeepStrictEqual(expected, target) || row.backend !== target.backend) return reject('binding_mismatch')
+  if (row.policyDigest !== target.policyDigest) return reject('policy_mismatch')
+  if (row.platform !== target.platform) return reject('platform_mismatch')
+  if (row.configFingerprint !== target.configFingerprint) return reject('config_mismatch')
+  if (row.degraded) return reject('degraded')
+  if (!Number.isSafeInteger(now) || row.startedAt > row.finishedAt || row.finishedAt > now) return reject('invalid_time')
+  if (now - row.startedAt >= 300_000) return reject('expired')
+  if (runtime === 'grok' || target.platform !== 'linux-x64') {
+    return { status: 'unsupported' as const, reason: runtime === 'grok' ? 'grok_unsupported' : 'platform_unsupported' }
+  }
+  if (!backendVersion || !row.backendVersion) return reject('version_unavailable')
+  if (row.backendVersion !== backendVersion) return reject('version_mismatch')
+  if ((runtime === 'agy') !== !!row.empty) return reject('layout_mismatch')
   const results = [...Object.values(row.worktree), ...Object.values(row.empty ?? {})]
-  if (results.includes('failed')) return 'failed'
-  return results.every(result => result === 'verified') ? 'verified' : 'unverified'
+  if (results.includes('failed')) return { status: 'failed' as const, reason: 'filesystem_failed' }
+  if (!results.every(result => result === 'verified')) return reject('incomplete')
+  return { status: 'verified' as const, reason: null }
 }

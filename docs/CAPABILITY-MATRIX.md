@@ -70,7 +70,7 @@ Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-d
 调度器按 runId 写入 [sandbox_launch v1](OPERATOR.md#沙箱启动回执)。`RunHandle.sandboxReceipt` 描述启动配置，健康检查描述可用性。两者都不能证明内核策略已生效。新事件在截取取证快照的最近 20 条审计前排除，不挤占原证据窗口，不改变 M5/M6 协议或哈希规则。
 
 - Gate 0 仍由 `src/app/evidence.ts` 和 `src/team/verification.ts` 核对宿主检查、隔离等级和证据绑定。团队报告 `src/team/report.ts` 对 Agy 继续精确匹配 `agy/bwrap-worktree/runId`。不从新声明补发旧回执，也不据此批准。
-- [S3-A 执行证据](OPERATOR.md#s3-a-执行证据)独立存储。S3-B 尚未切换门禁。正式网络出口仍无目的地限制证明。
+- [S3-A 执行证据](OPERATOR.md#s3-a-执行证据)独立存储。[S3-B](OPERATOR.md#s3-b-离线影子复核) 仅显式离线比较，未切换门禁。正式网络出口仍无目的地限制证明。
 
 ### S3-A 合成文件系统探测
 
@@ -85,6 +85,15 @@ Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-d
 | Grok | 无免模型独立入口，unsupported | 未测试 | 未测试 |
 
 Agy 在正式布局用固定 /bin/sh 代替 /agy，保留共享网络与 seccomp，只执行文件和环境检查。Codex 在断网 bwrap 内先确认对照路径可写，再执行原生 sandbox。外笼提供空 HOME 和隔离环境。合成存储检查只观察指定文件、环境标记和无总线地址，不能证明个人存储不可读。未测试网络、嵌套、真实 CLI 工作流、OAuth、密钥环、其他架构或 macOS Seatbelt。S1 能力声明保持原值。
+
+### S3-B 影子范围
+
+| 维度 | 可核对的证据 | 证据缺口 |
+| --- | --- | --- |
+| 合成文件系统 | 每个运行唯一的 S3-A v1，当前绑定、权限模式、策略摘要、配置指纹与独立指定的后端版本一致，全部文件项通过 | Grok、DS、非 Linux x64 均不支持。Agy 版本仅指 bwrap |
+| 实际启动与工作树 | 声明只用于否决矛盾，现有取证和团队树指纹用于核对快照 | 无真实 worker 生效配置、二进制或指定 checkout 的沙箱执行证明 |
+| Gate 0、审阅与团队 | 复用宿主验证、旧回执、模型身份、审批与集成约束 | 探针不证明命令执行、审阅进程隔离或生产验收 |
+| 网络、凭据、嵌套 | 均为 unsupported | 合成存储、S2 回环实验和空笼均不能补证 |
 
 ## Gate 0（宿主检查）与 Gate 1（独立验收）
 

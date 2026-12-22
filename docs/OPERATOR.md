@@ -75,6 +75,23 @@ FLEET_CANARY_LOCAL=1 pnpm test tests/sandbox-canary.test.ts --reporter=verbose
 - `readRunCanary(store, runId)` 读取唯一可解析记录，仅供诊断。`runFilesystemVerdict(store, expected, backendVersion)` 从当前工单和运行复核，expected 含上述工单、代次、运行、执行器与文件模式，版本须由可信宿主独立提供。v1 从开始起有效 5 分钟。仅全部文件项 verified 才能返回该范围的 verified。观察违例为 failed，缺失、超时、错误、漂移、错绑、降级、未来时间、过期或冲突为 unverified。无免模型探针或不支持的平台为 unsupported。启动声明只能否决冲突，不能补齐证据。
 - 进程限时，退出清理临时目录。异常时停止使用该结果，检查本次临时目录 `fleet-canary-*` 有无残留。不要使用真实工作树、登录材料或公网服务补测。停用时停止调用即可，保留历史记录。
 
+### S3-B 离线影子复核
+
+默认关闭。仅可信宿主在独立离线诊断进程中显式导入 [observeSandbox](../src/store/sandbox-shadow.ts)。不配置 profile，不接入 scheduler、HTTP、工具、trace 或生产事务。先按 S3-A 在运行绑定和权限快照完成后探测一次。已有取证或团队账本后再比较。不得为补测旧票伪造记录。
+
+```ts
+// evidence 为刚取得的 EvidenceCollector 成功结果。版本来自独立的宿主清单。
+const options = { versions: new Map([[evidence.runId, pinnedBackendVersion]]), required: [] }
+const { record } = observeSandbox(store, { stage: 'gate0', evidence }, options)
+```
+
+- 团队门禁使用 `{ stage: 'teamGate', teamId, taskKey, proofs, maxReworks }`，传入 Foreman 同一批缓存证明和返工上限。团队报告使用 `{ stage: 'teamReport', teamId }`。版本表覆盖每个目标 runId。禁止从 canary 自身或启动声明抄取基准。重现用例见 `pnpm test tests/sandbox-shadow.test.ts`。
+- `required: []` 只增加合成文件检查。需要独立证明真实启动版本与配置、当前工作树、宿主命令隔离、审阅隔离、网络、凭据或嵌套时，分别加入 `worker_launch`、`current_worktree`、`host_commands`、`reviewer`、`network`、`credentials`、`nesting`。v1 全部报 unsupported。不得删去任务要求来取得通过。
+- 返回 [三组结论](VERIFIER.md#s3-b-影子比较)、差异方向、原因码、绑定与配置摘要、时间戳及计算耗时（毫秒）。`sandbox.verified / total` 统计文件检查完整通过的运行数与目标数，团队按任务最后一次尝试计，缺失仍计入分母。零目标不通过。不要将它解释成真实平台覆盖率。记录不含原始 ID、路径、命令、输出、OAuth、错误正文或版本横幅。
+- 默认只返回内存记录。要留档，传入 `options.journal`，使用宿主私有目录下单独的 `node:sqlite` DatabaseSync 空库或原影子库，保持锁等待为零，由调用方在 finally 关闭。查询 `SELECT id, payload FROM sandbox_shadow`。摘要主键排除观察时间和耗时，重启和并发重复计算保留首条，状态变化另记。检查 `storage` 的 memory / saved / duplicate / unavailable，写入失败不能当作已留档。不要向外部转发。
+- 计算为同步短读，默认预算 1000 ms，可传 `timeoutMs` 和 `signal`。逐运行及结束时检查预算和取消，丢弃迟到或异常结果，不抢占进行中的 SQLite 调用。不要在生产事件循环等待复核。重启后重新读取证据，不复用历史通过。S3-A 中断留空或重复探测均须新运行。
+- **停用与回滚**　停止调用影子入口和可选探测，关闭独立日志连接，保留历史记录。核对原 Gate 0、证据摘要、团队报告和审计窗口仍与复核前一致。无需迁移数据库、恢复 profile 或回写旧判定。切换条件见[路线](SANDBOX-PLAN.md)。
+
 ### 沙箱启动回执
 
 在工单详情的审计列表（最近 100 条）查找 `scheduler / sandbox_launch`，按 `detail.runId` 区分续跑、重试和回退。detail 是 JSON 字符串。旧版 v1 示例为

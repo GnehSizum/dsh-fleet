@@ -19,6 +19,9 @@ import { AgyAdapter } from '../src/executors/agy.ts'
 import { CodexAdapter } from '../src/executors/codex.ts'
 import { DsAdapter } from '../src/executors/ds.ts'
 import { executionHostId } from '../src/executors/process.ts'
+import * as linux from '../src/app/linux-canary.ts'
+import { probeRun } from '../src/store/canary.ts'
+import { observeSandbox } from '../src/store/sandbox-shadow.ts'
 import { Foreman } from '../src/team/foreman.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { planDigest } from '../src/team/plan.ts'
@@ -1489,6 +1492,33 @@ const settled = async (state: string) => {
   }, { timeout: 5000 })
   return snapshot()
 }
+
+it.runIf(sandboxInstalled && process.platform === 'linux' && process.arch === 'x64')(
+  'keeps accepted production and its full report unchanged across shadow comparisons', async () => {
+    await start({ ...plan(gated(), gated('b')), verificationPolicy: gates,
+      integration: { checks: [{ id: 'final', command: 'true' }] } })
+    await launched('a', 'b')
+    const versions = new Map<string, string>()
+    vi.spyOn(linux, 'linuxCanary').mockResolvedValue({ version: '1.2.3', tree: '1111111', empty: undefined })
+    for (const key of ['a', 'b']) {
+      const runId = current(key).currentRunId!
+      versions.set(runId, '1.2.3')
+      await probeRun(store, runId)
+      await writeFile(join(current(key).cwd, key), key)
+      await checked(key)
+      await verify('verify-' + key, key)
+    }
+    await settled('succeeded')
+    const before = await report()
+    expect(before).toMatchObject({ production: { status: 'accepted' } })
+    const compare = () => observeSandbox(store, { stage: 'teamReport', teamId }, { versions, required: [] }).record
+    expect(compare()).toMatchObject({ legacy: { status: 'accepted' }, candidate: { passed: true },
+      sandbox: { verified: 2, total: 2 } })
+    versions.delete(current('b').currentRunId!)
+    expect(compare()).toMatchObject({ legacy: { status: 'accepted' }, candidate: { passed: false, difference: 'legacy_only' },
+      sandbox: { verified: 1, total: 2, reasons: ['version_unavailable'] } })
+    expect(await report()).toStrictEqual(before)
+  }, 15000)
 
 it('rejects malformed policies and freezes all four settings into the approval', async () => {
   const input = plan(gated())
