@@ -25,7 +25,7 @@
 
 ## 开发验证
 
-推送和 PR 的 [CI](../.github/workflows/ci.yml) 在 Linux 和 macOS 执行核心检查。手动触发还运行 [评测测试](../evals/README.md)。真实 CLI 用例会使用模型和额度，仅在获得授权后开启。
+推送和 PR 的 [CI](../.github/workflows/ci.yml) 在 Linux 运行完整的 `pnpm check` 核心检查，在 macOS 运行类型检查、构建和跨平台客户端测试；涉及 Linux Bubblewrap/路径语义的后端测试在 Linux 执行。手动触发在 Linux 额外运行 [评测测试](../evals/README.md)。真实 CLI 用例会使用模型和额度，仅在获得授权后开启。
 
 ```sh
 pnpm check

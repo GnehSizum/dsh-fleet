@@ -30,6 +30,12 @@ jobs:
           version: 11
           cache: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm check
-      - if: github.event_name == 'workflow_dispatch'
+      - name: Full checks (Linux)
+        if: runner.os == 'Linux'
+        run: pnpm check
+      - name: Typecheck, build and portable client tests (macOS)
+        if: runner.os == 'macOS'
+        run: pnpm typecheck && pnpm build && pnpm exec vitest run tests/client-control.test.ts tests/quota-client.test.tsx
+      - name: Evaluation checks (Linux, manual)
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
         run: pnpm check:eval
