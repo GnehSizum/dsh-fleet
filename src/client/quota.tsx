@@ -83,26 +83,30 @@ const issueLabels: Record<QuotaIssueCode, keyof typeof quotaZh> = {
   timeout: 'quotaTimeout', command_failed: 'quotaAgyFailed', output_invalid: 'quotaOutput', invalid_key: 'quotaInvalidKey', request_failed: 'quotaRequestFailed',
 }
 
-function QuotaStatusLine({ state, kind, remaining, t }: {
-  state: QuotaState & { checkedAt: number; refreshing?: boolean }; kind: QuotaSource; remaining?: number; t: T
+function QuotaHeader({ state, kind, remaining, t }: {
+  state?: FleetQuota[QuotaSource]; kind: QuotaSource; remaining?: number; t: T
 }) {
-  if (!state.checkedAt && state.refreshing) return <p>{t('quotaRefreshPending')}</p>
-  const cause = kind === 'grok' && state.error === 'not_found' ? 'quotaGrokMissing'
-    : kind === 'grok' && state.error === 'command_failed' ? 'quotaGrokFailed'
-    : state.error ? issueLabels[state.error] : undefined
-  const level = tone(state, remaining)
-  const checked = new Date(state.checkedAt)
-  return <div className="fleet-quota-status">
-    <p data-tone={level}>
-      {t(level === 'warning' ? 'quotaLow' : `quota_${state.status}`)}
-      {kind === 'ds' && state.status === 'unconfigured' && <> · {t('quotaDeepSeekKey')}</>}
-      {kind === 'grok' && state.status === 'unconfigured' && <> · {t('quotaGrokLogin')}</>}
-      {cause && <> · {t(cause)}</>}
-    </p>
-    <small><time dateTime={checked.toISOString()} title={checked.toLocaleString()}>
-      {t('quotaUpdated', { time: date.format(checked) })}
-    </time></small>
-  </div>
+  const logo = agentLogos[kind]
+  const pending = state?.refreshing && !state.checkedAt
+  const level = pending ? 'muted' : tone(state, remaining)
+  const status = pending ? t('quotaRefreshPending') : level === 'warning' ? t('quotaLow')
+    : t(`quota_${state?.status ?? 'unconfigured'}`)
+  const checked = state && !pending ? new Date(state.checkedAt) : undefined
+  const cause = kind === 'grok' && state?.error === 'not_found' ? 'quotaGrokMissing'
+    : kind === 'grok' && state?.error === 'command_failed' ? 'quotaGrokFailed'
+    : state?.error ? issueLabels[state.error] : undefined
+  return <>
+    <div className="fleet-quota-header">
+      <h3><img className="fleet-quota-logo" src={logo.src} alt="" /> {logo.name}</h3>
+      <span data-tone={level}>{status}</span>
+      {checked && <small><time dateTime={checked.toISOString()} title={checked.toLocaleString()}>
+        {t('quotaUpdated', { time: date.format(checked) })}
+      </time></small>}
+    </div>
+    {!pending && state?.status === 'unconfigured' && kind === 'ds' && <p>{t('quotaDeepSeekKey')}</p>}
+    {!pending && state?.status === 'unconfigured' && kind === 'grok' && <p>{t('quotaGrokLogin')}</p>}
+    {!pending && cause && <p data-tone={level}>{t(cause)}</p>}
+  </>
 }
 
 function WindowLine({ label, remaining, resetsAt, t }: { label: string; remaining: number; resetsAt?: string; t: T }) {
@@ -111,19 +115,20 @@ function WindowLine({ label, remaining, resetsAt, t }: { label: string; remainin
   return <div className="fleet-quota-window" data-tone={level}>
     <dt>{label}</dt>
     <dd data-tone={level}>{displayPercent(remaining)}</dd>
-    <div className="fleet-quota-bar" role="progressbar" aria-label={label}
-      aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(value)}>
-      <span style={{ inlineSize: `${value}%` }} />
-    </div>
-    {resetsAt && <small className="fleet-quota-reset"><time dateTime={resetsAt}>{t('quotaReset', { time: date.format(new Date(resetsAt)) })}</time></small>}
+    <dd className="fleet-quota-meter">
+      <div className="fleet-quota-bar" role="progressbar" aria-label={label}
+        aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(value)}>
+        <span style={{ inlineSize: `${value}%` }} />
+      </div>
+      {resetsAt && <small><time dateTime={resetsAt}>{t('quotaReset', { time: date.format(new Date(resetsAt)) })}</time></small>}
+    </dd>
   </div>
 }
 
 function QuotaDetails({ data, t }: { data: FleetQuota; t: T }) {
   return <>
     <section>
-      <h3>{agentLogos.codex.name}</h3>
-      <QuotaStatusLine state={data.codex} kind="codex" remaining={minimum(data.codex.windows)} t={t} />
+      <QuotaHeader state={data.codex} kind="codex" remaining={minimum(data.codex.windows)} t={t} />
       {data.codex.status === 'ok' && <dl>
         {data.codex.plan && <div><dt>{t('quotaPlan')}</dt><dd>{data.codex.plan}</dd></div>}
         {data.codex.windows?.map((window, i) => <WindowLine key={i} label={windowName(window.label, t)}
@@ -132,16 +137,13 @@ function QuotaDetails({ data, t }: { data: FleetQuota; t: T }) {
       </dl>}
     </section>
     <section>
-      <h3>{agentLogos.agy.name}</h3>
-      <QuotaStatusLine state={data.agy} kind="agy" remaining={minimum(data.agy.windows)} t={t} />
+      <QuotaHeader state={data.agy} kind="agy" remaining={minimum(data.agy.windows)} t={t} />
       {data.agy.windows && <dl>{data.agy.windows.map((window, i) => <WindowLine key={i}
         label={`${/^Gemini/i.test(window.group) ? 'Gemini' : 'Claude + GPT'} · ${windowName(window.window, t)}`}
         remaining={window.remainingPercent} resetsAt={window.resetsAt} t={t} />)}</dl>}
     </section>
     <section>
-      <h3><img className="fleet-quota-logo" src={agentLogos.grok.src} alt="" /> {agentLogos.grok.name}</h3>
-      {data.grok ? <QuotaStatusLine state={data.grok} kind="grok" remaining={minimum(data.grok.windows)} t={t} />
-        : <p>{t('quota_unconfigured')}</p>}
+      <QuotaHeader state={data.grok} kind="grok" remaining={minimum(data.grok?.windows)} t={t} />
       {data.grok?.status === 'ok' && <dl>
         {data.grok.plan && <div><dt>{t('quotaPlan')}</dt><dd>{data.grok.plan}</dd></div>}
         {data.grok.windows?.map((window, i) => <WindowLine key={i} label={windowName(window.label, t)}
@@ -149,8 +151,7 @@ function QuotaDetails({ data, t }: { data: FleetQuota; t: T }) {
       </dl>}
     </section>
     <section>
-      <h3>{agentLogos.ds.name}</h3>
-      <QuotaStatusLine state={data.ds} kind="ds" t={t} />
+      <QuotaHeader state={data.ds} kind="ds" t={t} />
       {data.ds.balances && <dl>{data.ds.balances.map(({ currency, total }, i) =>
         <div key={i}><dt>{currency}</dt><dd>{total}</dd></div>)}</dl>}
     </section>
@@ -196,7 +197,7 @@ export function QuotaFooter({ wide, t, data, error, refresh }: {
   }
 
   return <div className="fleet-quota" data-wide={wide}>
-    <button ref={button} type="button" className="fleet-quota-trigger" onClick={position} {...{ popovertarget: id }}
+    <button ref={button} type="button" className="fleet-quota-trigger" onClick={position} popoverTarget={id}
       aria-label={`${t('quotaTitle')} · ${tooltip}`} title={tooltip}>
       <span className="fleet-quota-full" aria-hidden="true">
         {items.map(({ kind, text, color }) => <span key={kind} className="fleet-quota-item" data-tone={color}>

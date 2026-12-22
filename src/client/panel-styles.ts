@@ -907,7 +907,7 @@ button.fleet-session-badge {
 .fleet-quota [data-tone="warning"] { color: var(--fleet-warning); }
 .fleet-quota [data-tone="danger"] { color: var(--fleet-danger); }
 .fleet-quota-popover {
-  --quota-width: min(320px, 100% - 16px);
+  --quota-width: min(360px, 100% - 16px);
   --quota-offset: clamp(8px, var(--quota-bottom, 8px), 100dvh - 7rem);
   box-sizing: border-box;
   position: fixed;
@@ -918,7 +918,7 @@ button.fleet-session-badge {
   max-block-size: calc(100dvh - var(--quota-offset) - 8px);
   overflow: auto;
   margin: 0;
-  padding: 12px 14px;
+  padding: 12px 16px;
   border: 1px solid var(--fleet-line);
   border-radius: var(--fleet-radius-control);
   background: var(--fleet-surface);
@@ -926,38 +926,62 @@ button.fleet-session-badge {
   color: var(--fleet-text);
   font: inherit;
   line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
-.fleet-quota-popover h2, .fleet-quota-popover h3, .fleet-quota-popover :is(p, dl, dd) { margin: 0; }
-.fleet-quota-popover h2 { font-size: 14px; }
-.fleet-quota-popover h3 { font-size: 12px; }
-.fleet-quota-popover section, .fleet-quota-popover footer {
-  margin-block-start: 8px;
-  padding-block-start: 8px;
+.fleet-quota-popover :is(h3, p, dl, dd) { margin: 0; }
+.fleet-quota-popover :is(section, footer):not(:first-child) {
+  margin-block-start: 12px;
+  padding-block-start: 12px;
   border-block-start: 1px solid var(--fleet-line);
 }
-.fleet-quota-popover dl > div, .fleet-quota-popover footer {
+.fleet-quota-header {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--fleet-muted);
 }
-.fleet-quota-popover dd { text-align: end; }
-.fleet-quota-status { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; }
-.fleet-quota-status p { min-inline-size: 0; }
-.fleet-quota-status small { margin-inline-start: auto; white-space: nowrap; }
-.fleet-quota-status + dl { margin-block-start: 4px; }
-.fleet-quota-popover .fleet-quota-window {
+.fleet-quota-header h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  color: var(--fleet-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.fleet-quota-header .fleet-quota-logo {
+  flex: none;
+  inline-size: 20px;
+  block-size: 20px;
+  border-radius: 20%;
+  background: light-dark(transparent, #fff);
+}
+.fleet-quota-header small { margin-inline-start: auto; }
+.fleet-quota-header + p { margin-block-start: 4px; }
+.fleet-quota-popover dl:not(:empty) {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 2px 8px;
+  gap: 8px;
+  margin-block-start: 8px;
+}
+.fleet-quota-popover dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(60%);
+  gap: 4px 12px;
   align-items: baseline;
+}
+.fleet-quota-popover dd { text-align: end; font-weight: 500; }
+.fleet-quota-window .fleet-quota-meter {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 4px;
+  font-weight: 400;
 }
 .fleet-quota-window .fleet-quota-bar {
-  grid-column: 1 / -1;
-  block-size: 3px;
-  margin-block: 4px 8px;
+  block-size: 4px;
   border-radius: var(--fleet-radius-pill);
-  background: color-mix(in srgb, var(--fleet-fill) 70%, transparent);
+  background: var(--fleet-fill);
   overflow: hidden;
 }
 .fleet-quota-window .fleet-quota-bar > span {
@@ -968,7 +992,6 @@ button.fleet-session-badge {
   opacity: .95;
   transition: inline-size 220ms var(--fleet-slide);
 }
-.fleet-quota-window .fleet-quota-reset { grid-column: 1 / -1; text-align: end; margin-block-start: -4px; }
 .fleet-quota-window[data-tone="warning"] .fleet-quota-bar > span { background: var(--fleet-warning); }
 .fleet-quota-window[data-tone="danger"] .fleet-quota-bar > span { background: var(--fleet-danger); }
 @media (prefers-reduced-motion: reduce) {
@@ -976,7 +999,9 @@ button.fleet-session-badge {
 }
 .fleet-quota-popover small { display: block; font-size: 11px; }
 .fleet-quota-popover :is(dt, p, small, footer) { color: var(--fleet-muted); }
+.fleet-quota-popover footer { text-align: end; }
 .fleet-quota-popover footer button {
+  min-block-size: var(--fleet-target-min);
   padding: 3px 9px;
   border: 1px solid var(--fleet-line);
   background: transparent;
