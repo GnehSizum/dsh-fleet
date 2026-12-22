@@ -1982,7 +1982,7 @@ function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openP
     {data?.tickets.length === 0 && <p className="fleet-sidebar-empty">{t('sessionEmpty')}</p>}
     {data && data.tickets.length > 0 && <ul className="fleet-sidebar-tickets">
       {data.tickets.map((ticket) => <li key={ticket.id}>
-        <button type="button" className="fleet-sidebar-ticket" data-tone={stateTones[ticket.state]} onClick={openPanel} title={ticket.summary || ticket.title}>
+        <button type="button" className="fleet-sidebar-ticket" data-tone={stateTones[ticket.state]} onClick={openPanel} title={ticket.title}>
           <img className="fleet-sidebar-ticket-logo" src={agentLogos[ticket.kind].src} alt="" aria-hidden="true" />
           <span className="fleet-sidebar-ticket-copy">
             <span className="fleet-sidebar-ticket-title">{ticket.title}</span>

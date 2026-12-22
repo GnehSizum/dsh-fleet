@@ -1064,7 +1064,7 @@ button.fleet-session-badge {
 .fleet-sidebar-ticket-logo { inline-size: 36px; block-size: 36px; object-fit: contain; }
 .fleet-sidebar-ticket-copy { display: grid; gap: 8px; min-inline-size: 0; }
 .fleet-sidebar-ticket:hover { background: var(--fleet-sidebar-fill); }
-.fleet-sidebar-ticket-title { font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.fleet-sidebar-ticket-title { display: block; min-inline-size: 0; max-inline-size: 100%; overflow: hidden; font-weight: 600; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .fleet-sidebar-ticket-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-inline-size: 0; color: var(--fleet-sidebar-muted); font-size: .75rem; }
 .fleet-sidebar-ticket-state, .fleet-sidebar-ticket-model { display: inline-flex; align-items: center; min-inline-size: 0; max-inline-size: 100%; padding: 3px 10px; overflow: hidden; border: 1px solid transparent; border-radius: 9999px; corner-shape: round; font-size: .6875rem; font-weight: 600; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
 .fleet-sidebar-ticket-state { --fleet-sidebar-state: var(--fleet-sidebar-muted); border-color: color-mix(in srgb, var(--fleet-sidebar-state) 24%, transparent); background: color-mix(in srgb, var(--fleet-sidebar-state) 12%, transparent); color: var(--fleet-sidebar-state); }
