@@ -16,7 +16,7 @@ import type { FleetQuota } from '../app/quota-probe.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 import { QuotaFooter, quotaEn, quotaZh } from './quota.tsx'
 import type { TraceEvent } from '../app/trace.ts'
-import { executorKinds, maxInputLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
+import { executorKinds, grokEfforts, maxInputLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
 import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
 import {
   teamListPath, adjacentPanelTab, batchReadBody, clearedTicketFilters, elapsed, filterStates, groupPendingTickets, historicalReport, healthIssues, healthTicketFilters,
@@ -67,18 +67,18 @@ const zh = {
   judgeRevision: '启动时审查修订号', delegateRevision: '派工时审查修订号', latestVerdict: '最近一次最终裁决',
   allow: '允许', deny: '拒绝', staleVerdict: '审查期间设置变更，原裁决失效', noVerdict: '暂无工具裁决记录',
   autoReview: 'L1 自动审查（--approve-for-me）', explicitSandbox: '显式沙箱（-s）', resumeSandbox: '续跑（approval_policy=never）',
-  codexVerdict: 'Codex 自行执行沙箱策略，Fleet 没有逐次裁决记录。', ruleAllowed: '通过工具规则检查', ruleDenied: '命中禁止规则',
+  nativeSandboxVerdict: '执行器自行执行沙箱策略，Fleet 没有逐次裁决记录。', ruleAllowed: '通过工具规则检查', ruleDenied: '命中禁止规则',
   history: '历史报告', runTime: '本轮执行', totalTime: '累计历时', noProgress: '本轮暂无进度',
   panel: 'Agent Fleet', title: '派工台',
   refresh: '刷新', loading: '加载中…', empty: '没有需要处理的工单', emptyAll: '没有匹配的工单',
-  noTickets: '还没有工单', dispatchHelp: '如何派工', dispatchSteps: '在会话中描述任务并请助手派给 Codex、Antigravity 或 DeepSeek。派出后，工单会出现在这里。',
+  noTickets: '还没有工单', dispatchHelp: '如何派工', dispatchSteps: '在会话中描述任务并请助手派给 Codex、Grok、Antigravity 或 DeepSeek。派出后，工单会出现在这里。',
   clearFilters: '清除筛选',
   filterRepo: '仓库', openSettings: '进入设置', copyExample: '复制只读规划示例', exampleCopyFailed: '复制失败，请选中示例手动复制。',
   planIntro: '把示例中的路径换成仓库绝对路径，再发到 DSH 根会话。仓库至少需要一次提交。',
   planExample: '请调用 fleet_delegate，指定 kind="codex"、mode="plan"、repo="/absolute/path/to/repo"、brief="只读分析项目结构，给出测试计划，不修改文件"，并返回工单 ID。',
   checkGit: '在仓库内运行 git --version 和 git rev-parse --verify HEAD，确认 Git 可用且已有提交。',
-  checkExecutor: '只读规划仅支持 Codex。运行 codex --version 并确认已登录。使用 GitHub 功能时再检查 gh --version 和 gh auth status。',
-  checkPath: '从 macOS Finder 启动时，PATH 可能缺少 Homebrew 或 ~/.local/bin。用 command -v git codex 查找命令，再从能找到它们的终端启动 DSH。',
+  checkExecutor: '只读规划支持 Codex 和 Grok。运行 codex --version 或 grok --version 并确认已登录。使用 GitHub 功能时再检查 gh --version 和 gh auth status。',
+  checkPath: '从 macOS Finder 启动时，PATH 可能缺少 Homebrew 或 ~/.local/bin。用 command -v git codex grok 查找命令，再从能找到它们的终端启动 DSH。',
   detected: '已检测到', undetected: '未检测到', executorDisabled: '已禁用',
   emptyHelp: '新的待办会自动出现在这里。', emptyFilterHelp: '调整筛选或搜索条件后再查看。',
   backToTickets: '返回工单列表', selectTicket: '请选择一张工单', tickets: '工单', detail: '工单详情',
@@ -131,12 +131,12 @@ const zh = {
   modelDefaultsGlobal: '全局默认模型与推理强度', modelDefaultsSession: '本会话模型默认', saveDefaults: '保存默认模型',
   modelDefaultsGlobalHelp: '留空时使用部署配置默认。此处修改全局生效；已有工单的显式覆盖仍优先。',
   modelDefaultsSessionHelp: '默认继承全局配置；填写后仅覆盖当前会话，不影响其他会话。',
-  inheritGlobal: '继承全局', inheritDeployment: '继承部署默认', modelCliDefault: 'Codex CLI 默认',
+  inheritGlobal: '继承全局', inheritDeployment: '继承部署默认', modelCliDefault: 'CLI 默认',
   resetModelDefaults: '恢复为继承全局', modelDefaultsSaveError: '模型默认值保存失败；请检查模型名称和推理强度。',
   agyEffortModelOnly: 'Antigravity 的推理档位由模型 ID 决定，不使用推理强度。',
   modelMenuCount: '共 {count} 个模型', modelMenuNoMatch: '没有匹配的模型，可直接使用当前输入。', modelMenuToggle: '展开模型列表',
   recommendedMode: '推荐模式（由主 agent 按任务选择）', recommendedModeShort: '推荐模式 · 主 agent 按任务选择',
-  recommendedModeHelp: '此层不固定模型和推理强度。主 agent 派工时需按任务明确选择 model（和 Codex/DeepSeek 的 effort）后重试。',
+  recommendedModeHelp: '此层不固定模型和推理强度。主 agent 派工时需按任务明确选择 model（和 Codex/Grok/DeepSeek 的 effort）后重试。',
   ticket: '单次', panelSource: '全局覆盖', sessionSource: '会话', config: '配置', warning: '警告', model_reported: '执行器报告模型',
   revision: '修订号 {revision}', runGeneration: '代次',
   agyBoundary: 'Antigravity 在独立 worktree 中运行，但没有可验证的强制只读隔离；越界写入告警可能晚于落盘。合并或采纳前请检查 diff。',
@@ -188,18 +188,18 @@ const en: Record<keyof typeof zh, string> = {
   judgeRevision: 'Judge revision at launch', delegateRevision: 'Judge revision at dispatch', latestVerdict: 'Latest final verdict',
   allow: 'Allowed', deny: 'Denied', staleVerdict: 'Settings changed during review. Verdict expired.', noVerdict: 'No recorded tool verdict',
   autoReview: 'L1 auto-review (--approve-for-me)', explicitSandbox: 'Explicit sandbox (-s)', resumeSandbox: 'Resume (approval_policy=never)',
-  codexVerdict: 'Codex enforces its own sandbox. Fleet has no per-tool verdicts.', ruleAllowed: 'Passed tool policy', ruleDenied: 'Blocked by policy',
+  nativeSandboxVerdict: 'The executor enforces its own sandbox. Fleet has no per-tool verdicts.', ruleAllowed: 'Passed tool policy', ruleDenied: 'Blocked by policy',
   history: 'Historical report', runTime: 'Run time', totalTime: 'Total elapsed', noProgress: 'No progress yet for this run',
   panel: 'Agent Fleet', title: 'Agent Fleet',
   refresh: 'Refresh', loading: 'Loading…', empty: 'No tickets need attention', emptyAll: 'No matching tickets',
-  noTickets: 'No tickets yet', dispatchHelp: 'How to dispatch', dispatchSteps: 'Describe the task in a conversation and ask the assistant to delegate it to Codex, Antigravity, or DeepSeek. The ticket will appear here.',
+  noTickets: 'No tickets yet', dispatchHelp: 'How to dispatch', dispatchSteps: 'Describe the task in a conversation and ask the assistant to delegate it to Codex, Grok, Antigravity, or DeepSeek. The ticket will appear here.',
   clearFilters: 'Clear filters',
   filterRepo: 'Repository', openSettings: 'Open settings', copyExample: 'Copy read-only planning example', exampleCopyFailed: 'Copy failed. Select and copy the example manually.',
   planIntro: 'Replace the path with the absolute path of a repository with at least one commit. Send the example in a root DSH conversation.',
   planExample: 'Call fleet_delegate with kind="codex", mode="plan", repo="/absolute/path/to/repo", brief="Inspect the project structure and propose a test plan without changing any files". Return the ticket ID.',
   checkGit: 'In the repository, run git --version and git rev-parse --verify HEAD to check Git and the base commit.',
-  checkExecutor: 'Only Codex supports read-only planning. Run codex --version and confirm you are signed in. For GitHub features, also check gh --version and gh auth status.',
-  checkPath: 'When launched from macOS Finder, PATH may omit Homebrew or ~/.local/bin. Run command -v git codex and start DSH from a terminal that finds both commands.',
+  checkExecutor: 'Codex and Grok support read-only planning. Run codex --version or grok --version and confirm you are signed in. For GitHub features, also check gh --version and gh auth status.',
+  checkPath: 'When launched from macOS Finder, PATH may omit Homebrew or ~/.local/bin. Run command -v git codex grok and start DSH from a terminal that finds Git and the selected executor.',
   detected: 'Detected', undetected: 'Not detected', executorDisabled: 'Disabled',
   emptyHelp: 'New items that need attention will appear here.', emptyFilterHelp: 'Try changing the filters or search terms.',
   backToTickets: 'Back to tickets', selectTicket: 'Select a ticket from the list', tickets: 'Tickets', detail: 'Ticket details',
@@ -253,12 +253,12 @@ const en: Record<keyof typeof zh, string> = {
   modelDefaultsGlobal: 'Global default models and reasoning effort', modelDefaultsSession: 'Session model defaults', saveDefaults: 'Save model defaults',
   modelDefaultsGlobalHelp: 'Leave blank to use deployment defaults. Changes apply globally; explicit per-ticket overrides still win.',
   modelDefaultsSessionHelp: 'Inherits global defaults by default; a value set here overrides only this session.',
-  inheritGlobal: 'Inherit global', inheritDeployment: 'Inherit deployment default', modelCliDefault: 'Codex CLI default',
+  inheritGlobal: 'Inherit global', inheritDeployment: 'Inherit deployment default', modelCliDefault: 'CLI default',
   resetModelDefaults: 'Reset to inherited', modelDefaultsSaveError: 'Could not save model defaults; check the model name and reasoning effort.',
   agyEffortModelOnly: 'Antigravity selects its reasoning level through the model ID; effort is not used.',
   modelMenuCount: '{count} models', modelMenuNoMatch: 'No matching model. The current input is still usable.', modelMenuToggle: 'Open model list',
   recommendedMode: 'Recommended mode (main agent chooses per task)', recommendedModeShort: 'Recommended · chosen by main agent',
-  recommendedModeHelp: 'No model or effort is fixed at this level. When delegating, the main agent must choose the best model (and effort for Codex/DeepSeek) for the task and pass them explicitly.',
+  recommendedModeHelp: 'No model or effort is fixed at this level. When delegating, the main agent must choose the best model (and effort for Codex/Grok/DeepSeek) for the task and pass them explicitly.',
   ticket: 'Dispatch', panelSource: 'Global override', sessionSource: 'Session', config: 'Configuration', warning: 'Warning', model_reported: 'Executor reported model',
   revision: 'Revision {revision}', runGeneration: 'Generation',
   agyBoundary: 'Antigravity runs in an isolated worktree but has no enforced read-only sandbox. Out-of-scope writes can land before the warning; inspect the diff before merging.',
@@ -944,7 +944,7 @@ function PermissionSummary({ t, data: { ticket, permissions } }: { t: T; data: T
         {verdict.revision != null && ` · ${t('revision', { revision: String(verdict.revision) })}`}
         {verdict.tier === 'L0' && ` · ${t(verdict.decision === 'allow' ? 'ruleAllowed' : 'ruleDenied')}`}
         {' · '}{verdict.reason === 'stale_verdict' ? t('staleVerdict') : verdict.reason}
-      </> : t(mode ? 'codexVerdict' : 'noVerdict')}</p>
+      </> : t(mode || run?.kind === 'grok' ? 'nativeSandboxVerdict' : 'noVerdict')}</p>
     </div>
   </section>
 }
@@ -1725,6 +1725,7 @@ function modelDefaultsPath(sessionId?: string) {
 function draftFromModelOverrides(overrides?: ModelOverrides): ModelDraft {
   return {
     codex: { model: overrides?.codex?.model ?? '', effort: overrides?.codex?.effort ?? '', recommended: overrides?.codex?.recommended === true },
+    grok: { model: overrides?.grok?.model ?? '', effort: overrides?.grok?.effort ?? '', recommended: overrides?.grok?.recommended === true },
     agy: { model: overrides?.agy?.model ?? '', effort: '', recommended: overrides?.agy?.recommended === true },
     ds: { model: overrides?.ds?.model ?? '', effort: overrides?.ds?.effort ?? '', recommended: overrides?.ds?.recommended === true },
   }
@@ -1734,11 +1735,15 @@ function modelOverridesFromDraft(draft: ModelDraft): ModelOverrides {
   const result: ModelOverrides = {}
   const codexModel = draft.codex.model.trim()
   const dsModel = draft.ds.model.trim()
+  const grokModel = draft.grok.model.trim()
+  const grokEffort = grokEfforts.find(value => value === draft.grok.effort)
   const agyModel = draft.agy.model.trim()
   const codexEffort = draft.codex.effort as ReasoningEffort | ''
   const dsEffort = draft.ds.effort as ReasoningEffort | ''
   if (draft.codex.recommended) result.codex = { recommended: true }
   else if (codexModel || codexEffort) result.codex = { ...(codexModel ? { model: codexModel } : {}), ...(codexEffort ? { effort: codexEffort } : {}) }
+  if (draft.grok.recommended) result.grok = { recommended: true }
+  else if (grokModel || grokEffort) result.grok = { ...(grokModel && { model: grokModel }), ...(grokEffort && { effort: grokEffort }) }
   if (draft.agy.recommended) result.agy = { recommended: true }
   else if (agyModel) result.agy = { model: agyModel }
   if (draft.ds.recommended) result.ds = { recommended: true }
@@ -1749,14 +1754,14 @@ function modelOverridesFromDraft(draft: ModelDraft): ModelOverrides {
 function modelPlaceholder(data: ModelPlaceholderData, kind: AgentKind, t: T, inheritedRecommended = false) {
   if (inheritedRecommended) return t('recommendedModeShort')
   const value = data.global[kind]?.model ?? data.defaults[kind].model
-  return value || (kind === 'codex' ? t('modelCliDefault') : '')
+  return value || (kind === 'codex' || kind === 'grok' ? t('modelCliDefault') : '')
 }
 
 function effortPlaceholder(data: ModelPlaceholderData, kind: AgentKind, t: T, inheritedRecommended = false): string {
   if (kind === 'agy') return ''
   if (inheritedRecommended) return t('recommendedModeShort')
   const global = data.global[kind] as { effort?: string } | undefined
-  const fallback = kind === 'codex' ? data.defaults.codex.effort : data.defaults.ds.effort
+  const fallback = data.defaults[kind].effort
   return global?.effort ?? fallback ?? ''
 }
 
@@ -1914,7 +1919,7 @@ function ModelDefaultsForm({ t, data, sessionId, onSaved }: {
                 : <label className="fleet-field">{t('effort')}
                     <select value={draft[kind].effort} onChange={(event) => { const effort = event.currentTarget.value; setDraft(current => ({ ...current, [kind]: { ...current[kind], effort } })) }}>
                       <option value="">{t(sessionId === undefined ? 'inheritDeployment' : 'inheritGlobal')}{' · ' + effortPlaceholder(data, kind, t, sessionId !== undefined && data.recommended?.[kind] === true)}</option>
-                      {reasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+                      {(kind === 'grok' ? grokEfforts : reasoningEfforts).map(effort => <option key={effort} value={effort}>{effort}</option>)}
                     </select>
                   </label>}
             </>}

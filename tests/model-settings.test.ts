@@ -73,6 +73,7 @@ it('applies ticket > session > global > deployment model defaults with their sou
 it('reads overrides and exposes the effective session model settings', () => {
   const defaults = {
     codex: { model: 'codex-default', effort: 'medium' },
+    grok: { model: null, effort: 'high' },
     agy: { model: 'agy-default' },
     ds: { model: 'ds-default', effort: 'high' },
   } as const
@@ -97,15 +98,15 @@ it('inherits recommended mode unless a session override supplies a concrete choi
   expect(recommendedMode('codex', global, { codex: { recommended: true } })).toBe(true)
   expect(recommendedMode('ds', global, { ds: { effort: 'max' } })).toBe(false)
   expect(recommendedMode('agy', global)).toBe(false)
-  const view = modelDefaultsView({ codex: { model: null, effort: 'medium' }, agy: { model: 'agy' }, ds: { model: 'flash', effort: 'high' } }, global)
-  expect(view.recommended).toEqual({ codex: true, agy: false, ds: false })
+  const view = modelDefaultsView({ codex: { model: null, effort: 'medium' }, agy: { model: 'agy' }, grok: { model: null, effort: 'high' }, ds: { model: 'flash', effort: 'high' } }, global)
+  expect(view.recommended).toEqual({ codex: true, agy: false, ds: false, grok: false })
 })
 
 it('asks the main agent for explicit model/effort in recommended mode and allows a complete choice', async () => {
   const refresh = vi.fn(async () => {})
-  const catalog = { codex: [{ id: 'gpt-x', name: 'GPT X', efforts: ['high'] }], agy: [], ds: [] }
+  const catalog = { codex: [{ id: 'gpt-x', name: 'GPT X', efforts: ['high'] }], agy: [], ds: [], grok: [] }
   const fake = {
-    modelDefaultsView: () => ({ recommended: { codex: true, agy: false, ds: false } }),
+    modelDefaultsView: () => ({ recommended: { codex: true, agy: false, ds: false, grok: false } }),
     modelCatalog: { refresh, current: () => catalog },
   } as unknown as FleetRuntime
   const input = { kind: 'codex' as const, brief: 'x', repo: '/x' }

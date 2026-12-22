@@ -1,11 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { readFileSync } from 'node:fs'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createModelCatalog, parseAgyModels, parseCodexModels } from '../src/app/model-catalog.ts'
+import { createModelCatalog, parseAgyModels, parseCodexModels, parseGrokModels } from '../src/app/model-catalog.ts'
 
 const codex = readFileSync(new URL('./fixtures/codex-models.json', import.meta.url), 'utf8')
 const agy = readFileSync(new URL('./fixtures/agy-models.tsv', import.meta.url), 'utf8')
-const empty = { codex: [], agy: [], ds: [] }
+const grok = 'Default model: grok-4.7\n  * grok-4.7 (default)\n  - grok-4.7-build-fast\r\n- grok-4.6\n- grok-4.7'
+const empty = { codex: [], agy: [], ds: [], grok: [] }
 const ctx = { get: vi.fn() } as unknown as Context
 
 afterEach(() => vi.useRealTimers())
@@ -28,6 +29,17 @@ it('parses the Antigravity TSV catalog without efforts and skips malformed lines
     { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
     { id: 'claude-opus-4-6', name: 'Claude Opus 4.6' },
   ])
+})
+
+it('recognizes listed Grok models, deduplicates them and keeps login diagnostics private', async () => {
+  expect(parseGrokModels(grok + '\n- Sign in\n- unknown')).toEqual(
+    ['grok-4.7', 'grok-4.7-build-fast', 'grok-4.6'].map(id => ({
+      id, name: id, efforts: ['low', 'medium', 'high', 'xhigh'],
+    })))
+  const source = createModelCatalog(ctx, 'ds', async () => 'Login required: private message')
+  await source.refresh('grok')
+  expect(source.current().grok).toEqual([])
+  expect(source.status().grok).toEqual({ state: 'error', updatedAt: null, error: 'Model catalog probe failed' })
 })
 
 it('uses host metadata only for the configured DeepSeek provider', async () => {
@@ -66,23 +78,24 @@ it('uses host metadata only for the configured DeepSeek provider', async () => {
 it('keeps the last successful data and retries only the failed source after one minute', async () => {
   vi.useFakeTimers()
   vi.setSystemTime(1_000)
-  const command = vi.fn(async (tool: string) => tool === 'codex' ? codex : agy)
+  const command = vi.fn(async (tool: string) => tool === 'codex' ? codex : tool === 'grok' ? grok : agy)
   const catalog = createModelCatalog(ctx, 'deepseek-account', command)
   expect(catalog.current()).toEqual(empty)
   await Promise.all([catalog.refresh(), catalog.refresh()])
   expect(command.mock.calls).toEqual([
     ['codex', ['debug', 'models'], expect.any(AbortSignal)], ['agy', ['models'], expect.any(AbortSignal)],
+    ['grok', ['models'], expect.any(AbortSignal)],
   ])
-  const previous = { ...empty, codex: parseCodexModels(codex), agy: parseAgyModels(agy) }
+  const previous = { ...empty, codex: parseCodexModels(codex), agy: parseAgyModels(agy), grok: parseGrokModels(grok) }
   expect(catalog.current()).toEqual(previous)
   expect(catalog.status().agy).toEqual({ state: 'ok', updatedAt: 1_000 })
-  command.mockImplementation(async tool => tool === 'codex' ? codex : 'Invalid catalog output')
+  command.mockImplementation(async tool => tool === 'codex' ? codex : tool === 'grok' ? grok : 'Invalid catalog output')
   await vi.advanceTimersByTimeAsync(599_999)
   await catalog.refresh()
-  expect(command).toHaveBeenCalledTimes(2)
+  expect(command).toHaveBeenCalledTimes(3)
   await vi.advanceTimersByTimeAsync(1)
   await catalog.refresh()
-  expect(command).toHaveBeenCalledTimes(4)
+  expect(command).toHaveBeenCalledTimes(6)
   expect(catalog.current()).toEqual(previous)
   expect(catalog.status()).toMatchObject({
     codex: { state: 'ok', updatedAt: 601_000 },
@@ -91,13 +104,13 @@ it('keeps the last successful data and retries only the failed source after one 
   })
   await vi.advanceTimersByTimeAsync(59_999)
   await catalog.refresh()
-  expect(command).toHaveBeenCalledTimes(4)
+  expect(command).toHaveBeenCalledTimes(6)
   const recovered = Promise.withResolvers<string>()
   command.mockImplementation(() => recovered.promise)
   await vi.advanceTimersByTimeAsync(1)
   const overlapping = [catalog.refresh(), catalog.refresh()]
   await vi.advanceTimersByTimeAsync(0)
-  expect(command).toHaveBeenCalledTimes(5)
+  expect(command).toHaveBeenCalledTimes(7)
   expect(command).toHaveBeenLastCalledWith('agy', ['models'], expect.any(AbortSignal))
   recovered.resolve('new-model\tNew model\n')
   await Promise.all(overlapping)
@@ -113,7 +126,7 @@ it('retains all catalogs when all sources fail and accepts a successful empty ca
     listModels: vi.fn(async () => [{ provider, id: 'ds-model', name: 'DS model' }]),
     resolveModelInfo: async () => ({}),
   }
-  const command = vi.fn(async (tool: string) => tool === 'codex' ? codex : agy)
+  const command = vi.fn(async (tool: string) => tool === 'codex' ? codex : tool === 'grok' ? grok : agy)
   const catalog = createModelCatalog({ get: () => llm } as unknown as Context, provider, command)
   await catalog.refresh()
   const previous = catalog.current()
@@ -123,7 +136,7 @@ it('retains all catalogs when all sources fail and accepts a successful empty ca
   await vi.advanceTimersByTimeAsync(600_000)
   await catalog.refresh()
   expect(catalog.current()).toEqual(previous)
-  expect(Object.values(catalog.status())).toEqual(Array(3).fill({
+  expect(Object.values(catalog.status())).toEqual(Array(4).fill({
     state: 'stale', updatedAt, error: 'Model catalog probe failed',
   }))
   llm.listModels.mockResolvedValue([])

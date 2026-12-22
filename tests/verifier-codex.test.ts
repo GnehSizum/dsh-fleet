@@ -129,7 +129,7 @@ it.each(['passed', 'changes_requested', 'insufficient_evidence', 'binary', 'same
       review: mode === 'passed' ? { backend: 'auto', codex: { model } } : { backend: 'codex' } })
     const defaults = { model: null, effort: 'medium' as const }
     const collector = new EvidenceCollector(store, manager, config.verification,
-      { codex: defaults, agy: defaults, ds: defaults }, 'ds', signal)
+      { codex: defaults, agy: defaults, ds: defaults, grok: defaults }, 'ds', signal)
     const runtime = new RuntimeReview({} as Context, store, collector, config.review, false, signal,
       id => store.getTicket(id), (_, response) => response, mode === 'passed' ? 'gpt-4' : model)
     const cost = vi.spyOn(store, 'recordCost')

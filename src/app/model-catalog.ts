@@ -1,7 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
 import { runProcess } from '../executors/process.ts'
-import { maxModelLength, type CatalogModel, type CatalogSourceStatus, type ModelCatalog,
+import { grokEfforts, maxModelLength, type CatalogModel, type CatalogSourceStatus, type ModelCatalog,
   type ModelCatalogStatus, type ReasoningEffort } from '../contracts.ts'
 import { effortSchema, modelNameSchema } from './model-settings.ts'
 import { service } from './service.ts'
@@ -46,6 +47,14 @@ export function parseAgyModels(stdout: string): CatalogModel[] {
     return id && id.length <= maxModelLength && name && extra === undefined ? [{ id, name }] : []
   })
   return uniqueModels(entries)
+}
+
+export function parseGrokModels(stdout: string): CatalogModel[] {
+  const models = stripVTControlCharacters(stdout).split(/\r?\n/).flatMap(line => {
+    const id = /^\s*[*-]\s+(grok-[\w.-]+)(?:\s+\(default\))?\s*$/.exec(line)?.[1]
+    return id && id.length <= maxModelLength ? [{ id, name: id, efforts: [...grokEfforts] }] : []
+  })
+  return uniqueModels(models)
 }
 
 type LlmCatalog = Pick<Context['llm'], 'listProviders' | 'listModels' | 'resolveModelInfo'>
@@ -152,13 +161,18 @@ export function createModelCatalog(ctx: Context, provider: string, command = cat
     if (!models.length && stdout.trim()) throw new Error('Invalid Antigravity model catalog output')
     return models
   })
+  const grok = catalogSource(async signal => {
+    const models = parseGrokModels(await command('grok', ['models'], signal))
+    if (!models.length) throw new Error('Grok model catalog unavailable')
+    return models
+  })
   const ds = catalogSource(signal => dsModels(ctx, provider, signal))
   return {
-    current: (): ModelCatalog => ({ codex: codex.current(), agy: agy.current(), ds: ds.current() }),
-    status: (): ModelCatalogStatus => ({ codex: codex.status(), agy: agy.status(), ds: ds.status() }),
+    current: (): ModelCatalog => ({ codex: codex.current(), agy: agy.current(), ds: ds.current(), grok: grok.current() }),
+    status: (): ModelCatalogStatus => ({ codex: codex.status(), agy: agy.status(), ds: ds.status(), grok: grok.status() }),
     async refresh(kind?: keyof ModelCatalog) {
-      if (kind) return { codex, agy, ds }[kind].refresh()
-      await Promise.all([codex.refresh(), agy.refresh(), ds.refresh()])
+      if (kind) return { codex, agy, ds, grok }[kind].refresh()
+      await Promise.all([codex.refresh(), agy.refresh(), ds.refresh(), grok.refresh()])
     },
   }
 }

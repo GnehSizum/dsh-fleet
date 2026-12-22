@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.tsx'
+import { agentLogos } from '../src/client/agent-logos.tsx'
 import { panelStyles } from '../src/client/panel-styles.ts'
 import { readWhaleFrame, swimmingWhaleFrames, whaleColumns, whaleRows } from '../src/client/whale-frames.ts'
 import { statusEn, statusLabel, statusZh } from '../src/client/status.ts'
@@ -13,6 +14,12 @@ import {
 } from '../src/client/control.ts'
 import type { FleetHealth } from '../src/app/health.ts'
 import type { TicketStage } from '../src/store/db.ts'
+
+it('shows Grok in the panel and supports filtering by its executor kind', () => {
+  expect(agentLogos.grok.name).toBe('Grok')
+  expect(decodeURIComponent(agentLogos.grok.src)).toContain('viewBox="0 0 64 64"')
+  expect(healthTicketFilters({ type: 'executor', kind: 'grok', reason: 'not_found' })).toMatchObject({ kind: 'grok' })
+})
 
 it('decodes complete whale grids and clears the reused buffer between breaches', () => {
   const cells = new Uint8Array(whaleColumns * whaleRows)
@@ -156,8 +163,8 @@ it('submits only Enter outside composition and leaves Shift+Enter for the textar
 it('keeps healthy status quiet and routes at most three issues to the Tickets tab with filters', () => {
   const health: FleetHealth = {
     status: 'ok', checkedAt: 1_000_000,
-    executors: { codex: { available: true }, agy: { available: true }, ds: { available: true } },
-    circuit: { codex: { open: false }, agy: { open: false }, ds: { open: false } },
+    executors: { codex: { available: true }, agy: { available: true }, ds: { available: true }, grok: { available: true } },
+    circuit: { codex: { open: false }, agy: { open: false }, ds: { open: false }, grok: { open: false } },
     queue: { queued: 0, oldestWaitMs: null },
     lastFailure: { ticketId: 'a', title: 'Example', summary: 'Failed', at: 999_900 },
   }
@@ -310,6 +317,7 @@ it.each([
 it('sends only the edited limits so polling and other clients can update the rest', () => {
   expect(parseLimitDraft({ maxConcurrent: '1', codex: '3', ds: '2' }))
     .toEqual({ maxConcurrent: 1, pools: { codex: 3, ds: 2 } })
+  expect(parseLimitDraft({ grok: '3' })).toEqual({ pools: { grok: 3 } })
   expect(parseLimitDraft({ agy: '4' })).toEqual({ pools: { agy: 4 } })
 })
 
@@ -320,14 +328,14 @@ it.each(['', '0', '-1', '1.5', 'Infinity', '9007199254740992'])('rejects invalid
 it('surfaces stuck deliveries as one non-filterable issue', () => {
   const health: FleetHealth = {
     status: 'degraded', checkedAt: 1_000_000,
-    executors: { codex: { available: true }, agy: { available: true }, ds: { available: true } },
-    circuit: { codex: { open: false }, agy: { open: false }, ds: { open: false } },
+    executors: { codex: { available: true }, agy: { available: true }, ds: { available: true }, grok: { available: true } },
+    circuit: { codex: { open: false }, agy: { open: false }, ds: { open: false }, grok: { open: false } },
     queue: { queued: 0, oldestWaitMs: null },
     pendingDeliveries: 3, stuckDeliveries: 1,
   }
   expect(healthIssues(health)).toEqual([{ type: 'delivery', pending: 3, stuck: 1, dropped: 0 }])
 
-  const executors = { codex: { available: false }, agy: { available: false }, ds: { available: false } }
+  const executors = { codex: { available: false }, agy: { available: false }, ds: { available: false }, grok: { available: false } }
   const withDropped = { ...health, executors, pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 2 }
   expect(healthIssues(withDropped)).toHaveLength(3)
   expect(healthIssues(withDropped)[0]).toEqual({ type: 'delivery', pending: 0, stuck: 0, dropped: 2 })

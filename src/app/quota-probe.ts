@@ -5,7 +5,6 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
-import type { AgentKind } from '../contracts.ts'
 
 export type QuotaStatus = 'ok' | 'expired' | 'error' | 'unconfigured'
 export type QuotaIssueCode = 'version_old' | 'version_unknown' | 'not_found' | 'timeout' | 'command_failed' |
@@ -17,7 +16,7 @@ export type CodexQuota = QuotaState & { plan?: string; windows?: CodexWindow[]; 
 export type AgyQuota = QuotaState & { windows?: AgyWindow[] }
 export type DeepSeekQuota = QuotaState & { balances?: { currency: string; total: string }[] }
 
-export type QuotaSource = AgentKind
+export type QuotaSource = keyof FleetQuota
 type QuotaSnapshot = {
   checkedAt: number
   lastSuccessAt?: number

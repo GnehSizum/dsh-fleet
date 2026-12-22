@@ -1,11 +1,11 @@
 # dsh-fleet
 
-dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH 根会话把任务交给 Codex、DeepSeek 或显式启用的 Antigravity，在独立 Git worktree 中执行。
+dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH 根会话把任务交给 Codex、Grok、DeepSeek 或显式启用的 Antigravity，在独立 Git worktree 中执行。
 适合希望由一个会话协调多个执行器、跟踪工单并收集报告和 Git 变更摘要的开发者。
 
 ## 快速开始
 
-1. 准备 Node.js 24、pnpm 11 和 Git。桌面版需要 DSH `0.3.0-rc.1` 或更高的 `0.3.x`；命令行版运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`。从将要启动 DSH 的终端确认 `dsh --version`，并确认所用的 `codex` 或 `agy` 在 `PATH` 中且已完成各自的登录。首次使用 DSH 根会话时，还需在 Web 界面登录有可用模型额度的 DeepSeek 账户，或配置该会话可用的模型。
+1. 准备 Node.js 24、pnpm 11 和 Git。桌面版需要 DSH `0.3.0-rc.1` 或更高的 `0.3.x`；命令行版运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`。从将要启动 DSH 的终端确认 `dsh --version`，并确认所用的 `codex`、`grok` 或 `agy` 在 `PATH` 中且已完成各自的登录。首次使用 DSH 根会话时，还需在 Web 界面登录有可用模型额度的 DeepSeek 账户，或配置该会话可用的模型。
 2. 在 dsh-fleet 源码目录安装依赖并构建。
 
    ```sh
@@ -48,13 +48,15 @@ dsh-fleet 是 DeepSeek Harness（DSH）`0.3.0-rc.1` 的派工插件。它让 DSH
 
 ## 安全与配置
 
+- Grok 默认启用。请先在宿主机登录 Grok Build CLI，确保 DSH 的 `PATH` 可找到 `grok`。示例请求「用 `fleet_delegate`，指定 `kind="grok"`、`mode="plan"`、`repo="/absolute/path/to/repo"`，只读规划 README 更新」。实施工单使用独立 worktree 和 Grok 的 `workspace` 沙箱，规划使用 `read-only`。CLI 使用 `bypassPermissions`，禁用网络搜索、子代理和记忆。Fleet 不读取登录文件，不查询 Grok 额度。
+- `pools.grok` 默认 2，`grok.model` 留空时使用 CLI 默认模型，`grok.effort` 默认为 `high`，可选 `low`、`medium`、`high`、`xhigh`。派工台支持全局和会话覆盖。健康检查只查询版本，模型列表来自 `grok models`。长时间无输出且工作树无变化时可能触发空闲超时。
 - [配置示例](examples/fleet.config.yml)列出模型、并发与验证选项。Antigravity（Agy）默认禁用。要直接派工，在 Fleet 部署配置中设置 `agy: { enabled: true }`。旧配置的 `agy.model`、`agy.timeoutMs` 和 `pools.agy` 仍可解析，均不会启用适配器。Codex → Agy 自动交接还需单独设置 `fallback: { enabled: true }`，默认关闭。Agy 无强制只读文件系统沙箱，独立 worktree 和路径租约不能替代权限隔离。
 - 单票 Gate 0 默认使用 Linux Bubblewrap，隔离失败即报错。显式选择宿主执行会以宿主账号运行代码，详见[隔离要求](docs/OPERATOR.md#单票验证隔离)。
 - 请在合并前自行核对 diff 和验收记录。Fleet 不自动合并或推送。
 
 ### 团队账本与静态派发
 
-团队默认关闭。启用后新建团队需要宿主预批准的静态计划，见[审批与恢复](docs/OPERATOR.md#团队账本与静态派发)。静态计划仅允许 Codex 和 DeepSeek，即使单票启用了 Agy。
+团队默认关闭。启用后新建团队需要宿主预批准的静态计划，见[审批与恢复](docs/OPERATOR.md#团队账本与静态派发)。静态计划支持 Codex、Grok 和 DeepSeek。Agy 还需要启用 bwrap 隔离。
 
 订阅制建议成果优先。单票默认不限 token，低配额默认不自动暂停。静态计划保留 `"totalBudgetTokens": null` 和每个任务的 `"budgetTokens": null` 即可不设上限，按量 API 可分层设置正整数上限。计量缺口单独展示，不阻断生产验收。
 

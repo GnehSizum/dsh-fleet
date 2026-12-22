@@ -2,11 +2,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
+import { supportsReadOnly } from '../contracts.ts'
 import { startSchema, teamIdSchema } from '../team/plan.ts'
 import { waitSchema } from '../team/wait.ts'
 import { contextSchema } from './context.ts'
 import { controlUpdateSchema } from './control.ts'
-import { effortSchema, modelNameSchema } from './model-settings.ts'
+import { effortSchema, grokEffortSchema, modelNameSchema } from './model-settings.ts'
 import { answerArgs, executorKind, nonblank, ticketIdSchema as ticketId } from './requests.ts'
 import { checksSchema, reviewSchema, verifySchema } from './review.ts'
 import type { FleetRuntime } from './runtime.ts'
@@ -54,8 +55,10 @@ const delegateSchema = z.strictObject({
   requestId: z.string().trim().min(1).optional().describe('Optional idempotency key for this delegation request.'),
   model: modelNameSchema.optional(),
   effort: effortSchema.optional(),
-}).refine(({ kind, mode }) => mode !== 'plan' || kind === 'codex', {
-  path: ['kind'], message: 'mode="plan" requires kind="codex"',
+}).refine(({ kind, mode }) => mode !== 'plan' || supportsReadOnly(kind), {
+  path: ['kind'], message: 'mode="plan" requires kind="codex" or "grok"',
+}).refine(({ kind, effort }) => kind !== 'grok' || !effort || grokEffortSchema.safeParse(effort).success, {
+  path: ['effort'], message: 'Grok supports low, medium, high or xhigh',
 })
 
 export type Delegation = z.input<typeof delegateSchema>
@@ -73,7 +76,7 @@ export function attachTools(agent: Agent, fleet: FleetRuntime): () => void {
   const disposers: (() => void)[] = []
   const detach = () => { for (const dispose of disposers.splice(0).reverse()) dispose() }
   try {
-    disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, DeepSeek and optionally Antigravity (requires agy.enabled=true). Use mode="plan" with Codex for read-only planning. Optionally override the model and, for Codex or DeepSeek, reasoning effort. If the executor is in recommended mode (global or this session), no model/effort default is applied: as the main agent you must choose the best model (and effort for Codex/DeepSeek) for the task and pass them explicitly. A call without them returns recommendation_required plus candidates instead of creating a ticket. Pass an optional requestId to make retries idempotent: the same initiator, requestId and normalized input returns the original ticket; reusing the ID for different input returns 409 request_conflict.',
+    disposers.push(register(agent, 'fleet_delegate', 'Queue a task in an isolated Git worktree. Implement mode (default) supports Codex, Grok, DeepSeek and optionally Antigravity (requires agy.enabled=true). Use mode="plan" with Codex or Grok for read-only planning. Optionally override the model and, for Codex, Grok or DeepSeek, reasoning effort (Grok: low/medium/high/xhigh). If the executor is in recommended mode (global or this session), no model/effort default is applied: as the main agent you must choose the best model (and effort for Codex/Grok/DeepSeek) for the task and pass them explicitly. A call without them returns recommendation_required plus candidates instead of creating a ticket. Pass an optional requestId to make retries idempotent: the same initiator, requestId and normalized input returns the original ticket; reusing the ID for different input returns 409 request_conflict.',
       delegateSchema, async (args, signal) => {
         const gate = await fleet.recommendationGate(args, agent.id)
         return gate ?? fleet.delegate(args, signal, agent.id)

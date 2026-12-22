@@ -76,9 +76,9 @@ review:
 
 ### Gate 1 模型身份与生产验收
 
-宿主把 `builder` 和 `antiCheat` 放入取证结果及 Verifier 输入，并绑定到 `evidenceDigest`。Builder 以当前运行的执行器和实际模型为准。旧运行没有模型来源时才查适用于当前执行器的工单覆盖和默认值。选模失败且实际模型缺失、Codex 仅有候选建议时，家族为 `unknown`。Codex 和 Agy 用执行器标识作为 provider，DS 使用部署的 `ds.provider`。
+宿主把 `builder` 和 `antiCheat` 放入取证结果及 Verifier 输入，并绑定到 `evidenceDigest`。Builder 以当前运行的执行器和实际模型为准。旧运行没有模型来源时才查适用于当前执行器的工单覆盖和默认值。选模失败且实际模型缺失、Codex 仅有候选建议时，家族为 `unknown`。Codex、Grok 和 Agy 用执行器标识作为 provider，DS 使用部署的 `ds.provider`。
 
-DSH 自动验收在释放子会话前，按 activation 的 `childId` 查 DSH Agent。手动验收使用实际调用工具的根 Agent。优先读取最近请求的模型配置，缺失时读取 `model.current()`。调用参数、预设名和模型回复均不能指定身份。GPT 和已识别的 Codex 模型同属 `gpt`，其他已识别家族包括 `gemini`、`claude`、`deepseek`。版本、别名和推理强度不构成家族差异。优先选择不同 provider，同 provider 跨家族可通过。
+DSH 自动验收在释放子会话前，按 activation 的 `childId` 查 DSH Agent。手动验收使用实际调用工具的根 Agent。优先读取最近请求的模型配置，缺失时读取 `model.current()`。调用参数、预设名和模型回复均不能指定身份。GPT 和已识别的 Codex 模型同属 `gpt`，其他已识别家族包括 `gemini`、`claude`、`deepseek`、`grok`。版本、别名和推理强度不构成家族差异。优先选择不同 provider，同 provider 跨家族可通过。
 
 默认情况下，同家族提交 `passed` 返回 409 `same_model_family`，缺少 provider、无法确认模型或多个候选家族时返回 409 `model_identity_unknown`。两类拒绝均不写入通过记录。`changes_requested` 和 `insufficient_evidence` 仍可记录。
 

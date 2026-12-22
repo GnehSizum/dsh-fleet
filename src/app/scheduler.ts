@@ -1,5 +1,5 @@
 import { agyDisabled, defaultPools } from '../deployment.ts'
-import type { AgentKind } from '../contracts.ts'
+import { supportsReadOnly, type AgentKind } from '../contracts.ts'
 import type { AgentAdapter, RunProbe, RunResult, TicketMode, WriteScope } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
 import { executionHostId, ProcessStop } from '../executors/process.ts'
@@ -27,7 +27,7 @@ type RecheckResult =
 export class Scheduler extends SchedulerExecution {
   private readonly queue: Dispatch[] = []
   private readonly jobs = new Map<string, Job>()
-  private readonly activeByKind: Record<AgentKind, number> = { codex: 0, agy: 0, ds: 0 }
+  private readonly activeByKind: Record<AgentKind, number> = { codex: 0, agy: 0, ds: 0, grok: 0 }
   // Insertion order tracks repository turns, values count held slots.
   private readonly activeByRepo = new Map<string, number>()
   private lastRepo?: string
@@ -112,6 +112,7 @@ export class Scheduler extends SchedulerExecution {
         codex: normalizeLimit(pools?.codex, current.pools.codex),
         agy: normalizeLimit(pools?.agy, current.pools.agy),
         ds: normalizeLimit(pools?.ds, current.pools.ds),
+        grok: normalizeLimit(pools?.grok, current.pools.grok),
       },
     }
     this.pump()
@@ -129,7 +130,7 @@ export class Scheduler extends SchedulerExecution {
     let byKind = { ...this.activeByKind }
     if (session !== undefined) {
       active = 0
-      byKind = { codex: 0, agy: 0, ds: 0 }
+      byKind = { codex: 0, agy: 0, ds: 0, grok: 0 }
       for (const { ticket, slot } of this.jobs.values()) {
         if (slot && ticket.initiatorSession === session) {
           active++
@@ -146,7 +147,7 @@ export class Scheduler extends SchedulerExecution {
 
   pressure() {
     const { maxConcurrent, pools } = this.limits
-    const reasons = { paused: 0, global: 0, codex: 0, agy: 0, ds: 0, dispatch: 0 }
+    const reasons = { paused: 0, global: 0, codex: 0, agy: 0, ds: 0, grok: 0, dispatch: 0 }
     for (const { job: { ticket: { kind } } } of this.queue) {
       const reason = this.paused ? 'paused' : this.active >= maxConcurrent ? 'global'
         : this.activeByKind[kind] >= pools[kind] ? kind : 'dispatch'
@@ -167,7 +168,7 @@ export class Scheduler extends SchedulerExecution {
       const until = this.openUntil.get(kind)
       return until !== undefined && until > now ? { open: true, until } : { open: false }
     }
-    return { codex: state('codex'), agy: state('agy'), ds: state('ds') }
+    return { codex: state('codex'), agy: state('agy'), ds: state('ds'), grok: state('grok') }
   }
 
   writeScope(kind: AgentKind, mode: TicketMode = 'implement'): WriteScope {
@@ -197,7 +198,7 @@ export class Scheduler extends SchedulerExecution {
     const currentScope = this.writeScope(ticket.fallbackFrom ?? ticket.kind, ticket.mode)
     const blocked = !ticket.writeScope && this.writeScope('codex') === 'read-only'
       ? '旧工单未记录写权限，当前配置要求只读，无法安全恢复'
-      : ticket.kind !== 'codex' && (ticket.writeScope === 'read-only' || currentScope === 'read-only')
+      : !supportsReadOnly(ticket.kind) && (ticket.writeScope === 'read-only' || currentScope === 'read-only')
         ? '当前执行器无法保证工单的只读权限，无法安全恢复' : undefined
     if (blocked) {
       const report = { state: 'blocked', summary: blocked, configurationBlocked: true } as const

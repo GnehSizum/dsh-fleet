@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { Changes } from '../changes.ts'
-import { maxBatchReadSize, type AgentKind } from '../contracts.ts'
+import { maxBatchReadSize, supportsReadOnly, type AgentKind } from '../contracts.ts'
 import type { WriteScope } from '../executors/adapter.ts'
 import { contextSchema } from '../app/context.ts'
 import { redact, redactDetail, redactedJson } from '../app/redact.ts'
@@ -206,7 +206,7 @@ export abstract class TicketRecords {
 
   createTicket(input: NewTicket, note?: string, team?: TeamBinding, request?: { initiatorSession: string; requestId: string; fingerprint: string }): Ticket {
     const mode = input.mode ?? 'implement'
-    if (mode === 'plan' && input.kind !== 'codex') throw new Error('mode="plan" requires kind="codex"')
+    if (mode === 'plan' && !supportsReadOnly(input.kind)) throw new Error('mode="plan" requires kind="codex" or "grok"')
     return this.write(() => {
       const now = Date.now()
       this.db.prepare(`INSERT INTO tickets

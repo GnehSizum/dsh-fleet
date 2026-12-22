@@ -1065,7 +1065,7 @@ button.fleet-session-badge {
 
 /* Global and per-session model default editors. */
 .fleet-model-defaults { display: grid; gap: 8px; min-inline-size: 0; }
-.fleet-model-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-inline-size: 0; }
+.fleet-model-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-inline-size: 0; }
 .fleet-model-group { min-inline-size: 0; margin: 0; padding: 8px 10px 10px; border: 1px solid var(--fleet-line, var(--fleet-sidebar-line, rgb(128 128 128 / 25%))); border-radius: 10px; }
 .fleet-model-group legend { display: flex; align-items: center; gap: 6px; padding-inline: 4px; font-size: .8125rem; font-weight: 600; }
 .fleet-model-group-logo { inline-size: 16px; block-size: 16px; object-fit: contain; }

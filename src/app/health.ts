@@ -44,12 +44,13 @@ async function probeVersion(command: string, run: RunVersion): Promise<ExecutorH
 
 export function probeExecutors(run: RunVersion = promisify(execFile), now = Date.now, agyEnabled = false) {
   async function probe() {
-    const [codex, agy, dsh] = await Promise.all([
+    const [codex, agy, dsh, grok] = await Promise.all([
       probeVersion('codex', run),
       agyEnabled ? probeVersion('agy', run) : { available: false, reason: 'disabled' } as const,
       probeVersion('dsh', run),
+      probeVersion('grok', run),
     ])
-    return { codex, agy, dsh }
+    return { codex, agy, dsh, grok }
   }
 
   let cached: { result: Awaited<ReturnType<typeof probe>>; until: number } | undefined
@@ -63,10 +64,10 @@ export function probeExecutors(run: RunVersion = promisify(execFile), now = Date
   }
 
   return async (hasSessionController: () => boolean): Promise<FleetHealth['executors']> => {
-    const { codex, agy, dsh } = await versions()
+    const { codex, agy, dsh, grok } = await versions()
     const available = hasSessionController()
     return {
-      codex, agy,
+      codex, agy, grok,
       ds: {
         available,
         ...(dsh.version && { version: dsh.version }),

@@ -2,7 +2,7 @@
 
 ## 快速开始
 
-1. 准备 Node.js 24、pnpm 11 和 Git。桌面版需要 DSH `0.3.0-rc.1` 或更高的 `0.3.x`；命令行版运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`。从将要启动 DSH 的终端确认 `dsh --version`，并确认所用的 `codex` 或 `agy` 在 `PATH` 中且已完成各自的登录。首次使用 DSH 根会话时，还需在 Web 界面登录有可用模型额度的 DeepSeek 账户，或配置该会话可用的模型。
+1. 准备 Node.js 24、pnpm 11 和 Git。桌面版需要 DSH `0.3.0-rc.1` 或更高的 `0.3.x`；命令行版运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`。从将要启动 DSH 的终端确认 `dsh --version`，并确认所用的 `codex`、`grok` 或 `agy` 在 `PATH` 中且已完成各自的登录。首次使用 DSH 根会话时，还需在 Web 界面登录有可用模型额度的 DeepSeek 账户，或配置该会话可用的模型。
 2. 在 dsh-fleet 源码目录安装依赖并构建。
 
    ```sh
@@ -29,8 +29,11 @@
 | 执行器 | 权限 | 中途进度 | 续跑 | 模型配置 |
 | --- | --- | --- | --- | --- |
 | Codex（`codex`） | Codex CLI 沙箱。默认 `workspace-write` 和 L1 自动审查，可配置 `read-only` | `--json` 流中完整的 `agent_message` | `codex exec resume`，明确无法续跑时在原工作树开新会话 | `codex.model`、`codex.effort`。模型省略时采用 CLI 设置 |
+| Grok（`grok`） | Grok Build CLI 的 `workspace` 沙箱，规划或只读工单使用 `read-only` | 结束时读取 JSON 中的 `structuredOutput`，缺失时解析 `text` | 以 `--resume <sessionId>` 续跑 | `grok.model` 默认由 CLI 选择，`grok.effort` 默认 `high` |
 | Antigravity（`agy`） | ACP 权限请求经过 Fleet L0 策略和适用的 L2/L3 审查 | 从 ACP `agent_message_chunk` 识别完整 JSON，同轮相同摘要只上报一次 | 优先 `session/load`，其次 `session/resume` | `agy.model`，模型 ID 决定推理档位 |
 | DeepSeek（`ds`） | DSH worker 在工具执行前经过 Fleet L0 策略和适用的 L2/L3 审查 | 本轮结束后提供最终报告 | 通过宿主 `sessionController` 复用 worker 会话 | `ds.provider`、`ds.model`、`ds.reasoningEffort` |
+
+Grok 从标准输入接收提示词。每次启动使用独立的 leader socket，传入 `--permission-mode bypassPermissions --disable-web-search --no-subagents --no-memory`。沙箱由 CLI 执行，Fleet 没有逐次工具裁决。静态团队仍校验已批准的模型，CLI 实报的模型 ID 与计划不一致时拒绝。Grok 不参与自动交接，也不作为验收后端。
 
 Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP 累计消息文本读取，DeepSeek 从宿主 transcript 读取。DS worker 使用 `fleet-<ticketId>` 会话，运行时标题为 `Fleet · <工单标题>`，执行结束后归档。续跑先恢复原会话。每次启动前，Fleet 将该轮解析出的模型和推理强度用于下一次执行。DeepSeek 通过宿主会话的模型选择接口更新，供应商沿用 `ds.provider`。
 
@@ -191,7 +194,7 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 
 ### 模型默认值
 
-普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析模型和推理强度。全局默认在派工台「设置」中配置（默认展开），会话默认在右侧栏「本会话模型默认」中配置（默认收起、留空即继承全局）。配置入口为 `codex.model/effort`、`agy.model`、`ds.model/reasoningEffort`。每个 agent 还可选「推荐模式」：该层不固定模型和 effort，`fleet_delegate` 会要求主 agent 按任务显式选择 model（及 Codex/DeepSeek effort）后重试。Agy 忽略推理强度。静态团队按经审批的计划冻结模型和档位。Fleet 保留参数格式及枚举校验，具体组合由执行器判定，不再预查目录。Gate 1 仍按实际模型身份检查跨家族验收。
+普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析模型和推理强度。全局默认在派工台「设置」中配置（默认展开），会话默认在右侧栏「本会话模型默认」中配置（默认收起、留空即继承全局）。配置入口为 `codex.model/effort`、`grok.model/effort`、`agy.model`、`ds.model/reasoningEffort`。每个 agent 还可选「推荐模式」：该层不固定模型和 effort，`fleet_delegate` 会要求主 agent 按任务显式选择 model（及 Codex/Grok/DeepSeek effort）后重试。Agy 忽略推理强度。静态团队按经审批的计划冻结模型和档位。Fleet 保留参数格式及枚举校验，具体组合由执行器判定，不再预查目录。Gate 1 仍按实际模型身份检查跨家族验收。
 
 面板「重试」沿用本票覆盖。需修正单次模型时，可通过 `POST /fleet/api/tickets/:id/retry` 同时发送 `requestId`、`expectedGeneration`、`expectedRunId` 和 `overrides: {model, effort?}`。字段传 `null` 表示清除对应单次覆盖。
 
@@ -224,11 +227,11 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | 字段 | 含义与默认值 |
 | --- | --- |
 | `stateDir` | 绝对路径，默认 `~/.dsh/fleet`，可由 `DSH_FLEET_STATE_DIR` 覆盖。SQLite 数据库（WAL）、worktree、报告产物和 trace 均放于此。 |
-| `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds` 各为 2。面板修改的上限在 SQLite 中持久化。 |
+| `maxConcurrent` / `pools` | 全局上限为 4，`codex`、`agy`、`ds`、`grok` 各为 2。面板修改的上限在 SQLite 中持久化。 |
 | `schedule.repoConcurrency` | 默认 `0`，保持原队列顺序；正数启用按仓库轮转和每仓库并发上限，仓库内按 FIFO 选取，跳过等待路径租约的工单。 |
 | `team.approvalHashes` | 宿主预批准文件的 SHA-256 字符串数组。缺省时不允许新建静态团队，已批准的运行可继续恢复。 |
 | `team.enabled` / `team.maxConcurrency` | 团队账本默认关闭。每个团队的执行并发上限为 1 或 2，默认 2。v1 的等待尝试仍占用名额，静态团队等待验收不占执行名额。单票调度上限保持不变。 |
-| `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
+| `maxDurationMs` / `timeoutMs` / `baseRef` | `maxDurationMs` 优先，旧配置别名 `timeoutMs` 仍兼容；Codex、Grok 和 DeepSeek 单轮总时限默认 `1800000` ms。显式配置 `maxDurationMs` 时也统一覆盖 Agy 的默认 `900000` ms。新工作树基准默认 `HEAD`。 |
 | `idleTimeoutMs` | 默认 `600000` ms（10 分钟，达到一半 5 分钟时记录 `idle_warning`）。只有结构化工具事件、实际文件差异变化和合法状态推进重置；普通 stdout/重复消息/相同进度摘要不重置。 |
 | `verification.isolation` | 单票 Gate 0 默认 `bwrap`，要求 Linux 和可用的 `/usr/bin/bwrap`。仅宿主可显式设为 `host`，详见[单票验证隔离](#单票验证隔离)。 |
 | `verification` | `enabled` 默认 `true`；`allowedCommands` 为安全测试/检查白名单；单条超时默认 `300000` ms，输出上限 `65536` 字节，最多 5 条。宿主实际执行的测试才计入 Gate 0；worker 额外自报的命令列为 `unverifiedCommands`，不算失败。 |
@@ -237,6 +240,7 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | `fallback` | 默认关闭。只有同时显式配置 `agy: { enabled: true }` 和 `fallback: { enabled: true }` 才允许 `codex` → `agy` 单次交接。旧字段 `from: codex` 和 `to: agy` 仍兼容。开关不影响同一执行器的续跑、会话恢复和瞬态重试。适用于可写工单的瞬态故障重试耗尽、供应商错误或已确认旧进程退出的超时。模型配置错误、`plan`、只读、未知 CLI 错误、取消、策略拒绝、无效报告、任务失败、熔断拦截及其它续跑失败均不会交接。目标使用原工作树、重新计数，受目标执行器的池及暂停设置约束。 |
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
+| `grok` | 默认启用。省略 `model` 时跟随 CLI，`effort` 默认为 `high`，支持 `low`、`medium`、`high`、`xhigh`。目录由 `grok models` 提供。额度面板不查询 Grok。 |
 | `agy.isolation` | 省略或 `tool-policy` 沿用原 ACP 权限策略。静态团队的 Agy 任务仅允许 `implement`，须同时开启团队、设置 `agy: { enabled: true, isolation: bwrap }`，并将宿主审批文件哈希加入白名单。计划中的 `effort` 仅作为审批元数据保留，ACP 只传模型 ID。团队不自动交接。 |
 | `agy` | 默认禁用，设置 `enabled: true` 才启用。仅设置模型、超时或池容量不会启用。禁用时直接派工、回答、重试、追加输入和请求返工返回 400（`agy_disabled`）。恢复时排队票失败，无法确认结束的运行票保持阻塞，重新启用后再核查。默认 `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
@@ -368,7 +372,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 - **Codex 无法恢复原会话**。CLI 明确报告会话丢失、不可恢复或续跑协议不支持时，调度器在原工作树开新会话，审计与 trace 记录 `resume_fallback`。其它续跑错误按各自原因处理。
 - **Antigravity 工具被拒绝**。检查工具名、路径与命令，查看 L0 审计及后续 Judge 的 L2/L3 裁决。灰区调用需要可核实的范围，judge 无法裁决时默认拒绝。
 - **DeepSeek worker 不可用或无输出**。确认 profile 提供 `sessionController` 并有可用的模型配置和登录。无 assistant 输出时查看 `ds_no_output` 的会话事件统计。Headless profile 也需要同一服务才能创建 worker。
-- **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex 和已启用的 Antigravity 探测 CLI 版本，禁用时跳过 Agy 探测并返回 `available: false, reason: "disabled"`，此项不触发降级，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。这些信号反映 CLI 或服务存在情况。
+- **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex、Grok 和已启用的 Antigravity 探测 CLI 版本，禁用时跳过 Agy 探测并返回 `available: false, reason: "disabled"`，此项不触发降级，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。这些信号反映 CLI 或服务存在情况。
 
 ## SQLite 升级与回滚
 
@@ -384,10 +388,10 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
-| `fleet_delegate` | `{kind: 'codex' \| 'agy' \| 'ds', mode?: 'plan' \| 'implement', brief, repo, title?, note?, context?, model?, effort?}` | `{ticketId}`。默认 `implement`。`plan` 仅支持 Codex，并以只读方式产出方案。`repo` 是已提交基准的 Git 仓库绝对路径，`brief` 原样交给执行器，`context` 是结构化交接快照，`note` 写入审计。`model` 为最多 120 字符的非空白文本。`effort` 可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。Codex 和 DeepSeek 透传所选值，Antigravity 忽略它并记一条 trace 告警。非法参数返回工具错误。 |
+| `fleet_delegate` | `{kind: 'codex' \| 'agy' \| 'ds' \| 'grok', mode?: 'plan' \| 'implement', brief, repo, title?, note?, context?, model?, effort?}` | `{ticketId}`。默认 `implement`。`plan` 支持 Codex 和 Grok，并以只读方式产出方案。`repo` 是已提交基准的 Git 仓库绝对路径，`brief` 原样交给执行器，`context` 是结构化交接快照，`note` 写入审计。`model` 为最多 120 字符的非空白文本。`effort` 可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。Grok 支持前四档，Codex 和 DeepSeek 透传所选值，Antigravity 忽略它并记一条 trace 告警。非法参数返回工具错误。 |
 | `fleet_status` | `{ticketId?, needs?: true}` | 指定 ID 返回 `{tickets}`。省略 ID 返回 `{tickets, total}`，默认最多 50 条，`needs: true` 按待处理优先级最多列出 50 条。摘要优先显示本代次进度，其次是最新报告。 |
 | `fleet_pending` | `{}` | 本会话[统一待决事项](#统一待决事项) `{total, items}`，最旧优先，只读。 |
-| `fleet_control` | `{paused?, maxConcurrent?, pools?: {codex?, agy?, ds?}}` | `{paused, limits, load}`。空对象读取状态，提供字段时立即更新。 |
+| `fleet_control` | `{paused?, maxConcurrent?, pools?: {codex?, agy?, ds?, grok?}}` | `{paused, limits, load}`。空对象读取状态，提供字段时立即更新。 |
 | `fleet_collect` | `{ticketId}` | 最新完整 Report 和 `mode`。有待答问题时附带 `attentionId`。规划报告包含 `plan`，实现报告可含测试、用量和产物。 |
 | `fleet_answer` | `{ticketId, attentionId, answer, requestId}` | 成功返回 `{status: 200, result: {ticketId, attentionId, requestId, generation}}`。仅限本会话，不接受 `global`。答案须含非空白字符，除 `ticketId` 外的 JSON 请求体最多 128 KiB。 |
 | `fleet_evidence` | `{ticketId, checks?}` | 绑定当前代次/运行/报告的只读证据：真实 patch（上限 64 KiB）、文件、报告、测试、Context Pack、审计摘要和 `evidenceDigest`。补丁和报告均视为不可信数据。 |

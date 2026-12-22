@@ -14,7 +14,7 @@ export interface SchedulerOptions {
   repoConcurrency?: number
   pathLeaseTtlMs?: number
   deferRecovery?: boolean
-  pools?: Readonly<Record<AgentKind, number>>
+  pools?: Readonly<Partial<Record<AgentKind, number>>>
   agyEnabled?: boolean
   fallback?: DeploymentConfig['fallback']
   budget?: DeploymentConfig['budget']

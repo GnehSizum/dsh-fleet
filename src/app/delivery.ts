@@ -38,7 +38,7 @@ function plainSummary(text: string): string {
     .replace(/^\s*[$>]\s+.*$/gm, ' ')
     .trim().split(/\r?\n/, 1)[0]
     .replace(/(?<![\w-])(?:pnpm|npm|yarn|bun|git|cargo|docker)\s+(?:run|install|build|test|check|typecheck|exec|status|add|commit|push|diff|log|fetch|clone|pull|checkout|switch|pack|start|lint|fmt)\b[^\r\n。！？!?，,；;]*/gi, ' ')
-    .replace(/(?<![\w-])(?:node|python3?|bash|sh|curl|wget|codex|dsh|agy)\s+-[^\r\n。！？!?，,；;]*/gi, ' ')
+    .replace(/(?<![\w-])(?:node|python3?|bash|sh|curl|wget|codex|grok|dsh|agy)\s+-[^\r\n。！？!?，,；;]*/gi, ' ')
     .replace(/(?<![\w.])(?:(?:https?|file):\/\/|[A-Za-z]:[\\/]|~?[\\/]|(?:[\w.@%+-]+[\\/])+)[^\s<>"'，。！？；、()[\]{}]+/gi, ' ')
     .replace(/\s+/g, ' ').replace(/ +([，。！？；、])/g, '$1').trim()
     .replace(/[。！？.!?]+$/u, '')

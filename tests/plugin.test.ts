@@ -14,6 +14,7 @@ import { attachTools } from '../src/app/tools.ts'
 import type { Subagents } from '../src/app/verifier.ts'
 import { failure, type RunHandle, type RunProbe, type RunResult, type StartSpec } from '../src/executors/adapter.ts'
 import { AgyAdapter } from '../src/executors/agy.ts'
+import { GrokAdapter } from '../src/executors/grok.ts'
 import { CodexAdapter } from '../src/executors/codex.ts'
 import { executionHostId, processIdentity } from '../src/executors/process.ts'
 import { apply, Config } from '../src/index.ts'
@@ -158,7 +159,7 @@ it('validates model and effort before creating tickets and traces ignored agy ef
   }
 })
 
-it('accepts optional plan mode only for Codex and collects the audited planning report', async () => {
+it('accepts optional plan mode for Codex and Grok and collects the audited planning report', async () => {
   const stateDir = await tempDir('plugin-plan')
   const root = hostAgent()
   let close: (() => Promise<void>) | undefined
@@ -201,6 +202,25 @@ it('accepts optional plan mode only for Codex and collects the audited planning 
       .toEqual({ mode: 'plan', summary: report.summary, plan: report.plan })
     expect(detail.trace).toContainEqual(expect.objectContaining({ event: 'launch', mode: 'plan', promptVersion: planTemplateVersion }))
     expect(runtime.status().total).toBe(1)
+    expect(runtime.modelDefaultsView().defaults.grok).toEqual({ model: null, effort: 'high' })
+    expect(runtime.control().limits.pools.grok).toBe(2)
+    expect(runtime.control({ pools: { grok: 1 } }).limits.pools.grok).toBe(1)
+    await expect(root.call('fleet_delegate', { kind: 'grok', effort: 'max', repo, brief: 'Read' }))
+      .rejects.toMatchObject({ code: 'INVALID_ARGS' })
+    runtime.setModelDefaults({ grok: { model: 'grok-4.7', effort: 'xhigh' } })
+    const grok = vi.spyOn(GrokAdapter.prototype, 'start').mockImplementation(async spec => {
+      spec.onEvent({ type: 'usage', model: 'grok-4.7-build', totalTokens: 11 })
+      return { externalId: '', cancel: async () => {}, done: Promise.resolve({ ok: true, finalText: JSON.stringify(report), report }) }
+    })
+    onTestFinished(() => { grok.mockRestore() })
+    const plan = await delegate('grok') as { ticketId: string }
+    await vi.waitFor(() => expect(runtime.detail(plan.ticketId)?.ticket.state).toBe('ready'))
+    expect(grok).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      mode: 'plan', sandbox: 'read-only', model: 'grok-4.7', effort: 'xhigh',
+    }))
+    expect(runtime.detail(plan.ticketId)).toMatchObject({
+      report, ticket: { kind: 'grok', writeScope: 'read-only' }, executionConfig: { model: 'grok-4.7-build' },
+    })
   } finally {
     start.mockRestore()
     await close?.()
@@ -345,6 +365,11 @@ it('validates the required state directory and applies plugin defaults', () => {
     fallback: { enabled: false, from: 'codex', to: 'agy' },
   })
   const legacy = Config({ stateDir: '/fleet', judge: { l3: { enabled: false, timeoutMs: 2500 } } })
+  expect(JSON.stringify(legacy)).not.toContain('"grok"')
+  expect(Config({ stateDir: '/fleet', grok: { model: 'grok-4.7', effort: 'low' }, pools: { grok: 3 } }))
+    .toMatchObject({ grok: { model: 'grok-4.7', effort: 'low' }, pools: { grok: 3 } })
+  // @ts-expect-error Profiles can supply unsupported CLI efforts.
+  expect(() => Config({ stateDir: '/fleet', grok: { effort: 'ultra' } })).toThrow()
   expect(JSON.stringify(legacy.judge.l3)).toBe('{"enabled":false,"timeoutMs":2500}')
   expect(JSON.stringify(Config({ stateDir: '/fleet' }).judge.l3)).toBe('{"enabled":true,"timeoutMs":15000}')
   expect(Config({ stateDir: '/fleet', maxConcurrent: 1, pools: { agy: 1 } })).toMatchObject({
@@ -493,7 +518,7 @@ it('attaches to root agents and delegates and collects through the registered to
     listeners.get('agent/created')?.({ agent: child.agent })
     expect(child.tools.size).toBe(0)
     expect(root.tools.get('fleet_delegate')?.parameters).toMatchObject({
-      properties: { kind: { enum: ['codex', 'agy', 'ds'] } },
+      properties: { kind: { enum: ['codex', 'agy', 'ds', 'grok'] } },
     })
     const { ticketId } = await root.call('fleet_delegate', {
       kind: 'codex', brief: '  Create hello.txt\nExactly.', repo, note: 'For audit',
@@ -971,7 +996,7 @@ it('restores paused dispatch and limits before requeuing tickets, then dispatche
     expect(await root.call('fleet_control', {})).toMatchObject({
       paused: false, limits: { maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2 } },
     })
-    const limits = { maxConcurrent: 1, pools: { codex: 2, agy: 3, ds: 2 } }
+    const limits = { maxConcurrent: 1, pools: { codex: 2, agy: 3, ds: 2, grok: 2 } }
     expect(await root.call('fleet_control', { global: true, paused: true, maxConcurrent: 1, pools: { agy: 3 } }))
       .toMatchObject({ paused: true, limits })
     const { ticketId: first } = await root.call('fleet_delegate', { brief: 'First', kind: 'codex', repo }) as { ticketId: string }
@@ -986,12 +1011,12 @@ it('restores paused dispatch and limits before requeuing tickets, then dispatche
     await shutdown?.()
     await apply(ctx, Config({ stateDir, maxConcurrent: 5 }))
     expect(await root.call('fleet_control', {})).toEqual({
-      paused: true, limits, load: { active: 0, byKind: { codex: 0, agy: 0, ds: 0 }, queued: 2 },
+      paused: true, limits, load: { active: 0, byKind: { codex: 0, agy: 0, ds: 0, grok: 0 }, queued: 2 },
     })
     expect(start).not.toHaveBeenCalled()
     expect(await root.call('fleet_control', { global: true, paused: false })).toMatchObject({
       pressure: { remaining: 0, reasons: { global: 1 } },
-      paused: false, limits, load: { active: 1, byKind: { codex: 1, agy: 0, ds: 0 }, queued: 1 },
+      paused: false, limits, load: { active: 1, byKind: { codex: 1, agy: 0, ds: 0, grok: 0 }, queued: 1 },
     })
     await vi.waitFor(() => expect([...complete.keys()]).toEqual([first]))
     expect(await root.call('fleet_control', { global: true, paused: true, maxConcurrent: 2 })).toMatchObject({

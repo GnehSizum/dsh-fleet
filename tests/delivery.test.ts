@@ -370,7 +370,7 @@ it('surfaces pending, sending, stuck and dropped deliveries after five failures 
   const path = join(stateDir, 'fleet.sqlite')
   const store = new TicketStore(path)
   const runtime = new FleetRuntime(ctx, Config({ stateDir, deliver: { enabled: false } }), async () => ({
-    codex: { available: true }, agy: { available: true }, ds: { available: true },
+    codex: { available: true }, agy: { available: true }, ds: { available: true }, grok: { available: true },
   }))
   runtime.mount()
   const queue = new ResultDeliveryQueue(ctx, store, new AbortController().signal)

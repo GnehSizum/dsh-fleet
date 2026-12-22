@@ -1,8 +1,9 @@
 import { z } from 'zod'
-import { executorKinds, maxModelLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
+import { executorKinds, grokEfforts, maxModelLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
 
 export const modelNameSchema = z.string().min(1).max(maxModelLength).regex(/\S/, 'Model must contain nonblank text')
 export const effortSchema = z.enum(reasoningEfforts)
+export const grokEffortSchema = z.enum(grokEfforts)
 export const retryModelSchema = z.strictObject({
   model: modelNameSchema.nullable(), effort: effortSchema.nullable().optional(),
 })
@@ -15,7 +16,7 @@ export function ticketOverrides(ticket: ModelOptions & { kind: AgentKind; modelK
 
 export interface ModelOptions { model?: string; effort?: ReasoningEffort }
 type ReasoningDefaults = { model: string | null; effort: ReasoningEffort }
-export type ModelDefaults = { codex: ReasoningDefaults; agy: { model: string | null }; ds: ReasoningDefaults }
+export type ModelDefaults = { codex: ReasoningDefaults; agy: { model: string | null }; ds: ReasoningDefaults; grok: ReasoningDefaults }
 // Completed runs can still reference the former session and panel overrides.
 export type ModelSource = 'ticket' | 'session' | 'panel' | 'config'
 export interface ExecutionConfig {
@@ -43,6 +44,7 @@ export function resolveExecutionConfig(
 
 export const modelOverridesSchema = z.strictObject({
   codex: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional(), recommended: z.boolean().optional() }).optional(),
+  grok: z.strictObject({ model: modelNameSchema.optional(), effort: grokEffortSchema.optional(), recommended: z.boolean().optional() }).optional(),
   agy: z.strictObject({ model: modelNameSchema.optional(), recommended: z.boolean().optional() }).optional(),
   ds: z.strictObject({ model: modelNameSchema.optional(), effort: effortSchema.optional(), recommended: z.boolean().optional() }).optional(),
 })

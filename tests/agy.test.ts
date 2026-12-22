@@ -432,7 +432,7 @@ it.each(['FAILED_PRECONDITION: unsupported location', 'HTTP 401: authentication 
     const fleet = schedule(new AgyAdapter(store, transport), prepare, { kind: 'codex', start })
     const openedAt = Date.now()
     expect(await fleet.enqueue(ticket('first'))).toMatchObject({ ok: false, error: { code: 'provider_unavailable', retryable: false } })
-    expect(fleet.circuitState()).toEqual({ codex: { open: false }, agy: { open: true, until: openedAt + 600_000 }, ds: { open: false } })
+    expect(fleet.circuitState()).toEqual({ codex: { open: false }, agy: { open: true, until: openedAt + 600_000 }, ds: { open: false }, grok: { open: false } })
     expect(store.latestReport('first')?.summary).toContain('换支持地区的出口节点')
     const codex = fleet.enqueue(ticket('codex', 'codex'))
     vi.setSystemTime(openedAt + 599_999)

@@ -114,7 +114,7 @@ export function executionSession(job: Job, settings: AdapterDefaults, store: Tic
         controller.abort(new ProcessStop('policy_violation', 'Executor reported an unapproved model'))
         return
       }
-      const reportedModel = kind === 'codex' && event.type === 'usage' && event.model !== config.model ? event.model : undefined
+      const reportedModel = (kind === 'codex' || kind === 'grok') && event.type === 'usage' && event.model !== config.model ? event.model : undefined
       const patch = event.type === 'spawned' ? { pid: event.pid, pidStart: event.pidStart }
         : event.type === 'ds_turn' ? { dsTurn: event.turn }
           : event.type === 'started' ? { externalId: event.externalId }

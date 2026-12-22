@@ -4,6 +4,7 @@ import { expect, it } from 'vitest'
 import { agentIdentity, builderIdentity, compareModels, modelIdentity } from '../src/app/model-identity.ts'
 
 it.each([
+  ['grok', 'grok-4.7-build', 'grok-4.7-build-fast'],
   ['gpt', 'openai/gpt-5.3-codex', 'GPT-6.2 Astra (High)', 'codex-mini-latest', 'o3-mini', 'chatgpt-4o-latest'],
   ['gemini', 'google/gemini-3.5-flash', 'Gemini 4 Neon (High)', 'gemini-4-neon-high'],
   ['claude', 'anthropic/claude-3-5-sonnet', 'Claude Opus 4.6', 'sonnet-4-6'],
@@ -14,7 +15,7 @@ it.each([
 
 it('requires both provider and unambiguous model, with no inference from provider alone', () => {
   for (const model of ['', null, 'latest', 'custom-gpt-4', 'notgemini', 'gpt-5/claude-4', 'deepseek/claude',
-    'deepseek-gemini', 'deepseek/auto', 'codex-unknown']) {
+    'deepseek-gemini', 'deepseek/auto', 'codex-unknown', 'grok', 'grok-4.7-gpt-5']) {
     expect(modelIdentity('codex', model).family).toBe('unknown')
   }
   expect(modelIdentity(undefined, 'gpt-5').family).toBe('unknown')

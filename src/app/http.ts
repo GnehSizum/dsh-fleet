@@ -2,7 +2,7 @@ import type { WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { defaultTicketLimit, maxTicketLimit, ticketStateFilters } from '../store/db.ts'
-import { maxBatchReadSize } from '../contracts.ts'
+import { maxBatchReadSize, quotaSources } from '../contracts.ts'
 import { teamIdSchema } from '../team/plan.ts'
 import { modelOverridesSchema } from './model-settings.ts'
 import { controlUpdateSchema } from './control.ts'
@@ -116,7 +116,7 @@ export function fleetRoute(server: Endpoint, fleet: HttpHost): WebRoute {
           json(res, 200, await fleet.health())
         } else if ((req.method === 'GET' || req.method === 'POST') && pathname === '/fleet/api/quota') {
           const sources = url.searchParams.getAll('source')
-          const source = sources.length === 0 ? undefined : executorKind.safeParse(sources[0])
+          const source = sources.length === 0 ? undefined : z.enum(quotaSources).safeParse(sources[0])
           if (sources.length > 1 || (source && !source.success)) {
             json(res, 400, { error: 'Invalid quota source' })
             return

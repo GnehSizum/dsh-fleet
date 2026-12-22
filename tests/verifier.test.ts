@@ -102,7 +102,7 @@ it.each(['large', 'binary', 'complete'])('checks %s patch coverage before storin
   const config = Config({ stateDir, verification: { isolation: 'host', allowedCommands: ['true'] } })
   const defaults = { model: null, effort: 'medium' as const }
   const collector = new EvidenceCollector(store, manager, config.verification,
-    { codex: defaults, agy: defaults, ds: defaults }, 'ds', caller.signal)
+    { codex: defaults, agy: defaults, ds: defaults, grok: defaults }, 'ds', caller.signal)
   const runtime = new RuntimeReview(ctx, store, collector, config.review, false, caller.signal,
     id => store.getTicket(id), (_, response) => response)
   runtime.verifierHook = true

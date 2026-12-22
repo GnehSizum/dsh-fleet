@@ -1,5 +1,5 @@
 import { agyDisabled } from '../deployment.ts'
-import type { AgentKind } from '../contracts.ts'
+import { supportsReadOnly, type AgentKind } from '../contracts.ts'
 import type { AgentAdapter, RunHandle, RunResult, StartSpec } from '../executors/adapter.ts'
 import { failure } from '../executors/adapter.ts'
 import { executorFailure, failureFromStop, resumeUnavailable } from '../executors/errors.ts'
@@ -157,7 +157,7 @@ export abstract class SchedulerExecution {
         })
         const spec = session.makeSpec(runId, worktree.cwd, prompt, config)
         const autoReview = kind === 'codex' && fresh && (spec.autoReview ?? true)
-        const sandbox = kind !== 'codex' ? 'tool-policy' : autoReview ? 'workspace-write' : spec.sandbox
+        const sandbox = !supportsReadOnly(kind) ? 'tool-policy' : autoReview ? 'workspace-write' : spec.sandbox
         if (!this.store.updateRun(runId, { ...metadata, ...config, ...(fresh && { externalId: undefined }) }, {
           writeScope: ticket.writeScope, sandbox,
           codexMode: kind !== 'codex' ? undefined : !fresh ? 'resume' : autoReview ? 'auto-review' : 'explicit',
@@ -171,7 +171,7 @@ export abstract class SchedulerExecution {
       }
       const start = async (tryResume: boolean): Promise<RunResult> => {
         if (tryResume && resumeId && resume) {
-          session.resumeFailed = kind === 'codex' || kind === 'agy'
+          session.resumeFailed = kind !== 'ds'
           const outcome = await launch((spec) => resume.call(adapter, spec, resumeId))
           if (job.approved || outcome.ok || outcome.error.code !== resumeUnavailable) return outcome
           const limit = this.policy.tokenLimit(ticket.id)

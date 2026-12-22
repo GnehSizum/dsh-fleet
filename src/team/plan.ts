@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { executorKinds, supportsReadOnly } from '../contracts.ts'
 import { contextSchema } from '../app/context.ts'
-import { effortSchema, modelNameSchema } from '../app/model-settings.ts'
+import { effortSchema, grokEffortSchema, modelNameSchema } from '../app/model-settings.ts'
 import { redact } from '../app/redact.ts'
 import { checksSchema } from '../app/review.ts'
 import { allowedCommand, totalTimeoutMs } from '../app/verification.ts'
@@ -16,7 +17,7 @@ export const text = z.string().refine(value => !!value.trim() && redact(value) =
 export const id = text.max(128).refine(value => value.trim() === value)
 export const teamIdSchema = id.regex(/^[a-zA-Z0-9_-]+$/)
 export const taskSpecSchema = z.strictObject({
-  taskKey: id, title: text, brief: text, ownedPaths: z.array(ownedPathSchema.pipe(text)), executor: z.enum(['codex', 'agy', 'ds']),
+  taskKey: id, title: text, brief: text, ownedPaths: z.array(ownedPathSchema.pipe(text)), executor: z.enum(executorKinds),
 })
 export const createTeamSchema = z.strictObject({
   teamId: teamIdSchema, initiatorSession: id.optional(), repo: text.refine(isAbsolute), tasks: z.array(taskSpecSchema).optional(),
@@ -99,7 +100,8 @@ function validateDag(tasks: PlannedTask[]) {
   const keys = new Set<string>()
   for (const task of tasks) {
     if (keys.has(task.taskKey)) throw new Error('Duplicate taskKey')
-    if (task.mode === 'plan' && task.executor !== 'codex') throw new Error('Plan mode requires Codex')
+    if (task.mode === 'plan' && !supportsReadOnly(task.executor)) throw new Error('Plan mode requires Codex or Grok')
+    if (task.executor === 'grok') grokEffortSchema.parse(task.effort)
     if (!isDeepStrictEqual(task.context.ownedPaths, task.ownedPaths) ||
         task.ownedPaths.some(path => normalizeOwnedPath(path) !== path)) throw new Error('Invalid frozen ownedPaths')
     keys.add(task.taskKey)

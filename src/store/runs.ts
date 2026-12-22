@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { supportsReadOnly } from '../contracts.ts'
 import type { DsTurn, ProbeDetails, RunProbe } from '../executors/adapter.ts'
 import { renderContext } from '../app/context.ts'
 import { redact, redactedJson } from '../app/redact.ts'
@@ -258,7 +259,7 @@ export abstract class RunStore extends TicketRecords {
       if (this.teamBinding(ticketId) !== undefined) return
       const { from, to, code } = fallback
       const { mode, writeScope } = this.requireTicket(ticketId)
-      if (to !== 'codex' && (mode === 'plan' || writeScope === 'read-only')) throw new Error('降级会放宽写权限')
+      if (!supportsReadOnly(to) && (mode === 'plan' || writeScope === 'read-only')) throw new Error('降级会放宽写权限')
       const updated = this.db.prepare(`UPDATE tickets SET kind = ?, fallback_from = ?, state = 'queued',
         attempts = 0, external_id = NULL, updated_at = ?
         WHERE current_run_id = ? AND kind = ? AND state = 'running' AND fallback_from IS NULL`)

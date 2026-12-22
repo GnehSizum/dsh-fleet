@@ -8,11 +8,12 @@
 | 执行器 | 启用条件 | 默认模型 / 推理强度 | 工作区/隔离边界 | 团队（静态） |
 | --- | --- | --- | --- | --- |
 | Codex | 内置；需本机 Codex CLI 已登录 | 模型由 CLI 决定（可被全局/会话/显式覆盖）；effort 默认 `medium` | 独立 worktree；Codex sandbox 默认 `workspace-write`；`read-only` 与 `autoReview=true` 互斥 | 允许（在团队并发与 gate 范围内） |
+| Grok | 内置，需 Grok Build CLI 已登录 | CLI 默认模型，effort 默认 `high` | 独立 worktree，CLI 沙箱为 `workspace`，规划和只读工单为 `read-only` | 允许，实际模型须与审批一致 |
 | DeepSeek（DS） | 内置 DSH 宿主会话 | 默认 `deepseek-flash` / `high` | 独立 worktree；DS worker 受宿主工具策略约束，不是 bwrap OS 沙箱 | 允许（模型身份/跨家族按当前规则） |
 | Agy（Antigravity） | 默认禁用；`agy.enabled=true`；`agy.isolation` 为 `bwrap` 或 `tool-policy` | 默认 `gemini-4-neon-high`；`effort` 被忽略（档位由模型 ID 决定） | 单票可用 `tool-policy`（ACP 权限策略）；**团队 Agy 任务要求 `agy.isolation=bwrap`** | 需要 enabled + bwrap；否则 `agy_isolation_unproven` / 拒绝 |
 
-- 执行器池默认 `codex=2`、`agy=2`、`ds=2`，全局 `maxConcurrent` 默认 4；`pools` 单独可配。
-- 普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析 model/effort；推荐模式下该层不固定 model/effort，主 agent 必须在 `fleet_delegate` 中按任务显式选择（DS/Codex 还需 effort）。
+- 执行器池默认 `codex=2`、`agy=2`、`ds=2`、`grok=2`，全局 `maxConcurrent` 默认 4；`pools` 单独可配。
+- 普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析 model/effort；推荐模式下该层不固定 model/effort，主 agent 必须在 `fleet_delegate` 中按任务显式选择（DS/Codex/Grok 还需 effort）。
 - 所有持久写入在独立 worktree；ownedPaths 租约与并发边界独立于执行器。
 
 ## Gate 0（宿主检查）与 Gate 1（独立验收）

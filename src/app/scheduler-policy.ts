@@ -10,7 +10,7 @@ import type { Job, AdapterDefaults, SchedulerOptions } from './scheduler-job.ts'
 // Never infer retry permission from worker summaries or diagnostic text.
 export function teamTransient(result: RunResult) {
   if (!result.ok && result.error.category === 'transient' &&
-      ['network', 'codex_error', 'ds_error', 'execution_error'].includes(result.error.code)) return result.error.code
+      ['network', 'codex_error', 'grok_error', 'ds_error', 'execution_error'].includes(result.error.code)) return result.error.code
 }
 
 export const retryDelays = [15_000, 60_000]

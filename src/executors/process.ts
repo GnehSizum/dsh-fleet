@@ -131,6 +131,7 @@ interface Options {
   cwd: string
   timeoutMs: number
   signal?: AbortSignal
+  captureStopEvidence?: boolean
   input?: string
   env?: NodeJS.ProcessEnv
   onStdout?: (chunk: string) => void
@@ -180,7 +181,7 @@ export function runProcess(command: string, args: string[], options: Options) {
       clearTimeout(killTimer)
       signal?.removeEventListener('abort', onAbort)
       signalProcessGroup(child, 'SIGKILL')
-      if (stopError instanceof ProcessStop && !stopError.evidence && stderr.trim()) {
+      if (options.captureStopEvidence !== false && stopError instanceof ProcessStop && !stopError.evidence && stderr.trim()) {
         stopError.evidence = redact(stderr).trim().slice(-1_000)
       }
       if (stopError) reject(stopError)

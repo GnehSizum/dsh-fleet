@@ -6,7 +6,7 @@ import {
   type ReviewRequest, type ReviewSummary,
 } from '../app/review.ts'
 import { redact } from '../app/redact.ts'
-import { retryModelSchema, type RetryModel } from '../app/model-settings.ts'
+import { grokEffortSchema, retryModelSchema, type RetryModel } from '../app/model-settings.ts'
 import type { AnswerRequest, AppendInputRequest, RetryRequest } from '../app/requests.ts'
 import {
   type Ticket, type AnswerResult, reviewMetadata, type ContinuationResult, type TicketInput,
@@ -97,7 +97,8 @@ export class TicketStore extends RunStore {
     const generation = ticket.generation + 1
     if (overrides) {
       if (!retryModelSchema.safeParse(overrides).success || request.expectedGeneration === undefined ||
-          (ticket.kind === 'agy' && overrides.effort != null)) {
+          (ticket.kind === 'agy' && overrides.effort != null) ||
+          (ticket.kind === 'grok' && overrides.effort != null && !grokEffortSchema.safeParse(overrides.effort).success)) {
         return { status: 409, code: 'invalid_retry_model' }
       }
       this.db.prepare('UPDATE tickets SET model = ?, effort = ?, model_kind = kind WHERE id = ?')

@@ -22,8 +22,8 @@ const controlPath = '/fleet/api/control'
 const healthPath = '/fleet/api/health'
 const headers = { host: '127.0.0.1:3080', 'x-fleet-request': '1' }
 const controlView = {
-  paused: false, limits: { maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2 } },
-  load: { active: 1, byKind: { codex: 0, agy: 0, ds: 1 }, queued: 3 },
+  paused: false, limits: { maxConcurrent: 4, pools: { codex: 2, agy: 2, ds: 2, grok: 2 } },
+  load: { active: 1, byKind: { codex: 0, agy: 0, ds: 1, grok: 0 }, queued: 3 },
 }
 
 function fixture(server = endpoint) {
@@ -107,8 +107,8 @@ it('serves degraded health only to authorized GET requests without waiting on he
   const { fleet, call } = fixture()
   const result: FleetHealth = {
     status: 'degraded', checkedAt: 123,
-    executors: { codex: { available: true }, agy: { available: false, reason: 'not_found' }, ds: { available: true } },
-    circuit: { codex: { open: true, until: 456 }, agy: { open: false }, ds: { open: false } },
+    executors: { codex: { available: true }, agy: { available: false, reason: 'not_found' }, ds: { available: true }, grok: { available: true } },
+    circuit: { codex: { open: true, until: 456 }, agy: { open: false }, ds: { open: false }, grok: { open: false } },
     queue: { queued: 0, oldestWaitMs: null },
     lastFailure: { ticketId: 'a', title: 'Example', summary: 'Failed', at: 120 },
   }
@@ -497,7 +497,7 @@ it('reads and updates dispatch control through the runtime', async () => {
   expect(fleet.control).toHaveBeenLastCalledWith()
 
   const update = { paused: true, maxConcurrent: 1, pools: { agy: 3 } }
-  const updated = { ...controlView, paused: true, limits: { maxConcurrent: 1, pools: { codex: 2, agy: 3, ds: 2 } } }
+  const updated = { ...controlView, paused: true, limits: { maxConcurrent: 1, pools: { codex: 2, agy: 3, ds: 2, grok: 2 } } }
   fleet.control.mockReturnValueOnce(updated)
   expect(await call(controlPath, { method: 'POST', body: JSON.stringify(update) }))
     .toEqual({ status: 200, payload: updated })
@@ -782,6 +782,7 @@ it('serves the restored quota endpoint and validates source and method', async (
   expect(fleet.quota).toHaveBeenCalledWith(true)
 
   quotaMock.mockClear()
+  expect((await call('/fleet/api/quota?source=grok')).status).toBe(400)
   expect((await call('/fleet/api/quota?source=invalid')).status).toBe(400)
   expect(fleet.quota).not.toHaveBeenCalled()
 })

@@ -326,8 +326,8 @@ it('keeps queued tickets paused and cancellable while a running ticket finishes'
   const queued = scheduler.enqueue(ticket('queued'))
   const cancelled = scheduler.enqueue(ticket('cancelled'))
   expect(scheduler.load()).toEqual({
-    paused: true, active: 1, byKind: { codex: 1, agy: 0, ds: 0 }, queued: 2,
-    limits: { maxConcurrent: 2, pools: { codex: 2, agy: 1, ds: 2 } },
+    paused: true, active: 1, byKind: { codex: 1, agy: 0, ds: 0, grok: 0 }, queued: 2,
+    limits: { maxConcurrent: 2, pools: { codex: 2, agy: 1, ds: 2, grok: 2 } },
   })
   expect(scheduler.pressure()).toMatchObject({ remaining: 1, reasons: { paused: 2 }, backoff: [] })
   expect(store.getTicket('queued')?.state).toBe('queued')
@@ -381,7 +381,7 @@ it('normalizes limits to positive integers and preserves omitted pools', () => {
   scheduler = schedule(new FakeAdapter(), 4)
   scheduler.setLimits({ maxConcurrent: 3.8, pools: { codex: -2, ds: 5.9 } })
   scheduler.setLimits({ maxConcurrent: NaN, pools: { ds: Infinity } })
-  expect(scheduler.load().limits).toEqual({ maxConcurrent: 3, pools: { codex: 1, agy: 1, ds: 5 } })
+  expect(scheduler.load().limits).toEqual({ maxConcurrent: 3, pools: { codex: 1, agy: 1, ds: 5, grok: 2 } })
 })
 
 it.each([1, 2])('schedules mixed pools with a global limit of %d', async (maxConcurrent) => {
@@ -661,7 +661,7 @@ it('reports a non-retryable timeout and releases the slot after cancellation', a
 })
 
 const networkFailure = executorFailure('network', 'Connection reset', 'ECONNRESET')
-const idleSlots = { active: 0, byKind: { codex: 0, agy: 0, ds: 0 }, queued: 0 }
+const idleSlots = { active: 0, byKind: { codex: 0, agy: 0, ds: 0, grok: 0 }, queued: 0 }
 
 it.each([
   { maxConcurrent: 1, codex: 1, repoConcurrency: 0 },

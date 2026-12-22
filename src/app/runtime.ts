@@ -9,6 +9,7 @@ import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter } from '../executors/adapter.ts'
 import { AgyAdapter } from '../executors/agy.ts'
 import { CodexAdapter, codexConfigModel } from '../executors/codex.ts'
+import { GrokAdapter } from '../executors/grok.ts'
 import { DsAdapter, DsBindingError } from '../executors/ds.ts'
 import { AgyCapabilityGuard } from '../executors/guard.ts'
 import { dshUsage, tokens } from '../store/cost.ts'
@@ -128,11 +129,13 @@ export class FleetRuntime {
       },
     }
     const agyModel = agy.model ?? builtInModels.agy
+    const grok = { model: config.grok?.model, effort: config.grok?.effort ?? 'high' }
     const dsModel = ds.model ?? builtInModels.ds
     this.modelCatalog = createModelCatalog(ctx, ds.provider)
     this.modelDefaults = {
       codex: { model: codex.model ?? builtInModels.codex, effort: codex.effort },
       agy: { model: agyModel },
+      grok: { model: grok.model ?? builtInModels.grok, effort: grok.effort },
       ds: { model: dsModel, effort: ds.reasoningEffort },
     }
     this.codexDefaultModel = codex.model ?? codexConfigModel() ?? builtInModels.codex
@@ -144,6 +147,7 @@ export class FleetRuntime {
     })
     const adapters = new Map<AgentKind, AgentAdapter>([
       ['codex', new CodexAdapter(join(stateDir, 'tmp'), undefined, this.store)],
+      ['grok', new GrokAdapter(join(stateDir, 'tmp'))],
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
     this.agyEnabled = agy.enabled === true
@@ -161,6 +165,7 @@ export class FleetRuntime {
       defaults: new Map<AgentKind, AdapterDefaults>([
         ['codex', { timeoutMs: totalTimeoutMs, idleTimeoutMs, ...codex }],
         ['agy', { ...agy, timeoutMs: agyTimeoutMs, idleTimeoutMs, model: agyModel, sandbox: 'workspace-write' }],
+        ['grok', { ...grok, timeoutMs: totalTimeoutMs, idleTimeoutMs, sandbox: 'workspace-write' }],
         ['ds', { model: dsModel, effort: ds.reasoningEffort, timeoutMs: totalTimeoutMs, idleTimeoutMs, sandbox: 'workspace-write' }],
       ]),
       ...worktreeHooks(ctx, stateDir, this.store, this.worktrees),
@@ -437,7 +442,7 @@ export class FleetRuntime {
   }
 
   delegate(input: Delegation & { requestId: string }, signal: AbortSignal, initiatorSession: string): { ticketId: string } | DelegationConflict
-  delegate(input: Delegation & { kind: 'codex' | 'ds' }, signal: AbortSignal, initiatorSession: string): { ticketId: string }
+  delegate(input: Delegation & { kind: 'codex' | 'ds' | 'grok' }, signal: AbortSignal, initiatorSession: string): { ticketId: string }
   delegate(input: Delegation, signal: AbortSignal, initiatorSession: string): { ticketId: string } | typeof agyDisabled
   delegate(input: Delegation, signal: AbortSignal, initiatorSession: string) {
     signal.throwIfAborted()

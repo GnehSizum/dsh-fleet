@@ -4,7 +4,7 @@ import type { Foreman } from '../team/foreman.ts'
 import type { PlanInput } from '../team/plan.ts'
 import { teamReport } from '../team/report.ts'
 import { teamSnapshot, waitForChange, type WaitRequest } from '../team/wait.ts'
-import { savedControlSchema, type FleetControlUpdate, type FleetLimits } from './control.ts'
+import { savedControlSchema, type FleetControlUpdate } from './control.ts'
 import type { SessionController } from './ds-host.ts'
 import { assessHealth, type probeExecutors, type FleetHealth } from './health.ts'
 import type { CancelRequest } from './requests.ts'
@@ -50,8 +50,8 @@ export class RuntimeOperations {
   }
 
   control(update: FleetControlUpdate = {}, session?: string) {
-    const { codex, agy, ds } = update.pools ?? {}
-    if ([update.paused, update.maxConcurrent, codex, agy, ds].some((value) => value !== undefined)) {
+    const { codex, agy, ds, grok } = update.pools ?? {}
+    if ([update.paused, update.maxConcurrent, codex, agy, ds, grok].some((value) => value !== undefined)) {
       if (session !== undefined) throw new Error('修改全局调度设置需显式指定 global: true')
       const current = this.scheduler.load()
       const settings = savedControlSchema.parse({
@@ -61,6 +61,7 @@ export class RuntimeOperations {
           codex: codex ?? current.limits.pools.codex,
           agy: agy ?? current.limits.pools.agy,
           ds: ds ?? current.limits.pools.ds,
+          grok: grok ?? current.limits.pools.grok,
         },
       })
       this.store.setSetting(controlKey, JSON.stringify(settings))
@@ -81,7 +82,7 @@ export class RuntimeOperations {
     }
   }
 
-  private applyControl(settings: FleetLimits & { paused: boolean }): void {
+  private applyControl(settings: ReturnType<typeof savedControlSchema.parse>): void {
     // A combined pause and limit increase must not dispatch queued work.
     if (settings.paused) this.scheduler.setPaused(true)
     this.scheduler.setLimits(settings)

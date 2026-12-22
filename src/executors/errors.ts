@@ -37,7 +37,7 @@ export function executorFailure(code: string, message: string, details = ''): Ru
   }
   const quota = quotaLimit.test(evidence) || quotaExceeded.test(evidence) || lowBalance.test(evidence)
   if (quota || rateLimit.test(evidence) || statuses.includes(429)) {
-    const executor = code === 'codex_error' ? 'Codex' : code === 'agy_error' ? 'Antigravity' : '当前执行器'
+    const executor = code === 'codex_error' ? 'Codex' : code === 'agy_error' ? 'Antigravity' : code === 'grok_error' ? 'Grok' : '当前执行器'
     const reason = quota ? '额度不足或已达使用上限' : '请求受限，可能触发了限流或额度上限'
     return failure(providerUnavailable, `${executor} ${reason}。已保留工作树、已有会话和改动。` +
       '请稍后重试，或等待订阅滚动窗口恢复。您可自行决定是否切换到其他已授权执行器。默认不自动切换，也不绕过额度限制。', 'provider')

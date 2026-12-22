@@ -5,7 +5,7 @@ import type { ExecutionRun, Ticket } from '../store/db.ts'
 import { ticketOverrides } from './model-settings.ts'
 import { redact } from './redact.ts'
 
-type Family = 'gpt' | 'gemini' | 'claude' | 'deepseek' | 'unknown'
+type Family = 'gpt' | 'gemini' | 'claude' | 'deepseek' | 'grok' | 'unknown'
 
 export interface ModelIdentity {
   provider: string
@@ -30,9 +30,10 @@ export function modelIdentity(provider?: string | null, model?: string | null): 
     if (/^(?:(?:chat)?gpt(?:\d+o?)?|codex|o[134])$/.test(token)) families.add('gpt')
     if (/^gemini\d*$/.test(token)) families.add('gemini')
     if (/^(?:claude\d*|sonnet|opus|haiku)$/.test(token)) families.add('claude')
+    if (token === 'grok') families.add('grok')
     if (/^deepseek\d*$/.test(token)) families.add('deepseek')
   }
-  const recognized = /^(?:(?:chat)?gpt|codex|o[134]|gemini|claude|sonnet|opus|haiku|deepseek)(?:[^a-z]|$)/.test(name)
+  const recognized = /^(?:(?:chat)?gpt|codex|o[134]|gemini|claude|sonnet|opus|haiku|deepseek|grok-\d+)(?:[^a-z]|$)/.test(name)
   // Codex alone names an executor. Only explicit model aliases can establish its family.
   const executorOnly = /^codex(?:[^a-z]|$)/.test(name) && !/^codex(?:-mini\b|\/gpt-?\d)/.test(name)
   const ambiguous = executorOnly || parts.some(token => ['auto', 'unknown', 'default', 'unspecified', 'or'].includes(token))

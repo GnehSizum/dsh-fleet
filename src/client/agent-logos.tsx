@@ -1,8 +1,16 @@
-// Official brand marks provided as PNGs with transparent backgrounds.
+// Transparent brand marks and an original fish emblem for Grok.
 export const agentLogos = {
   codex: {
     name: 'Codex',
     src: 'data:image/png;base64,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',
+  },
+  grok: {
+    name: 'Grok',
+    src: 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+      <path fill="#80d7ff" stroke="#177eb3" stroke-width="2" stroke-linejoin="round" d="M15 32 3 19Q3 30 7 32Q3 36 3 45L15 35Q36 59 61 32Q39 5 15 32Z"/>
+      <path fill="#12557d" d="M43 28a3 3 0 1 0 6 0 3 3 0 0 0-6 0"/>
+      <path fill="none" stroke="#12557d" stroke-width="3.5" stroke-linecap="round" d="M38 24a10 10 0 1 0 3 9h-8m-9 7 17-18"/>
+    </svg>`),
   },
   agy: {
     name: 'Antigravity',

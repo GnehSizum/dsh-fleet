@@ -1,11 +1,11 @@
 import Schema from '@deepseek-ai/schemastery'
-import { reasoningEfforts } from './contracts.ts'
+import { grokEfforts, reasoningEfforts } from './contracts.ts'
 
 export const defaultLowQuotaPercent = 10
 export const defaultEvidenceLimits = { maxPatchBytes: 64 * 1024, maxReadBytes: 8 * 1024 * 1024, maxSnapshotBytes: 128 * 1024 * 1024 } as const
-export const defaultPools = { codex: 2, agy: 2, ds: 2 }
+export const defaultPools = { codex: 2, agy: 2, ds: 2, grok: 2 }
 // Apply executor defaults at runtime so an omitted model stays distinguishable from a configured one.
-export const builtInModels = { codex: null, agy: 'gemini-4-neon-high', ds: 'deepseek-flash' } as const
+export const builtInModels = { codex: null, agy: 'gemini-4-neon-high', ds: 'deepseek-flash', grok: null } as const
 
 // Older profiles may carry editor objects or other unused prompt fields.
 const section = Schema.transform(Schema.any<unknown>(), value =>
@@ -60,6 +60,7 @@ export const Config = Schema.object({
   pools: Schema.object({
     codex: Schema.natural().min(1).default(defaultPools.codex),
     agy: Schema.natural().min(1).default(defaultPools.agy),
+    grok: Schema.natural().min(1),
     ds: Schema.natural().min(1).default(defaultPools.ds),
   }).default({}),
   timeoutMs: Schema.natural().min(1).max(2_147_483_647).default(1_800_000),
@@ -114,6 +115,11 @@ export const Config = Schema.object({
   codex: codex.default({}),
   agy: agy.default({}),
   ds: ds.default({}),
+  // Resolve both Grok defaults at runtime to preserve serialized legacy profiles.
+  grok: Schema.union([Schema.object({
+    model: Schema.string().min(1),
+    effort: Schema.union(grokEfforts),
+  })]),
   prompt,
   judge: Schema.object({
     enabled: Schema.boolean().default(true),

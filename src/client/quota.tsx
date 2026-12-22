@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import { quotaSources } from '../contracts.ts'
 import type { FleetQuota, QuotaIssueCode, QuotaSource, QuotaState } from '../app/quota-probe.ts'
-import { executorKinds } from '../contracts.ts'
 import { agentLogos } from './agent-logos.tsx'
 
 type T = TranslateNS<'dshFleet'>
@@ -51,7 +51,7 @@ function displayBalance(balance: NonNullable<FleetQuota['ds']['balances']>[numbe
 function summary(data: FleetQuota | undefined, t: T) {
   const remaining = { codex: minimum(data?.codex.windows), agy: minimum(data?.agy.windows), ds: undefined }
   const balance = data?.ds.balances?.[0]
-  return executorKinds.map((kind) => {
+  return quotaSources.map((kind) => {
     const state = data?.[kind]
     const value = remaining[kind]
     const text = state && state.status !== 'ok' ? t(`quota_${state.status}`)
