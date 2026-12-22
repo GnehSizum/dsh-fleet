@@ -16,39 +16,41 @@ it('probes versions in parallel, classifies missing and timed out commands, and 
   let now = 0
   const run = vi.fn(async (command: string) => {
     if (command === 'codex') return { stdout: '\x1b[32mcodex-cli 1.2.3\x1b[0m\nextra data' }
-    if (command === 'agy') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+    if (command === 'dsh') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
     throw Object.assign(new Error('terminated'), { killed: true, signal: 'SIGKILL' })
   })
-  const health = probeExecutors(run, () => now, true)
+  const agy = vi.fn(async () => ({ available: false, reason: 'auth_probe_unavailable' as const }))
+  const health = probeExecutors(run, () => now, agy)
   const [withService, withoutService] = await Promise.all([health(() => true), health(() => false)])
   expect(withService).toEqual({
-    codex: { available: true, version: 'codex-cli 1.2.3' }, agy: { available: false, reason: 'not_found' }, ds: { available: true },
+    codex: { available: true, version: 'codex-cli 1.2.3' }, agy: { available: false, reason: 'auth_probe_unavailable' }, ds: { available: true },
     grok: { available: false, reason: 'timeout' },
   })
   expect(withoutService.ds).toEqual({ available: false, reason: 'session_controller_missing' })
   const options = { timeout: 2_000, killSignal: 'SIGKILL', maxBuffer: expect.any(Number) }
-  expect(run.mock.calls).toEqual(['codex', 'agy', 'dsh', 'grok'].map((command) => [command, ['--version'], options]))
+  expect(run.mock.calls).toEqual(['codex', 'dsh', 'grok'].map((command) => [command, ['--version'], options]))
 
   now = 59_999
   expect(await health(() => true)).toEqual(withService)
-  expect(run).toHaveBeenCalledTimes(4)
+  expect(run).toHaveBeenCalledTimes(3)
+  expect(agy).toHaveBeenCalledOnce()
   now++
   run.mockResolvedValueOnce({ stdout: 'codex-cli 1.2.4' })
-    .mockRejectedValueOnce(Object.assign(new Error('terminated'), { killed: true, signal: 'SIGKILL' }))
     .mockResolvedValueOnce({ stdout: '0.2.2-rc.5\n' })
     .mockResolvedValueOnce({ stdout: 'Grok 1.0.116' })
   expect(await health(() => false)).toEqual({
-    codex: { available: true, version: 'codex-cli 1.2.4' }, agy: { available: false, reason: 'timeout' },
+    codex: { available: true, version: 'codex-cli 1.2.4' }, agy: { available: false, reason: 'auth_probe_unavailable' },
     grok: { available: true, version: 'Grok 1.0.116' },
     ds: { available: false, version: '0.2.2-rc.5', reason: 'session_controller_missing' },
   })
-  expect(run).toHaveBeenCalledTimes(8)
+  expect(run).toHaveBeenCalledTimes(6)
+  expect(agy).toHaveBeenCalledTimes(2)
 })
 
 it('handles other version probe failures without exposing raw diagnostics', async () => {
-  const health = probeExecutors(async () => { throw new Error('raw CLI output') }, Date.now, true)
+  const health = probeExecutors(async () => { throw new Error('raw CLI output') })
   expect(await health(() => true)).toEqual({
-    codex: { available: false, reason: 'probe_failed' }, agy: { available: false, reason: 'probe_failed' }, ds: { available: true },
+    codex: { available: false, reason: 'probe_failed' }, agy: { available: false, reason: 'disabled' }, ds: { available: true },
     grok: { available: false, reason: 'probe_failed' },
   })
 })

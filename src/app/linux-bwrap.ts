@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { accessSync, closeSync, constants, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Writable } from 'node:stream'
@@ -6,8 +6,8 @@ import type { OuterCageProvider } from './sandbox.ts'
 
 const bwrap = '/usr/bin/bwrap'
 
-function bwrapIssue() {
-  if (process.platform !== 'linux' || process.arch !== 'x64') return 'unsupported_platform'
+export function bwrapIssue(platform = process.platform, arch: string = process.arch) {
+  if (platform !== 'linux' || arch !== 'x64') return 'unsupported_platform'
   try {
     accessSync(bwrap, constants.X_OK)
   } catch {
@@ -30,6 +30,26 @@ function runProbe(args: string[], filter?: Buffer) {
   })
 }
 
+function probeArgs() {
+  const libs = ['/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6']
+  return ['--die-with-parent', '--unshare-all', '--unshare-user', '--cap-drop', 'ALL',
+    ...libs.flatMap(path => ['--ro-bind', path, path]), '--ro-bind', '/usr/bin/true', '/true',
+    '--remount-ro', '/', '--seccomp', '0', '--', '/true']
+}
+
+// The scheduler and recovery need a decision before registering any adapters.
+// Only run these bounded system commands after finding a viable installation.
+export function startupBwrapIssue() {
+  function passed(args: string[], input?: Buffer) {
+    const result = spawnSync(bwrap, args, {
+      cwd: '/', env: {}, input, timeout: 2000, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'ignore'],
+    })
+    return !result.error && result.status === 0
+  }
+  if (!passed(['--version'])) return 'version_probe_failed'
+  if (!passed(probeArgs(), socketFilter())) return 'cage_probe_failed'
+}
+
 export async function bwrapPreflight(check = bwrapIssue, run = runProbe) {
   const issue = check()
   if (issue) return { available: false, reason: issue, version: null, usernsSeccomp: 'not-run' } as const
@@ -41,10 +61,7 @@ export async function bwrapPreflight(check = bwrapIssue, run = runProbe) {
     return { available: false, reason: 'version_probe_failed', version, usernsSeccomp: 'not-run' } as const
   }
   try {
-    const libs = ['/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6']
-    await run(['--die-with-parent', '--unshare-all', '--unshare-user', '--cap-drop', 'ALL',
-      ...libs.flatMap(path => ['--ro-bind', path, path]), '--ro-bind', '/usr/bin/true', '/true',
-      '--remount-ro', '/', '--seccomp', '0', '--', '/true'], socketFilter())
+    await run(probeArgs(), socketFilter())
     return { available: true, version, usernsSeccomp: 'passed' } as const
   } catch {
     return { available: false, reason: 'cage_probe_failed', version, usernsSeccomp: 'failed' } as const
@@ -123,6 +140,10 @@ export function bwrapProfile(layout: 'worktree' | 'empty' | 'probe') {
   } as const
 }
 
+const libs = ['libresolv.so.2', 'libpthread.so.0', 'libm.so.6', 'libdl.so.2', 'librt.so.1', 'libc.so.6']
+export const cageRuntime = ['/lib64/ld-linux-x86-64.so.2', ...libs.map(name => '/lib/x86_64-linux-gnu/' + name),
+  '/etc/resolv.conf', '/etc/ssl/certs/ca-certificates.crt']
+
 export class LinuxBwrapCage implements OuterCageProvider {
   constructor(private readonly layout: CageLayout) {}
 
@@ -134,13 +155,10 @@ export class LinuxBwrapCage implements OuterCageProvider {
 
   buildCageArgs() {
     const { binaryPath, command, directories, emptyCwd, worktree, probe } = this.layout
-    const libs = ['libresolv.so.2', 'libpthread.so.0', 'libm.so.6', 'libdl.so.2', 'librt.so.1', 'libc.so.6']
-    const runtime = ['/lib64/ld-linux-x86-64.so.2', ...libs.map(name => '/lib/x86_64-linux-gnu/' + name),
-      '/etc/resolv.conf', '/etc/ssl/certs/ca-certificates.crt']
     return ['--die-with-parent', '--new-session', '--unshare-all', ...(probe ? [] : ['--share-net']), '--cap-drop', 'ALL',
       '--proc', '/proc', '--dev', '/dev', '--perms', '0700', '--tmpfs', '/tmp',
       ...directories.flatMap(dir => ['--perms', '0700', '--dir', dir]),
-      ...runtime.flatMap(path => ['--ro-bind', path, path]),
+      ...cageRuntime.flatMap(path => ['--ro-bind', path, path]),
       '--ro-bind-fd', '4', binaryPath, ...(probe ? [] : ['--bind-fd', '5', '/tmp/home']),
       ...(worktree || probe ? ['--ro-bind', '/bin/sh', '/bin/sh'] : []),
       ...(worktree ? [

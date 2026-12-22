@@ -10,11 +10,22 @@
 | Codex | 内置；需本机 Codex CLI 已登录 | 模型由 CLI 决定（可被全局/会话/显式覆盖）；effort 默认 `medium` | 独立 worktree；Codex sandbox 默认 `workspace-write`；`read-only` 与 `autoReview=true` 互斥 | 允许（在团队并发与 gate 范围内） |
 | Grok | 内置，需 Grok Build CLI 已登录 | CLI 默认模型，effort 默认 `high` | 独立 worktree，CLI 沙箱为 `workspace`，规划和只读工单为 `read-only` | 允许，实际模型须与审批一致 |
 | DeepSeek（DS） | 内置 DSH 宿主会话 | 默认 `deepseek-flash` / `high` | 独立 worktree；DS worker 受宿主工具策略约束，不是 bwrap OS 沙箱 | 允许（模型身份/跨家族按当前规则） |
-| Agy（Antigravity） | 默认禁用；`agy.enabled=true`；`agy.isolation` 为 `bwrap` 或 `tool-policy` | 默认 `gemini-4-neon-high`；`effort` 被忽略（档位由模型 ID 决定） | 单票可用 `tool-policy`（ACP 权限策略）；**团队 Agy 任务要求 `agy.isolation=bwrap`** | 需要 enabled + bwrap；否则 `agy_isolation_unproven` / 拒绝 |
+| Agy（Antigravity） | Linux x64 按外笼、固定安装和运行依赖自动启用，[配置与诊断](OPERATOR.md#agy-启用条件) | 默认 `gemini-4-neon-high`；`effort` 被忽略（档位由模型 ID 决定） | 默认 bwrap，仅显式启用且显式指定 tool-policy 时使用弱隔离 | 需要显式 enabled + bwrap 和审批；否则 `agy_isolation_unproven` / 拒绝 |
 
 - 执行器池默认 `codex=2`、`agy=2`、`ds=2`、`grok=2`，全局 `maxConcurrent` 默认 4；`pools` 单独可配。
 - 普通工单按 **显式 ticket → 会话默认 → 全局默认 → 部署默认** 解析 model/effort；推荐模式下该层不固定 model/effort，主 agent 必须在 `fleet_delegate` 中按任务显式选择（DS/Codex/Grok 还需 effort）。
 - 项目改动应留在独立 worktree。ownedPaths 用于租约和范围检查，不授予写权限。CLI 自身可能另写缓存或状态。
+
+### Agy 运行时支持范围
+
+| 环境或配置 | 结果 |
+| --- | --- |
+| Linux x64，固定 Agy、安全文件属性、bwrap、userns、seccomp 和运行依赖通过 | 省略 enabled 或显式 true 均可注册。登录未知，正式执行另查 ACP 与认证。 |
+| macOS、Linux ARM64、其他平台或任一外笼条件失败 | 不自动启用，显式 true 也不能放宽 bwrap 条件。 |
+| 显式 false | 任何平台都禁用。 |
+| 显式 true + 显式 tool-policy | 兼容 PATH 版 CLI 的普通实现票，不声明任何平台的 OS 文件保护。 |
+
+运行时解析不修改 Config、旧 v1 回执或 M5/M6 协议。健康及沙箱报告只给固定原因码，`auth_probe_unavailable` 表示没有登录结论。自动注册不支持 Agy 规划票、只读执行票或自动开通团队。独立审阅仍只允许空笼。
 
 ## Linux 启动策略与证据
 
@@ -24,7 +35,7 @@
 | --- | --- | --- |
 | Codex 0.179.0 | native，os-enforced-fs | `exec --help` 列出 `-s read-only/workspace-write` 和固定 workspace-write 的 `--approve-for-me`。续跑使用 `sandbox_mode` 与 `approval_policy="never"`。版本及 multi_agent guard 不证明内核执行效果。[沙箱说明](https://developers.openai.com/codex/sandbox/) |
 | Grok 1.0.116 | native，os-enforced-fs | 本机帮助有 `--sandbox <PROFILE>`。[官方说明](https://docs.grok.com/build/features/sandbox) 列出 Linux Landlock 和 macOS Seatbelt。workspace 允许写 cwd、临时区和 Grok 状态，read-only 仍允许后两处。strict 允许写 cwd，Fleet 不选它。未实测具体后端、网络限制或 macOS 行为。 |
-| Agy 1.6.1 单票未指定隔离或指定 tool-policy | tool-policy | 保留 ACP 工具裁决，不声明 OS 文件保护。 |
+| Agy 1.6.1 显式启用且指定 tool-policy | tool-policy | 保留 ACP 工具裁决，无 OS 文件边界，不能用于生产验收。 |
 | Agy bwrap 工单及空目录验收 | outer-cage，os-enforced-fs | Linux x64，使用 /usr/bin/bwrap。本机版本 0.9.0。工单挂载唯一可写项目树，空笼无项目挂载。探针不共享网络、不挂载凭据。缺少 bwrap、userns 被禁或笼内 ACP 探测失败时拒绝对应执行，不转为裸跑。 |
 
 ### S1 分维度声明

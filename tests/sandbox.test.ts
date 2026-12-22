@@ -1,3 +1,4 @@
+import { resolveAgy } from '../src/app/agy-availability.ts'
 import { globSync, readFileSync } from 'node:fs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -208,7 +209,7 @@ it('bounds preflight output to version and diagnostic codes and uses an offline 
 })
 
 it('reports disabled, tool-only and unavailable caged plans without leaking paths or downgrading', async () => {
-  const settings = { codex: 'read-only', agyEnabled: false, agyCaged: false, sessionController: false } as const
+  const settings = { codex: 'read-only', agy: resolveAgy({ enabled: false }), sessionController: false } as const
   const missing = () => bwrapPreflight(() => 'bwrap_unavailable')
   vi.stubEnv('PATH', '/private/missing')
   vi.stubEnv('HOME', '/private/home')
@@ -220,14 +221,14 @@ it('reports disabled, tool-only and unavailable caged plans without leaking path
       agy: { available: false, reason: 'disabled' },
       ds: { tier: 'tool-policy', reason: 'session_controller_missing' },
     })
-    const enabled = { ...settings, agyEnabled: true, sessionController: true }
+    const enabled = { ...settings, agy: resolveAgy({ enabled: true, isolation: 'tool-policy' }), sessionController: true }
     const tool = await sandboxStatus(enabled, missing)
     expect(tool.executors.agy).toMatchObject({
       tier: 'tool-policy', reason: 'not_found', degraded: false,
       capabilities: { networkPolicy: 'unverified', credentialPolicy: 'runtime-store' },
     })
     expect(tool.executors.ds.available).toBe(true)
-    const caged = await sandboxStatus({ ...enabled, agyCaged: true }, missing)
+    const caged = await sandboxStatus({ ...enabled, agy: resolveAgy({ enabled: true }, () => undefined) }, missing)
     expect(caged.executors.agy).toMatchObject({
       available: false, reason: 'bwrap_unavailable', enforcementLayer: 'outer-cage', degraded: false,
       capabilities: { ...bwrapProfile('worktree').capabilities, networkPolicy: 'unrestricted', credentialPolicy: 'oauth-copy' },

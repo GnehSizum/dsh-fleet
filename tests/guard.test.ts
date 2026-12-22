@@ -111,6 +111,8 @@ it('probes Antigravity version and ACP help, failing closed when stdio capabilit
   expect(await probeAgyGuard(env)).toEqual({ ok: true, version: '1.5.31' })
   await writeFile(join(dir, 'agy'), script('usage: agy acp'), { mode: 0o700 })
   expect(await probeAgyGuard(env)).toMatchObject({ ok: false, code: 'nested_guard_unavailable' })
+  const failed = await probeAgyGuard(env, async () => { throw Error('/private/path stderr') })
+  expect(JSON.stringify(failed)).not.toMatch(/private|stderr/)
 })
 
 it('caches Antigravity capability results until the fingerprint changes', async () => {

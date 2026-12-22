@@ -620,7 +620,7 @@ it('fails closed when the Antigravity ACP capability guard is unavailable', asyn
   expect(store.listAudit('agy-guard', 100).map(row => row.action)).not.toContain('sandbox_launch')
 })
 
-it('keeps worker isolation opt-in', () => {
+it('keeps runtime activation and isolation defaults out of serialized profiles', () => {
   expect(JSON.parse(JSON.stringify(Config({ stateDir: dir }).agy))).toEqual({ timeoutMs: 900000 })
   expect(Config({ stateDir: dir, agy: { isolation: 'tool-policy' } }).agy.enabled).toBeUndefined()
 })

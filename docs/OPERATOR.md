@@ -2,7 +2,7 @@
 
 ## 快速开始
 
-1. 准备 Node.js 24、pnpm 11 和 Git。桌面版需要 DSH `0.3.0-rc.1` 或更高的 `0.3.x`；命令行版运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`。从将要启动 DSH 的终端确认 `dsh --version`，并确认所用的 `codex`、`grok` 或 `agy` 在 `PATH` 中且已完成各自的登录。首次使用 DSH 根会话时，还需在 Web 界面登录有可用模型额度的 DeepSeek 账户，或配置该会话可用的模型。
+1. 准备 Node.js 24、pnpm 11 和 Git。桌面版需要 DSH `0.3.0-rc.1` 或更高的 `0.3.x`；命令行版运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`。从将要启动 DSH 的终端确认 `dsh --version`，并确认所用的 `codex`、`grok` 在 `PATH` 中且已完成各自的登录。Agy 见[启用条件](#agy-启用条件)。首次使用 DSH 根会话时，还需在 Web 界面登录有可用模型额度的 DeepSeek 账户，或配置该会话可用的模型。
 2. 在 dsh-fleet 源码目录安装依赖并构建。
 
    ```sh
@@ -37,9 +37,25 @@ Grok 从本轮私有临时目录中的 `--prompt-file` 接收提示词。每次�
 
 Codex 从 `--output-last-message` 文件读取最终报告，Antigravity 从 ACP 累计消息文本读取，DeepSeek 从宿主 transcript 读取。DS worker 使用 `fleet-<ticketId>` 会话，运行时标题为 `Fleet · <工单标题>`，执行结束后归档。续跑先恢复原会话。每次启动前，Fleet 将该轮解析出的模型和推理强度用于下一次执行。DeepSeek 通过宿主会话的模型选择接口更新，供应商沿用 `ds.provider`。
 
-Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队工单必须启用 Agy 并配置 `agy.isolation=bwrap`。笼内探测失败时检查 Linux x64、/usr/bin/bwrap、用户命名空间和固定安装路径，不用 tool-policy 替代。版本健康检查通过不代表隔离生效。详见[启动策略与证据](CAPABILITY-MATRIX.md#linux-启动策略与证据)。
+Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 单票默认尝试 Linux x64 外笼，团队仍需显式授权。笼内探测失败时检查 Linux x64、/usr/bin/bwrap、用户命名空间和固定安装路径，不用 tool-policy 替代。版本健康检查通过不代表隔离生效。详见[启动策略与证据](CAPABILITY-MATRIX.md#linux-启动策略与证据)。
 
 **嵌套编排默认关闸**：Codex 每次启动（含续跑）都要求能力探测确认 `multi_agent` 等特性可禁用，并显式传入 `--disable` 参数关闭所有 `multi_agent*` 特性；探测按 CLI 二进制指纹和配置指纹缓存，探测失败或无法确认时拒绝派工，不静默降级。Antigravity 的 `swarm`、`teamwork`、`workflow`、`subagent` 等嵌套编排工具由 L0 策略直接拒绝；执行期发现违规工具事件或 Codex 内部协作项时，以 `policy_violation` 中止并记录审计与 trace。
+
+### Agy 启用条件
+
+Fleet 加载时决定是否注册 Agy。旧 profile 省略的字段仍保持省略，配置和历史回执不回填。升级前若希望维持关闭，请明确设置 `agy: { enabled: false }`。修改安装或依赖后重新加载插件，面板刷新只更新诊断。
+
+| 部署配置 | 普通实现工单 |
+| --- | --- |
+| 省略 `agy.enabled`，隔离省略或为 `bwrap` | 仅 Linux x64 且外笼、固定安装和运行依赖通过预检时自动启用。只配置模型、超时的旧 profile 也按此规则处理。 |
+| `agy: { enabled: false }` | 始终关闭，跳过 Agy 检查。沙箱页仍提供独立的系统 bwrap 诊断。 |
+| `agy: { enabled: true }` | 默认 bwrap，和显式 `isolation: bwrap` 一样要求全部前置条件。缺失时拒绝，无宿主回退。 |
+| `agy: { isolation: tool-policy }` | 缺少显式启用，拒绝并报告 `unconfigured`。 |
+| `agy: { enabled: true, isolation: tool-policy }` | 仅作为单票兼容选项，从 PATH 查找 Agy，依赖 ACP 工具裁决。**没有操作系统文件边界，不能用于生产验收。** |
+
+预检只检查文件属性和系统命令。固定二进制须为当前用户所有、可执行、非空、无别名且组和其他用户不可写。运行依赖包括可执行的 `secret-tool` 和 shell、加载器、固定运行库、DNS 配置、CA 证书和可写临时目录。禁用和外笼模式均跳过宿主 `agy models`、`agy -p /usage`，模型目录为空、额度显示未配置，可显式指定模型。外笼工单在正式启动前还需通过断网无凭据的 ACP 能力检查和原有个人 OAuth 桥接，未登录或认证获取失败即停止。
+
+自动启用只允许普通可写实现票及已选择 Agy 后端的独立空笼审阅。规划和只读工单仍拒绝 Agy。团队仍需显式启用并指定 bwrap，自动交接仍需两个显式开关。审阅始终要求 Linux bwrap 空笼，单票的弱隔离选项不适用于审阅。
 
 ### 沙箱策略报告
 
@@ -52,7 +68,8 @@ Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队
 
 - `scope=implement-defaults` 下的 `executors.codex/grok/agy/ds` 展示部署默认的 enforcementLayer、tier、capabilities、degraded、available 和 reason。即使禁用或缺依赖，仍展示所配置的层。规划票及旧工单可能更严格。非 Linux 的原生 CLI 等级为 null。审批和工具裁决不改变等级。各项含义见[能力矩阵](CAPABILITY-MATRIX.md#s1-分维度声明)。
 - 增加 `?ticketId=<工单>&runId=<运行>` 可另取 `launch`。仅接受成对的 ID，缺记录、错绑或无效回执返回 null。旧 v1 缺少的维度保持缺失。该字段只描述这次启动所选的配置，与当前默认计划分开解读。
-- `available` 只反映启用情况、可执行文件查找或 DS 会话控制器，以及所需外笼的预检。遇到 `not_found` 核对宿主 PATH，Agy 外笼核对固定安装位置。遇到 `session_controller_missing` 检查宿主会话服务。实际准入仍须通过原有 guard、路径与认证检查。
+- `GET /fleet/api/health` 和沙箱报告的 `executors.agy` 共用状态。看 `activation`（auto、explicit、disabled）、`enabled`（本次加载是否注册）、`isolation` 和 `defaultIsolation`。没有安全的登录探针，注册成功时仍保守返回 `available: false` 和 `auth_probe_unavailable`，表示登录未知。依赖随后失效时显示具体原因。健康与沙箱查询都不启动 Agy 或查询密钥环。
+- `disabled` 表示显式关闭，`unconfigured` 表示弱隔离未显式启用。`not_found` 需核对宿主 PATH 或外笼固定位置与文件权限。`missing_runtime_dependency` 需检查上述运行依赖。`session_controller_missing` 需检查宿主会话服务。
 - `bwrap` 单独诊断 Linux x64 外笼。先检查可执行性，读取版本号（格式不识别时为 null），再用空环境、断网、只读挂载和与 Agy 相同的 seccomp 过滤器运行系统 true。每步最多 2 秒。`usernsSeccomp` 为 passed、failed 或 not-run。通过只说明该最小命令成功。
 - `unsupported_platform` 需核对系统与架构。`bwrap_unavailable` 或 `version_probe_failed` 需核对系统 bubblewrap 安装和执行权限。`cage_probe_failed` 需检查用户命名空间限制、宿主安全策略、seccomp、加载器与运行库。接口不输出原始错误或路径，不安装、不提权、不改系统设置。外笼不可用时不回退到工具策略，原生执行器不依赖外笼。
 
@@ -331,8 +348,8 @@ M6-Pilot 新冻结协议与旧 M5 完全分离：`evals/m6/M6-PILOT.md`，`proto
 | `deliver.enabled` / `deliver.mode` | `enabled` 默认 `true`，控制结果回传及补发队列。`mode` 默认 `status`（固定状态 + 短 ID + 入口），可选 `summary`（附带脱敏摘要）或 `panel`（仅面板，不发送会话消息）。 |
 | `codex` | `model` 默认由 CLI 选择。 `effort` 默认 `medium`，可选 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`。 `sandbox` 支持 `workspace-write`（默认）与 `read-only`。使用只读时同时设置 `autoReview: false`，其默认值为 `true`。 |
 | `grok` | 默认启用。省略 `model` 时跟随 CLI，`effort` 默认为 `high`，支持 `low`、`medium`、`high`、`xhigh`。目录由 `grok models` 提供。额度面板使用 [Grok 额度](#grok-额度)探测。 |
-| `agy.isolation` | 省略或 `tool-policy` 沿用原 ACP 权限策略。静态团队的 Agy 任务仅允许 `implement`，须同时开启团队、设置 `agy: { enabled: true, isolation: bwrap }`，并将宿主审批文件哈希加入白名单。计划中的 `effort` 仅作为审批元数据保留，ACP 只传模型 ID。团队不自动交接。 |
-| `agy` | 默认禁用，设置 `enabled: true` 才启用。仅设置模型、超时或池容量不会启用。禁用时直接派工、回答、重试、追加输入和请求返工返回 400（`agy_disabled`）。恢复时排队票失败，无法确认结束的运行票保持阻塞，重新启用后再核查。默认 `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
+| `agy.isolation` | 省略时使用 `bwrap`，弱隔离须显式选择，见[启用条件](#agy-启用条件)。静态团队的 Agy 任务仅允许 `implement`，须同时开启团队、设置 `agy: { enabled: true, isolation: bwrap }`，并将宿主审批文件哈希加入白名单。计划中的 `effort` 仅作为审批元数据保留，ACP 只传模型 ID。团队不自动交接。 |
+| `agy` | 省略 `enabled` 时按平台与依赖判断，显式关闭优先。禁用时直接派工、回答、重试、追加输入和请求返工返回 400（`agy_disabled`）。恢复时排队票失败，无法确认结束的运行票保持阻塞，重新启用后再核查。默认 `model: gemini-4-neon-high`，`timeoutMs: 900000`。 |
 | `ds` | `provider: deepseek-account`，`model: deepseek-flash`，`reasoningEffort: high`。推理档位支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，具体档位取决于模型。 |
 | `judge` | 默认启用，使用 `deepseek-account` / `deepseek-flash`，超时 `3000` ms，缓存 `600000` ms，`onUnavailable: deny`（也可选 `escalate`）。 `l3.enabled` 默认为 `true`，`l3.timeoutMs: 15000`。L3 默认继承当前 L2 路由，可在部署配置中分别覆盖 `judge.l3.provider`、`judge.l3.model`。旧 profile 的 `onUnavailable: allow` 按 `deny` 处理。 |
 | `prompt` | 可选静态字符串 `boundary`、`verification`、`teamNotes`，详见[工单提示词](#工单提示词)。 |
@@ -453,7 +470,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 
 - 进程存活判定在 Linux 读取 `/proc/<pid>/stat`，在 macOS 读取内核启动时间加 `ps -o lstart=` 的起始时间标记。DSH 重启后仍能识别同一轮次的进程，进程消失或被复用时释放工单。
 - 可写的临时目录在 Linux 为 `/tmp`，在 macOS 同时接受 `/tmp` 与 `TMPDIR`。
-- 启动器从 Finder 启动时 `PATH` 可能缺少 `~/.local/bin`、Homebrew 等目录。确认 `codex`、`git` 及启用时的 `agy` 在 DSH 进程的 `PATH` 中，否则健康检查显示对应执行器不可用。
+- 启动器从 Finder 启动时 `PATH` 可能缺少 `~/.local/bin`、Homebrew 等目录。确认 `codex`、`git` 及显式工具策略模式的 `agy` 在 DSH 进程的 `PATH` 中，否则健康检查显示对应执行器不可用。
 
 ## 常见问题
 
@@ -462,7 +479,7 @@ Linux 和 macOS 均可运行插件，构建目标为 Node.js 24。默认单票 G
 - **Codex 无法恢复原会话**。CLI 明确报告会话丢失、不可恢复或续跑协议不支持时，调度器在原工作树开新会话，审计与 trace 记录 `resume_fallback`。其它续跑错误按各自原因处理。
 - **Antigravity 工具被拒绝**。检查工具名、路径与命令，查看 L0 审计及后续 Judge 的 L2/L3 裁决。灰区调用需要可核实的范围，judge 无法裁决时默认拒绝。
 - **DeepSeek worker 不可用或无输出**。确认 profile 提供 `sessionController` 并有可用的模型配置和登录。无 assistant 输出时查看 `ds_no_output` 的会话事件统计。Headless profile 也需要同一服务才能创建 worker。
-- **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex、Grok 和已启用的 Antigravity 探测 CLI 版本，禁用时跳过 Agy 探测并返回 `available: false, reason: "disabled"`，此项不触发降级，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。这些信号反映 CLI 或服务存在情况。
+- **健康状态更新较慢**。版本探测单个命令最长 2 秒，服务端缓存 60 秒，面板每 30 秒轮询。变更可能要约 90 秒才显示。Codex、Grok 探测 CLI 版本，DeepSeek 检查宿主 `sessionController` 并显示 DSH 版本。Agy 显式关闭、未满足自动启用条件或登录未知不单独触发降级。显式启用预检失败或已注册后丢失依赖会触发降级。
 
 ## SQLite 升级与回滚
 

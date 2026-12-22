@@ -225,6 +225,7 @@ type QuotaDependencies = {
   env?: NodeJS.ProcessEnv
   home?: string
   fetch?: typeof fetch
+  hostAgy?: boolean
   runAgy?: (args: string[], signal: AbortSignal) => Promise<string>
   runGrok?: (signal: AbortSignal) => Promise<string>
   now?: () => number
@@ -233,6 +234,7 @@ type QuotaDependencies = {
 export function createQuotaService({
   env = process.env, home = homedir(), fetch: get = fetch, now = Date.now,
   runGrok = signal => runGrokUsage(env, home, signal),
+  hostAgy = true,
   runAgy = async (args, signal) => {
     const childEnv = { ...env }
     delete childEnv.DEEPSEEK_API_KEY
@@ -268,6 +270,7 @@ export function createQuotaService({
   }, now, { status: 'error', error: 'request_failed' })
 
   const agy = cached<AgyQuota>('agy', async (signal) => {
+    if (!hostAgy) return { status: 'unconfigured' }
     try {
       const supported = supportedAgyVersion(await runAgy(['--version'], signal))
       signal.throwIfAborted()

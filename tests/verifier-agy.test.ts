@@ -23,8 +23,9 @@ vi.mock('../src/app/agy-cage.ts', async original => ({
 const model = 'gemini-4-neon-high'
 const builder = modelIdentity('gateway', 'gpt-5')
 
-it('requires explicit enablement, a cage and private files', async () => {
+it('requires runtime enablement, a cage and private files', async () => {
   expect(selectVerifier('agy', builder)).toMatchObject({ status: 503 })
+  expect(selectVerifier('agy', builder, true, () => false)).toMatchObject({ status: 503, code: 'verifier_unavailable' })
   expect(selectVerifier('auto', builder, true, () => false)).toMatchObject({ status: 503 })
   expect(selectVerifier('auto', builder, true)).toMatchObject({ backend: 'agy' })
   const args = cageArgs().join(' ')

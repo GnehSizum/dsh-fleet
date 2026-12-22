@@ -21,6 +21,11 @@ export const sandboxZh = {
   sandboxUnverified: '未验证 (unverified)', sandboxUnsupported: '平台不支持', sandboxDisabled: '已禁用',
   sandboxUnrated: '本平台未评级', sandboxPassed: '通过 (passed)', sandboxFailed: '失败 (failed)', sandboxNotRun: '未运行 (not-run)',
   sandboxNotFound: '找不到可执行文件', sandboxNoSession: '缺少会话控制器', sandboxNoBwrap: 'bwrap 不可用',
+  sandboxDependency: '缺少外笼运行依赖', sandboxUnconfigured: '工具策略需显式设置 enabled: true',
+  sandboxAuthUnknown: '登录未探测，启动时检查', sandboxAuto: '自动启用（Linux x64 外笼预检通过）',
+  sandboxAutoOff: '未自动启用', sandboxExplicit: '显式启用', sandboxRejected: '显式请求启用，预检未通过', sandboxExplicitOff: '显式禁用',
+  sandboxDefaultCage: '默认 bwrap', sandboxExplicitCage: '显式 bwrap',
+  sandboxWeak: '显式 tool-policy 无操作系统文件边界，不能用于生产验收。',
   sandboxVersionFailed: '版本探测失败', sandboxCageFailed: '外笼探测失败',
 }
 
@@ -36,10 +41,16 @@ export const sandboxEn: Record<keyof typeof sandboxZh, string> = {
   sandboxUnverified: 'unverified', sandboxUnsupported: 'Unsupported platform', sandboxDisabled: 'Disabled',
   sandboxUnrated: 'Unrated on this platform', sandboxPassed: 'passed', sandboxFailed: 'failed', sandboxNotRun: 'not-run',
   sandboxNotFound: 'Executable missing', sandboxNoSession: 'Session controller missing', sandboxNoBwrap: 'bwrap unavailable',
+  sandboxDependency: 'Missing cage runtime dependency', sandboxUnconfigured: 'Tool policy requires explicit enabled: true',
+  sandboxAuthUnknown: 'Login unverified until launch', sandboxAuto: 'Auto-enabled (Linux x64 cage preflight passed)',
+  sandboxAutoOff: 'Not auto-enabled', sandboxExplicit: 'Explicitly enabled', sandboxRejected: 'Explicit enablement blocked by preflight', sandboxExplicitOff: 'Explicitly disabled',
+  sandboxDefaultCage: 'Default bwrap', sandboxExplicitCage: 'Explicit bwrap',
+  sandboxWeak: 'Explicit tool-policy has no OS filesystem boundary and cannot support production acceptance.',
   sandboxVersionFailed: 'Version probe failed', sandboxCageFailed: 'Cage probe failed',
 }
 
 const reasons = {
+  missing_runtime_dependency: 'sandboxDependency', unconfigured: 'sandboxUnconfigured', auth_probe_unavailable: 'sandboxAuthUnknown',
   disabled: 'sandboxDisabled', not_found: 'sandboxNotFound', session_controller_missing: 'sandboxNoSession',
   unsupported_platform: 'sandboxUnsupported', bwrap_unavailable: 'sandboxNoBwrap',
   version_probe_failed: 'sandboxVersionFailed', cage_probe_failed: 'sandboxCageFailed',
@@ -70,11 +81,17 @@ export function SandboxDetails({ t, run, children }: {
   </details>
 }
 
+export function sandboxReason(t: T, reason?: string | null) {
+  return reason && Object.hasOwn(reasons, reason) ? `${t(reasons[reason as keyof typeof reasons])} (${reason})` : ''
+}
+
 function Availability({ t, status }: { t: T; status: { available: boolean; reason?: string | null } }) {
   const { available, reason } = status
+  const detail = sandboxReason(t, reason)
+  if (reason === 'auth_probe_unavailable') return <span className="fleet-muted">{detail}</span>
   return <span className={available ? 'fleet-muted' : 'fleet-sandbox-warning'}>
     {t(available ? 'sandboxAvailable' : 'sandboxUnavailable')}
-    {reason && Object.hasOwn(reasons, reason) && ` · ${t(reasons[reason as keyof typeof reasons])} (${reason})`}
+    {detail && ` · ${detail}`}
   </span>
 }
 
@@ -87,6 +104,13 @@ function PolicyFields({ t, policy }: { t: T; policy: Policy }) {
       : text ?? t('sandboxMissing')
   }
   return <dl>
+    {'activation' in policy && <>
+      <dt>Antigravity</dt><dd>{t(policy.activation === 'auto' ? policy.enabled ? 'sandboxAuto' : 'sandboxAutoOff'
+        : policy.activation === 'disabled' ? 'sandboxExplicitOff' : policy.enabled ? 'sandboxExplicit' : 'sandboxRejected')}</dd>
+      <dt>{t('sandbox')}</dt><dd>{policy.isolation === 'tool-policy'
+        ? <span className="fleet-sandbox-warning">{t('sandboxWeak')}</span>
+        : t(policy.defaultIsolation ? 'sandboxDefaultCage' : 'sandboxExplicitCage')}</dd>
+    </>}
     {'runtime' in policy && <>
       <dt>{t('sandboxRuntime')}</dt><dd>{policy.runtime}</dd>
       <dt>{t('sandboxVersion')}</dt><dd>{value(policy.version)}</dd>

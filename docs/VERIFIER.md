@@ -65,7 +65,7 @@ review:
 ```
 
 - `codex` 优先使用 `review.codex.model`，省略整个子配置时取显式部署值 `codex.model`。请填写 CLI 可直接使用的 GPT 家族模型 ID。缺失返回 `verifier_model_required`，无法识别或 CLI 报告的模型不一致返回 `model_identity_unknown`。执行器名不能证明模型身份。`effort` 可省略。
-- `auto` 依据当前运行证据中的 Builder 家族路由。Gemini、DeepSeek、Claude 走 Codex，未知家族直接拒绝。GPT 走 Agy。显式 `agy` 与自动选中 Agy 都要求 `agy.enabled: true`，默认关闭。禁用或空笼不可用时返回 `verifier_unavailable`，不回退。
+- `auto` 依据当前运行证据中的 Builder 家族路由。Gemini、DeepSeek、Claude 走 Codex，未知家族直接拒绝。GPT 走 Agy。显式 `agy` 与自动选中 Agy 都要求[运行时已启用](OPERATOR.md#agy-启用条件)且具备 Linux x64 bwrap 空笼，单票 tool-policy 不提供验收隔离。禁用或空笼不可用时返回 `verifier_unavailable`，不回退。
 - Codex 使用宿主可信 PATH 中的 `codex exec`，在仓库外 0700 空目录运行，退出后清理。仅转发 HOME、PATH、LANG 和认证密钥环境变量。启用只读沙箱、临时会话和禁止审批，禁用子代理、两代多代理、Shell、应用和钩子，忽略用户配置与规则。证据经标准输入发送。无需 DSH 工具钩子。
 - 仅采信正常退出、完整单轮 JSON 事件流中的唯一最终消息。工具、未知事件、异常退出或取消均拒绝，超时返回 `verifier_timeout`。严格输出 schema 中发现的可选字段可填 null，宿主移除这些空字段后按同一结论契约校验。标准错误不进入报告。
 - `verifier_backend` 审计记录运行、请求、`fleet-verifier-codex-` 身份、隔离方式和 `-m` 请求模型。CLI 未报告实际模型时以受控请求为依据。费用记入本次运行的 `verifier` 阶段，缺失用量保留 null。所有后端共用证据绑定、截断拒绝、反作弊、Gate 0 与生产验收规则。手动 `fleet_review` 仍使用调用者身份。

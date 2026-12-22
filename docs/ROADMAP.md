@@ -1,8 +1,8 @@
 # 当前路线
 
-截至 2026-12-22，[统一沙箱路线](SANDBOX-PLAN.md)已完成 Linux 基础与 S1 离线验证。下一步为 S2 网络与凭据隔离选型，S3 再验证执行证据与验收迁移。
+截至 2026-12-22，[统一沙箱路线](SANDBOX-PLAN.md)已完成 S1 离线验证、S2 不发布代理的决策与 S3 影子比较。Agy 普通工单在 Linux x64 按外笼与依赖[条件启用](OPERATOR.md#agy-启用条件)，真实 Fleet E2E 与证据门禁迁移仍待验证。
 
-2026-12-21 基线记录，插件已同步 GitHub 最新主线（v0.29.39）并完成适配：保留 `evidence` 可选配置的旧 Config 序列化与 M5/M6 冻结 hash，`fleet-ops`/评测脚本适配当前 SQLite schema v17；保留本地个人 Google OAuth Agy 桥与 ACP 兼容修复。此前已完成 M6-A、M6-B 离线准备、成本策略 P0/P1、阶段 0 与阶段 1 离线角色闭环；真实 Agy 讨论室与只读 Verifier 直接冒烟已用个人 OAuth 成功完成，完整 Fleet 成果导向 E2E（含团队/返工）仍待宿主授权。团队/Agy/fallback 仍默认关闭；旧 M6-Pilot 成本比试点降级封存；随后进入大型项目体验与按需 M7。各阶段见[精简计划](SIMPLIFICATION-PLAN.md)与[路线](M5-M7-PLAN.md)。
+2026-12-21 基线记录，插件已同步 GitHub 最新主线（v0.29.39）并完成适配：保留 `evidence` 可选配置的旧 Config 序列化与 M5/M6 冻结 hash，`fleet-ops`/评测脚本适配当前 SQLite schema v17；保留本地个人 Google OAuth Agy 桥与 ACP 兼容修复。此前已完成 M6-A、M6-B 离线准备、成本策略 P0/P1、阶段 0 与阶段 1 离线角色闭环；真实 Agy 讨论室与只读 Verifier 直接冒烟已用个人 OAuth 成功完成，完整 Fleet 成果导向 E2E（含团队/返工）仍待宿主授权。该基线的团队/Agy/fallback 均默认关闭；旧 M6-Pilot 成本比试点降级封存；随后进入大型项目体验与按需 M7。各阶段见[精简计划](SIMPLIFICATION-PLAN.md)与[路线](M5-M7-PLAN.md)。
 
 | 阶段 | 已交付 |
 | --- | --- |

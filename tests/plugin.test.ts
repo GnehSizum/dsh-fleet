@@ -6,6 +6,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import * as availability from '../src/app/agy-availability.ts'
 import { judgeRevision } from '../src/app/judge.ts'
 import { planTemplateVersion, recoveryNote, reportContract, templateVersion } from '../src/app/prompt.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
@@ -22,6 +23,12 @@ import { apply, Config } from '../src/index.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { git, WorktreeManager } from '../src/worktree/manager.ts'
 import { makeRepo, tempDir } from './support.ts'
+
+function mockAgyPrerequisites() {
+  const resolve = availability.resolveAgy
+  const probe = vi.spyOn(availability, 'resolveAgy').mockImplementation(config => resolve(config, () => undefined))
+  onTestFinished(() => probe.mockRestore())
+}
 
 function hostAgent(parentSession?: string, id = 'root-session', cwd?: string, origin?: 'subagent') {
   const tools = new Map<string, ToolDefinition>()
@@ -77,7 +84,7 @@ it('registers twelve fleet tools with lossless JSON schemas for PTC projection',
   }
 })
 
-it('rejects Agy before delegation and fences persisted jobs and continuations without opt-in', async () => {
+it('rejects Agy before delegation and fences persisted jobs and continuations when explicitly disabled', async () => {
   const stateDir = await tempDir('disabled-agy')
   const root = hostAgent()
   let close: (() => Promise<void>) | undefined
@@ -86,8 +93,8 @@ it('rejects Agy before delegation and fences persisted jobs and continuations wi
     effect: (setup: () => () => Promise<void>) => { close = setup() },
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as Context
-  const config = Config({ stateDir, agy: { model: 'old', timeoutMs: 1234 }, fallback: { enabled: true } })
-  expect(config.agy).toStrictEqual({ model: 'old', timeoutMs: 1234 })
+  const config = Config({ stateDir, agy: { enabled: false, model: 'old', timeoutMs: 1234 }, fallback: { enabled: true } })
+  expect(config.agy).toStrictEqual({ enabled: false, model: 'old', timeoutMs: 1234 })
   const db = new TicketStore(join(stateDir, 'fleet.sqlite'))
   for (const id of ['queued', 'running']) {
     const ticket = db.createTicket({ id, kind: 'agy', repo: stateDir, cwd: stateDir, branch: 'main', title: id, brief: id })
@@ -133,7 +140,10 @@ it('validates model and effort before creating tickets and traces ignored agy ef
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as Context
   try {
-    const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true } }))
+    const config = Config({ stateDir })
+    mockAgyPrerequisites()
+    const runtime = new FleetRuntime(ctx, config)
+    expect(config.agy).toStrictEqual({ timeoutMs: 900000 })
     runtime.mount()
     expect(root.tools.size).toBe(12)
     expect(runtime).not.toHaveProperty('externalRuns')
@@ -455,6 +465,7 @@ it('preserves the dispatched read-only ceiling after restart and refuses Antigra
     } finally {
       db.close()
     }
+    mockAgyPrerequisites()
     const stillReadOnly = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true }, codex: { autoReview: false, sandbox: 'read-only' } }))
     stillReadOnly.mount()
     await vi.waitFor(() => expect(stillReadOnly.detail('handoff')).toMatchObject({
@@ -954,7 +965,7 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
     `, { mode: 0o700 })
     vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH}`)
     const runtime = new FleetRuntime(ctx, Config({
-      stateDir, agy: { enabled: true, model: 'profile-agy' }, fallback: { enabled: true, from: 'codex', to: 'agy' },
+      stateDir, agy: { enabled: true, isolation: 'tool-policy', model: 'profile-agy' }, fallback: { enabled: true, from: 'codex', to: 'agy' },
     }))
     runtime.mount()
     const { ticketId } = await root.call('fleet_delegate', {
@@ -1460,6 +1471,7 @@ it('stops a drifted handoff before changing executor and checks the branch again
   const agy = vi.spyOn(AgyAdapter.prototype, 'start')
   try {
     const repo = await makeRepo(stateDir)
+    mockAgyPrerequisites()
     const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: true }, fallback: { enabled: true } }))
     runtime.mount()
     const { ticketId } = runtime.delegate({ kind: 'codex', repo, brief: 'check branch' }, new AbortController().signal, 'root')

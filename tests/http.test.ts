@@ -104,6 +104,39 @@ it('returns safe 500 responses with the decoded ticket ID when available', async
   expect(await call(healthPath)).toEqual({ status: 500, payload: { ...payload, ticketId: null } })
 })
 
+it('reports the same sanitized Agy rejection on both read-only endpoints and refuses dispatch', async () => {
+  const { fleet, call } = fixture()
+  const stateDir = await tempDir('agy-api')
+  let stop: (() => Promise<void>) | undefined
+  const ctx = {
+    agents: { list: () => [] }, on() {},
+    effect: (setup: () => () => Promise<void>) => { stop = setup() },
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as Context
+  vi.stubEnv('HOME', stateDir)
+  vi.stubEnv('PATH', stateDir)
+  try {
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { isolation: 'tool-policy' } }))
+    runtime.mount()
+    fleet.sandboxPolicy.mockImplementation(runtime.sandboxPolicy.bind(runtime))
+    fleet.health.mockImplementation(runtime.health.bind(runtime))
+    for (const path of [healthPath, '/fleet/api/sandbox-policy']) {
+      const { status, payload } = await call(path)
+      expect(status).toBe(200)
+      expect(payload.executors.agy).toMatchObject({ activation: 'auto', enabled: false, isolation: 'tool-policy',
+        available: false, reason: 'unconfigured' })
+      expect(JSON.stringify(payload)).not.toContain(stateDir)
+    }
+    expect(runtime.delegate({ kind: 'agy', repo: stateDir, brief: 'test' }, new AbortController().signal, 'root'))
+      .toMatchObject({ code: 'agy_disabled' })
+    expect(runtime.status().total).toBe(0)
+  } finally {
+    vi.unstubAllEnvs()
+    await stop?.()
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
 it('exposes sandbox defaults and an optional run-bound declaration only to same-origin readers', async () => {
   const { fleet, call } = fixture()
   const path = '/fleet/api/sandbox-policy'
@@ -123,14 +156,14 @@ it('exposes sandbox defaults and an optional run-bound declaration only to same-
   } as unknown as Context
   const store = new TicketStore(join(stateDir, 'fleet.sqlite'))
   try {
-    const runtime = new FleetRuntime(ctx, Config({ stateDir, codex: { sandbox: 'read-only', autoReview: false } }))
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled: false }, codex: { sandbox: 'read-only', autoReview: false } }))
     runtime.mount()
     runtime.control({ paused: true })
     fleet.sandboxPolicy.mockImplementation(runtime.sandboxPolicy.bind(runtime))
     const result = await call(path)
     expect(result).toMatchObject({ status: 200, payload: {
       scope: 'implement-defaults', executors: {
-        codex: { capabilities: { fsMode: 'read-only' } }, agy: { reason: 'disabled' },
+        codex: { capabilities: { fsMode: 'read-only' } }, agy: { reason: 'disabled', activation: 'disabled', isolation: 'bwrap', enabled: false },
       },
     } })
     expect(result.payload).not.toHaveProperty('launch')

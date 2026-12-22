@@ -7,6 +7,14 @@ export const maxInputLength = 4_000
 export const maxBatchReadSize = 100
 export const queueBacklogMs = 5 * 60_000
 
+// Optional executors and unknown login state are informational. A lost
+// dependency after registration still needs attention.
+export function executorUnavailable({ available, reason, activation, enabled }: {
+  available: boolean; reason?: string; activation?: string; enabled?: boolean
+}) {
+  return !available && reason !== 'disabled' && reason !== 'auth_probe_unavailable' && !(activation === 'auto' && !enabled)
+}
+
 export const reasoningEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
 export const grokEfforts = ['low', 'medium', 'high', 'xhigh'] as const
 export function supportsReadOnly(kind: AgentKind) {

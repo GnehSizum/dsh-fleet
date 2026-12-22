@@ -148,7 +148,7 @@ function catalogSource(load: (signal: AbortSignal) => Promise<CatalogModel[]>) {
   }
 }
 
-export function createModelCatalog(ctx: Context, provider: string, command = catalogCommand) {
+export function createModelCatalog(ctx: Context, provider: string, command = catalogCommand, hostAgy = true) {
   const codex = catalogSource(async signal => {
     const stdout = await command('codex', ['debug', 'models'], signal)
     const models = parseCodexModels(stdout)
@@ -156,6 +156,7 @@ export function createModelCatalog(ctx: Context, provider: string, command = cat
     return models
   })
   const agy = catalogSource(async signal => {
+    if (!hostAgy) return []
     const stdout = await command('agy', ['models'], signal)
     const models = parseAgyModels(stdout)
     if (!models.length && stdout.trim()) throw new Error('Invalid Antigravity model catalog output')

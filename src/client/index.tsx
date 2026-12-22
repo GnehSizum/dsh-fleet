@@ -15,7 +15,7 @@ import type { AnswerRequest, AppendInputRequest, RetryRequest } from '../app/req
 import type { FleetQuota } from '../app/quota-probe.ts'
 import type { FleetRuntime } from '../app/runtime.ts'
 import { QuotaFooter, quotaEn, quotaZh } from './quota.tsx'
-import { SandboxDetails, SandboxReport, sandboxEn, sandboxRun, sandboxZh, type SandboxPolicyReport } from './sandbox.tsx'
+import { SandboxDetails, SandboxReport, sandboxEn, sandboxReason, sandboxRun, sandboxZh, type SandboxPolicyReport } from './sandbox.tsx'
 import type { TraceEvent } from '../app/trace.ts'
 import { executorKinds, grokEfforts, maxInputLength, reasoningEfforts, type AgentKind, type ReasoningEffort } from '../contracts.ts'
 import type { PendingAttention, TicketStage, TicketState } from '../store/db.ts'
@@ -142,7 +142,8 @@ const zh = {
   recommendedModeHelp: '此层不固定模型和推理强度。主 agent 派工时需按任务明确选择 model（和 Codex/Grok/DeepSeek 的 effort）后重试。',
   ticket: '单次', panelSource: '全局覆盖', sessionSource: '会话', config: '配置', warning: '警告', model_reported: '执行器报告模型',
   revision: '修订号 {revision}', runGeneration: '代次',
-  agyBoundary: 'Antigravity 在独立 worktree 中运行，但没有可验证的强制只读隔离；越界写入告警可能晚于落盘。合并或采纳前请检查 diff。',
+  agyTools: 'ACP 工具裁决，外笼见本轮启动回执',
+  agyBoundary: 'Antigravity 仅支持可写实现工单。请核对本轮沙箱启动回执和 diff。tool-policy 无操作系统文件边界，不能用于生产验收。',
   all: '全部', filterState: '状态', filterKind: '执行器', search: '搜索 #短ID、标题或摘要', pageSize: '每页条数',
   needs: '待处理', attention: '待回答', failedUnreviewed: '待复查', readyUnreviewed: '待阅读', blockedLegacy: '待核查',
   optionHint: '选择后可编辑。', answerHint: 'Enter 提交，Shift+Enter 换行。', answerLabel: '你的回答', answerAction: '回答并继续',
@@ -266,7 +267,8 @@ const en: Record<keyof typeof zh, string> = {
   recommendedModeHelp: 'No model or effort is fixed at this level. When delegating, the main agent must choose the best model (and effort for Codex/Grok/DeepSeek) for the task and pass them explicitly.',
   ticket: 'Dispatch', panelSource: 'Global override', sessionSource: 'Session', config: 'Configuration', warning: 'Warning', model_reported: 'Executor reported model',
   revision: 'Revision {revision}', runGeneration: 'Generation',
-  agyBoundary: 'Antigravity runs in an isolated worktree but has no enforced read-only sandbox. Out-of-scope writes can land before the warning; inspect the diff before merging.',
+  agyTools: 'ACP tool decisions, see launch receipt for outer cage',
+  agyBoundary: 'Antigravity supports writable implementation tickets only. Check the launch receipt and diff. Tool policy alone has no OS filesystem boundary and cannot support production acceptance.',
   all: 'All', filterState: 'State', filterKind: 'Executor', search: 'Search #ID, title or summary', pageSize: 'Tickets per page',
   needs: 'Needs attention', attention: 'Needs answer', failedUnreviewed: 'Needs review',
   readyUnreviewed: 'Unread', blockedLegacy: 'Needs investigation',
@@ -496,6 +498,7 @@ function FirstTicket({ t, health, onSettings }: { t: T; health?: FleetHealth; on
     <div role="status">{result && t(result)}</div>
     {health && <p>{executorKinds.map(kind => {
       const { reason, available } = health.executors[kind]
+      if (kind === 'agy' && sandboxReason(t, reason)) return `Antigravity · ${sandboxReason(t, reason)}`
       return `${agentLogos[kind].name} · ${t(reason === 'disabled' ? 'executorDisabled' : available ? 'detected' : 'undetected')}`
     }).join(' / ')}</p>}
     <p>{t('checkGit')}</p>
@@ -955,7 +958,7 @@ function PermissionSummary({ t, data }: { t: T; data: TicketDetailData }) {
         </select>
       </label>
       <p>{agentLogos[run?.kind ?? ticket.kind].name} · {t('scope')} · {scope ? t(scope === 'read-only' ? 'readOnly' : 'writable') : t('noExecutionConfig')}</p>
-      <p>{t('sandbox')} · {snapshot?.sandbox === 'tool-policy' ? t('toolPolicy') : snapshot?.sandbox ?? t('noExecutionConfig')}
+      <p>{t('sandbox')} · {snapshot?.sandbox === 'tool-policy' ? t(run?.kind === 'agy' ? 'agyTools' : 'toolPolicy') : snapshot?.sandbox ?? t('noExecutionConfig')}
         {mode && ` · Codex ${t(modeLabels[mode])}`}</p>
       <p>{t('tempRoots')} · {roots === null ? t('executorManaged') : roots ? roots.join(' · ') || t('noWrites') : t('noExecutionConfig')}</p>
       <p>{t('delegateRevision')} · {ticket.policyRevision ?? t('unknownRevision')}
@@ -1347,7 +1350,9 @@ function HealthNotice({ health, t, onFilter }: {
       let title: string | undefined
       switch (issue.type) {
         case 'executor':
-          label = t(labels[issue.reason ?? 'probe_failed'], { kind: agentLogos[issue.kind].name })
+          label = issue.kind === 'agy' && sandboxReason(t, issue.reason)
+            ? `Antigravity · ${sandboxReason(t, issue.reason)}`
+            : t(labels[issue.reason as keyof typeof labels] ?? 'healthProbeFailed', { kind: agentLogos[issue.kind].name })
           break
         case 'circuit':
           label = t('healthCircuit', { kind: agentLogos[issue.kind].name })

@@ -177,10 +177,8 @@ export async function probeAgyGuard(env: NodeJS.ProcessEnv = process.env, run: R
     const help = `${helpOutput}\n${helpError ?? ''}`
     if (!version || !help.includes('--stdio')) throw new Error('ACP capability missing')
     return { ok: true, version }
-  } catch (error) {
-    const detail = error instanceof Error ? redact(error.message).slice(0, 300) : 'probe failed'
-    return { ok: false, code: 'nested_guard_unavailable',
-      message: `无法确认 Antigravity ACP 能力：${detail}` }
+  } catch {
+    return { ok: false, code: 'nested_guard_unavailable', message: '无法确认 Antigravity ACP 能力，拒绝派工' }
   }
 }
 

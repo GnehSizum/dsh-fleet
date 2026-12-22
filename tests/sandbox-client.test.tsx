@@ -13,7 +13,7 @@ const defaults: SandboxPolicyReport = {
   executors: {
     codex: { ...cliProfile('read-only'), available: true, reason: null, degraded: false },
     grok: { ...cliProfile('workspace-write'), tier: null, available: false, reason: 'not_found', degraded: false },
-    agy: { ...bwrapProfile('worktree'), available: false, reason: 'disabled', degraded: false },
+    agy: { ...bwrapProfile('worktree'), activation: 'disabled', enabled: false, isolation: 'bwrap', defaultIsolation: true, available: false, reason: 'disabled', degraded: false },
     ds: {
       enforcementLayer: 'tool-policy', tier: 'tool-policy', available: false, degraded: false,
       reason: 'session_controller_missing',
@@ -118,5 +118,22 @@ it('distinguishes missing runs, absent receipts and failed requests without fall
     const failed = panel(run, defaults, true).toggle(true)
     expect(failed).toContain('role="alert">' + sandboxZh.sandboxFailure)
     expect(failed).not.toMatch(/未记录|Codex|bwrap/)
+  }
+})
+
+it('explains auto selection, unknown login and explicit weak isolation in both locales', () => {
+  for (const dict of [sandboxZh, sandboxEn]) {
+    function show(change: Partial<SandboxPolicyReport['executors']['agy']>) {
+      return panel(undefined, { ...defaults, executors: { ...defaults.executors,
+        agy: { ...defaults.executors.agy, ...change } } }, false, dict).toggle(true)
+    }
+    const auto = show({ activation: 'auto', enabled: true, reason: 'auth_probe_unavailable' })
+    for (const label of [dict.sandboxAuto, dict.sandboxDefaultCage, dict.sandboxAuthUnknown, 'auth_probe_unavailable']) {
+      expect(auto).toContain(label)
+    }
+    expect(show({})).toContain(dict.sandboxExplicitOff)
+    expect(show({ activation: 'auto', reason: 'missing_runtime_dependency' })).toContain(dict.sandboxDependency)
+    const weak = show({ isolation: 'tool-policy', activation: 'auto', reason: 'unconfigured', defaultIsolation: false })
+    for (const label of [dict.sandboxWeak, dict.sandboxUnconfigured, dict.sandboxAutoOff]) expect(weak).toContain(label)
   }
 })

@@ -12,6 +12,7 @@ import { matchesEvidence, matchesReview, matchesTree } from '../src/app/evidence
 import { summarizeChecks, summarizeVerification } from '../src/app/verification.ts'
 import { recordedTree } from '../src/team/snapshot.ts'
 import { patchViolations } from '../src/worktree/evidence.ts'
+import * as availability from '../src/app/agy-availability.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { Config } from '../src/deployment.ts'
 import { failure, type RunResult, type StartSpec } from '../src/executors/adapter.ts'
@@ -152,6 +153,8 @@ afterEach(async () => {
 })
 
 it('requires a pinned Agy approval and explicit bwrap deployment before dispatch', async () => {
+  const resolve = availability.resolveAgy
+  vi.spyOn(availability, 'resolveAgy').mockImplementation(config => resolve(config, () => undefined))
   const template = plan({ ...task('a'), executor: 'agy', model: 'gemini-4-neon-high' })
   const record = await issue(template)
   hashes.push(record.fileHash)

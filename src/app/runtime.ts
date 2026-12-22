@@ -18,6 +18,7 @@ import { ticketTeamId } from '../store/tickets.ts'
 import { Foreman } from '../team/foreman.ts'
 import { recordedTree } from '../team/snapshot.ts'
 import { ticketSlug, WorktreeManager } from '../worktree/manager.ts'
+import { currentAgy, resolveAgy, type AgyStatus } from './agy-availability.ts'
 import { spawnWorktreeAgy, worktreeGuard } from './agy-cage.ts'
 import { ticketAction } from './control.ts'
 import { deliveryForResult, ResultDeliveryQueue } from './delivery.ts'
@@ -80,14 +81,13 @@ function delegationFingerprint(input: Delegation) {
 }
 
 export class FleetRuntime {
-  readonly quota = createQuotaService()
+  readonly quota: ReturnType<typeof createQuotaService>
   readonly teams?: Foreman
   private recovery?: Promise<void>
   private readonly store: TicketStore
   private readonly restrictedVerifiers = new WeakSet<Agent>()
   private readonly worktrees: WorktreeManager
-  private readonly agyEnabled: boolean
-  private readonly agyCaged: boolean
+  private readonly agyStatus: AgyStatus
   private readonly scheduler: Scheduler
   private readonly traces: TraceStore
   private readonly dsHost: DshHost
@@ -133,7 +133,12 @@ export class FleetRuntime {
     const agyModel = agy.model ?? builtInModels.agy
     const grok = { model: config.grok?.model, effort: config.grok?.effort ?? 'high' }
     const dsModel = ds.model ?? builtInModels.ds
-    this.modelCatalog = createModelCatalog(ctx, ds.provider)
+    this.agyStatus = resolveAgy(agy)
+    const caged = this.agyStatus.isolation === 'bwrap'
+    // Catalog and quota helpers execute the host CLI outside the cage.
+    const hostAgy = this.agyStatus.enabled && !caged
+    this.quota = createQuotaService({ hostAgy })
+    this.modelCatalog = createModelCatalog(ctx, ds.provider, undefined, hostAgy)
     this.modelDefaults = {
       codex: { model: codex.model ?? builtInModels.codex, effort: codex.effort },
       agy: { model: agyModel },
@@ -152,15 +157,14 @@ export class FleetRuntime {
       ['grok', new GrokAdapter(join(stateDir, 'tmp'))],
       ['ds', new DsAdapter(this.dsHost, (ticketId, action, detail) => this.store.appendAudit(ticketId, 'ds', action, detail))],
     ])
-    this.agyEnabled = agy.enabled === true
-    this.agyCaged = agy.isolation === 'bwrap'
-    if (this.agyEnabled) {
-      const guard = this.agyCaged ? worktreeGuard() : new AgyCapabilityGuard()
-      adapters.set('agy', new AgyAdapter(this.store, this.agyCaged ? spawnWorktreeAgy : undefined, judge, guard))
+    if (this.agyStatus.enabled) {
+      const guard = caged ? worktreeGuard() : new AgyCapabilityGuard()
+      adapters.set('agy', new AgyAdapter(this.store, caged ? spawnWorktreeAgy : undefined, judge, guard))
     }
     this.scheduler = new Scheduler(this.store, adapters, {
       maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency, deferRecovery: config.team?.enabled,
-      agyEnabled: this.agyEnabled, fallback, budget: config.budget, quota, judgeRevision: this.policyRevision, prompt: config.prompt,
+      agyEnabled: this.agyStatus.enabled, fallback: agy.enabled === true ? fallback : undefined,
+      budget: config.budget, quota, judgeRevision: this.policyRevision, prompt: config.prompt,
       trace: (id, entry) => this.recordTrace(id, entry),
       flushDeliveries: this.deliveries && (() => { void this.deliveries?.flushDeliveries() }),
       onTicketError: (id, operation, error) => this.ctx.logger.error('Could not %s fleet ticket %s: %s', operation, id, redact(String(error))),
@@ -172,7 +176,9 @@ export class FleetRuntime {
       ]),
       ...worktreeHooks(ctx, stateDir, this.store, this.worktrees),
     })
-    if (config.team?.enabled) this.teams = new Foreman({ ...config, agy: { ...agy } }, this.store, this.scheduler, {
+    // Automatic registration does not grant team or fallback permission.
+    const teamAgy = { ...agy, enabled: agy.enabled === true && this.agyStatus.enabled }
+    if (config.team?.enabled) this.teams = new Foreman({ ...config, agy: teamAgy }, this.store, this.scheduler, {
       resolve: task => {
         const { model, effort } = resolveExecutionConfig(task.executor, this.modelDefaults[task.executor], undefined, undefined, task)
         if (task.executor === 'agy') return { model, effort: task.effort }
@@ -194,8 +200,8 @@ export class FleetRuntime {
       error: error => this.ctx.logger.error('Fleet Foreman stopped: %s', redact(String(error))),
     })
     this.operations = new RuntimeOperations(ctx, this.store, this.scheduler, this.teams, this.cleanup.signal,
-      () => this.recovery, probe ?? probeExecutors(undefined, Date.now, this.agyEnabled))
-    this.reviews = new RuntimeReview(ctx, this.store, collector, config.review, this.agyEnabled, this.cleanup.signal,
+      () => this.recovery, probe ?? probeExecutors(undefined, Date.now, () => currentAgy(this.agyStatus)))
+    this.reviews = new RuntimeReview(ctx, this.store, collector, config.review, this.agyStatus.enabled, this.cleanup.signal,
       this.operations.scopedTicket.bind(this.operations), this.scheduleContinuation.bind(this), codex.model, agy)
   }
 
@@ -457,7 +463,7 @@ export class FleetRuntime {
         return { status: 409 as const, code: 'request_conflict' as const, message: 'requestId 已被另一份不同的派工输入使用；请用新的 requestId 重试。' }
       }
     }
-    if (input.kind === 'agy' && !this.agyEnabled) return agyDisabled
+    if (input.kind === 'agy' && !this.agyStatus.enabled) return agyDisabled
     const ticket = this.createTicket(randomUUID(), input, initiatorSession, undefined, requestId ? { initiatorSession, requestId, fingerprint: fingerprint! } : undefined)
     this.enqueue(ticket)
     return { ticketId: ticket.id }
@@ -576,7 +582,7 @@ export class FleetRuntime {
   }
 
   private disabledTicket(ticketId: string) {
-    return !this.agyEnabled && this.store.getTicket(ticketId)?.kind === 'agy'
+    return !this.agyStatus.enabled && this.store.getTicket(ticketId)?.kind === 'agy'
   }
 
   answer(ticketId: string, body: AnswerRequest, caller?: Agent) {
@@ -665,7 +671,7 @@ export class FleetRuntime {
 
   async sandboxPolicy(run?: { ticketId: string; runId: string }) {
     const defaults = await sandboxStatus({
-      codex: this.scheduler.writeScope('codex'), agyEnabled: this.agyEnabled, agyCaged: this.agyCaged,
+      codex: this.scheduler.writeScope('codex'), agy: this.agyStatus,
       sessionController: !!service(this.ctx, 'sessionController'),
     })
     return { ...defaults, ...(run && { launch: this.store.sandboxReceipt(run.ticketId, run.runId) ?? null }) }

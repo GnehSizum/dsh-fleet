@@ -98,7 +98,7 @@ export function selectVerifier(backend: 'dsh' | 'codex' | 'agy' | 'auto' = 'dsh'
   }
   if (backend === 'agy' && (agyEnabled !== true || !available())) {
     return { status: 503, code: 'verifier_unavailable',
-      error: agyEnabled ? 'Agy 需要 Linux bwrap 空笼，不能回退' : 'Agy 已禁用，请显式启用 agy.enabled，不能回退' } as const
+      error: agyEnabled ? 'Agy 需要 Linux bwrap 空笼，不能回退' : 'Agy 未启用，请检查 agy.enabled 和外笼依赖，不能回退' } as const
   }
   return { status: 200, backend } as const
 }

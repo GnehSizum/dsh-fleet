@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process'
 import { promisify, stripVTControlCharacters } from 'node:util'
-import { queueBacklogMs, type AgentKind } from '../contracts.ts'
+import { executorUnavailable, queueBacklogMs, type AgentKind } from '../contracts.ts'
+import type { AgyStatus } from './agy-availability.ts'
 
-export interface ExecutorHealth {
+export interface ExecutorHealth extends Partial<Omit<AgyStatus, 'available' | 'reason'>> {
   available: boolean
   version?: string
-  reason?: 'disabled' | 'not_found' | 'timeout' | 'probe_failed' | 'session_controller_missing'
+  reason?: AgyStatus['reason'] | 'timeout' | 'probe_failed' | 'session_controller_missing'
 }
 
 export interface DeliveryHealth {
@@ -42,11 +43,12 @@ async function probeVersion(command: string, run: RunVersion): Promise<ExecutorH
   }
 }
 
-export function probeExecutors(run: RunVersion = promisify(execFile), now = Date.now, agyEnabled = false) {
+export function probeExecutors(run: RunVersion = promisify(execFile), now = Date.now, agyStatus: () => Promise<ExecutorHealth> =
+  async () => ({ available: false, reason: 'disabled' })) {
   async function probe() {
     const [codex, agy, dsh, grok] = await Promise.all([
       probeVersion('codex', run),
-      agyEnabled ? probeVersion('agy', run) : { available: false, reason: 'disabled' } as const,
+      agyStatus(),
       probeVersion('dsh', run),
       probeVersion('grok', run),
     ])
@@ -86,7 +88,7 @@ export function assessHealth(
   deliveries: DeliveryHealth = { pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 0 },
 ): FleetHealth {
   const oldestWaitMs = oldestQueuedAt === null ? null : Math.max(0, checkedAt - oldestQueuedAt)
-  const degraded = Object.values(executors).some(({ available, reason }) => !available && reason !== 'disabled') ||
+  const degraded = Object.values(executors).some(executorUnavailable) ||
     Object.values(circuit).some(({ open }) => open) || (oldestWaitMs ?? 0) > queueBacklogMs ||
     deliveries.stuckDeliveries > 0 || deliveries.droppedDeliveries > 0
   return {
