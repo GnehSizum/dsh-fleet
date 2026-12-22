@@ -51,6 +51,14 @@ Linux 上 Codex 和 Grok 使用各自的原生沙箱。Agy 默认禁用，团队
 - `bwrap` 单独诊断 Linux x64 外笼。先检查可执行性，读取版本号（格式不识别时为 null），再用空环境、断网、只读挂载和与 Agy 相同的 seccomp 过滤器运行系统 true。每步最多 2 秒。`usernsSeccomp` 为 passed、failed 或 not-run。通过只说明该最小命令成功。
 - `unsupported_platform` 需核对系统与架构。`bwrap_unavailable` 或 `version_probe_failed` 需核对系统 bubblewrap 安装和执行权限。`cage_probe_failed` 需检查用户命名空间限制、宿主安全策略、seccomp、加载器与运行库。接口不输出原始错误或路径，不安装、不提权、不改系统设置。外笼不可用时不回退到工具策略，原生执行器不依赖外笼。
 
+### S2 出口实验边界
+
+[S2 已收口](SANDBOX-PLAN.md)，没有需要启用的生产开关。按 [ADR-0004](adr/0004-sandbox-egress-compliance.md)，保留原生 CLI 认证和现有沙箱。不要把实验入口配置给 CLI、真实 AI 端点或公网，不得共享账号、跨工单转发 OAuth、代注入凭据、拦截 TLS 或安装实验 CA。
+
+读报告时，原生 CLI 的 `unverified` 表示网络限制未核实。Agy 正式外笼仍为 `unrestricted / oauth-copy`，进程能联网并读取本次副本。`offline / none` 仅描述无凭据探针。正式任务要求 `restricted`、`offline`、`proxy` 或 `none` 时应拒绝启动，不得改用较宽松的策略重试。
+
+[本机复验](SANDBOX-S2-EGRESS.md)仅限独占回环假服务和受控 `.test` 名。发现直连、目标越权、泄漏或残留时立即断开实验，等待进程退出，检查连接和临时目录，必要时撤销授权。
+
 ### 沙箱启动回执
 
 在工单详情的审计列表（最近 100 条）查找 `scheduler / sandbox_launch`，按 `detail.runId` 区分续跑、重试和回退。detail 是 JSON 字符串。旧版 v1 示例为

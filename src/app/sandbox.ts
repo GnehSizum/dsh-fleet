@@ -12,6 +12,9 @@ export interface SandboxPolicy {
   requiredTier: Tier
   gitMetadataPolicy?: 'protected'
   tempDirPolicy?: 'private'
+  // S1 vocabulary only. No production job offers restricted or proxy.
+  // offline/none describe the Agy probe. oauth-copy remains readable by
+  // the CLI in its private HOME and never authorizes credential forwarding.
   networkPolicy?: 'restricted' | 'offline' | 'unrestricted'
   credentialPolicy?: 'runtime-store' | 'oauth-copy' | 'proxy' | 'none'
   pathPolicy?: 'worktree' | 'empty'

@@ -7,6 +7,9 @@ import type { LabDns } from './egress-dns.ts'
 import { compileLabPolicy, type LabPolicy, type LabResolver } from './egress-policy.ts'
 import { LinuxBwrapCage } from './linux-bwrap.ts'
 
+// ADR-0004: trusted offline fixtures only. The caller must own the synthetic
+// DNS and endpoint listeners for the entire run. Never target another proxy,
+// a real service or a credential-bearing client, even on loopback.
 interface Experiment {
   experimental: true
   policy: LabPolicy

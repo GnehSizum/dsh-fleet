@@ -104,6 +104,30 @@ it('requires opt-in and rejects invalid or incomplete configuration before spawn
   }
 })
 
+it('rejects non-lab policies, direct connections and external authorities before lookup', () => {
+  const check = compileLabPolicy(policy)
+  const lookup = vi.fn(resolve)
+  const authority = policy.host + ':' + policy.port
+  const url = 'http://' + authority + '/'
+  for (const host of ['api.openai.com', 'api.x.ai', 'daily-cloudcode-pa.googleapis.com', 'example.org',
+    'ok.lab.test.example.org', 'localhost', '127.0.0.1', '[::1]']) {
+    for (const field of [{ host }, { allow: [host] }, { deny: [host] }, { allow: ['*.' + host] }]) {
+      expect(() => compileLabPolicy({ ...policy, ...field })).toThrow('Invalid lab egress policy')
+    }
+    const external = host + ':' + policy.port
+    expect(check('http://' + external + '/', authority, lookup)).toBeUndefined()
+    expect(check(external, external, lookup, 'CONNECT')).toBeUndefined()
+  }
+  expect(check(url, authority, lookup, 'DIRECT' as 'GET')).toBeUndefined()
+  expect(lookup).not.toHaveBeenCalled()
+  for (const address of ['8.8.8.8', '2606:4700:4700::1111', '10.0.0.1', '127.0.0.2', '::ffff:127.0.0.1']) {
+    expect(() => compileLabPolicy({ ...policy, address } as LabPolicy)).toThrow('Invalid lab egress policy')
+    const answer: LabResolver = (_, type) => type === (address.includes(':') ? 'AAAA' : 'A') ? [address] : []
+    expect(check(url, authority, answer)).toBeUndefined()
+    expect(check(authority, authority, answer, 'CONNECT')).toBeUndefined()
+  }
+})
+
 it('defaults to deny, requires both tables, denies conflicts and pins every address even with local access', () => {
   const authority = policy.host + ':' + policy.port
   const url = 'http://' + authority + '/model'
@@ -556,7 +580,7 @@ it('requires a bounded, permitted and stable alias chain and rejects the whole m
   const check = compileLabPolicy({ ...policy, deny: ['denied.lab.test'] })
   const dial = (query: LabDns['query']) => check(authority, authority, { query }, 'CONNECT', AbortSignal.timeout(500))
   const terminal: LabDns['query'] = async (_, type) => ({ addresses: type === 'A' ? [policy.address] : [] })
-  for (const alias of ['denied.lab.test', 'outside.test', 'bad..lab.test', 'xn--fsq.lab.test', '例.lab.test', policy.host]) {
+  for (const alias of ['api.openai.com', 'denied.lab.test', 'outside.test', 'bad..lab.test', 'xn--fsq.lab.test', '例.lab.test', policy.host]) {
     const query = vi.fn(async () => ({ alias, addresses: [] }))
     expect(await dial(query)).toBeUndefined()
     expect(query).toHaveBeenCalledTimes(2)

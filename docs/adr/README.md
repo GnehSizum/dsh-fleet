@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | [0001](0001-durable-execution-plane.md) | Accepted | 使用 Durable Execution Plane 作为架构层名称 |
 | [0002](0002-hard-boundaries.md) | Accepted | 三条硬边界：单一执行主权、单一拆分责任方、厂商编排默认关闭 |
+| [0004](0004-sandbox-egress-compliance.md) | Accepted | 沙箱出口仅限本机隔离实验，禁止 AI 反代和凭据代注入 |
 
 ## 约定
 

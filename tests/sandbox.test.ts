@@ -1,9 +1,10 @@
+import { globSync, readFileSync } from 'node:fs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { cageArgs, hasAgyCage, spawnCagedAgy, worktreeGuard } from '../src/app/agy-cage.ts'
 import { bwrapPreflight, bwrapProfile, LinuxBwrapCage } from '../src/app/linux-bwrap.ts'
-import { agySandbox, planCliSandbox, planSandbox, sandboxLaunchSchema, type RuntimeSandboxAdapter } from '../src/app/sandbox.ts'
+import { agySandbox, cliProfile, planCliSandbox, planSandbox, sandboxLaunchSchema, type RuntimeSandboxAdapter } from '../src/app/sandbox.ts'
 import { sandboxStatus } from '../src/app/sandbox-status.ts'
 import { tempDir } from './support.ts'
 
@@ -98,13 +99,46 @@ it('maps native profiles to the exact sandbox flags including resume and auto-re
   expect(planCliSandbox('read-only', { runtime: 'grok' }).args).toEqual(['--sandbox', 'read-only'])
 })
 
+it('keeps lab modules out of production imports and re-exports, including the planner and plugin entry', () => {
+  const lab = /\/(?:linux-egress|egress-policy|egress-dns)\b/
+  const sources = globSync('src/**/*.{ts,tsx}').map(path => path.replaceAll('\\', '/'))
+  expect(sources).toEqual(expect.arrayContaining(['src/index.ts', 'src/app/sandbox.ts']))
+  for (const file of sources) {
+    if (!lab.test(file)) expect(readFileSync(file, 'utf8'), file).not.toMatch(lab)
+  }
+})
+
+it('rejects unsupported network and credential requirements on every production launch profile', () => {
+  const build = vi.fn(() => ['unexpected'])
+  for (const fsMode of ['workspace-write', 'read-only'] as const) {
+    const outer = {
+      probeCapabilities: () => bwrapProfile(fsMode === 'read-only' ? 'empty' : 'worktree'),
+      buildCageArgs: build,
+    }
+    for (const extra of [{ networkPolicy: 'restricted' }, { networkPolicy: 'offline' },
+      { credentialPolicy: 'proxy' }, { credentialPolicy: 'none' }] as const) {
+      for (const allowDegraded of [false, true]) {
+        const strict = { ...policy, fsMode, ...extra, allowDegraded }
+        expect(() => planSandbox(strict, { ...agySandbox, buildNativeSpawnSpec: build }, outer))
+          .toThrow('Sandbox capabilities unavailable')
+        for (const runtime of ['codex', 'grok'] as const) {
+          const cli = { runtime, probeNativeCapabilities: () => cliProfile(fsMode), buildNativeSpawnSpec: build }
+          expect(() => planSandbox(strict, cli)).toThrow('Sandbox capabilities unavailable')
+        }
+      }
+    }
+  }
+  expect(build).not.toHaveBeenCalled()
+})
+
 it('requires explicit network, credential and path matches even when tier relaxation is enabled', () => {
   const outer = { probeCapabilities: () => bwrapProfile('worktree'), buildCageArgs: () => ['caged'] }
   const requirements = {
     ...policy, networkPolicy: 'unrestricted', credentialPolicy: 'oauth-copy', pathPolicy: 'worktree',
   } as const
   expect(planSandbox(requirements, agySandbox, outer)).toMatchObject({
-    args: ['caged'], receipt: { enforcementLayer: 'outer-cage', degraded: false },
+    args: ['caged'], receipt: { enforcementLayer: 'outer-cage', degraded: false,
+      capabilities: { networkPolicy: 'unrestricted', credentialPolicy: 'oauth-copy' } },
   })
   for (const extra of [{ networkPolicy: 'restricted' }, { credentialPolicy: 'proxy' }, { pathPolicy: 'empty' }] as const) {
     for (const allowDegraded of [false, true]) {
@@ -181,19 +215,22 @@ it('reports disabled, tool-only and unavailable caged plans without leaking path
   try {
     const defaults = await sandboxStatus(settings, missing)
     expect(defaults.executors).toMatchObject({
-      codex: { available: false, capabilities: { fsMode: 'read-only', networkPolicy: 'unverified' } },
-      grok: { enforcementLayer: 'native', capabilities: { fsMode: 'workspace-write' } },
+      codex: { available: false, capabilities: { fsMode: 'read-only', networkPolicy: 'unverified', credentialPolicy: 'runtime-store' } },
+      grok: { enforcementLayer: 'native', capabilities: { fsMode: 'workspace-write', networkPolicy: 'unverified', credentialPolicy: 'runtime-store' } },
       agy: { available: false, reason: 'disabled' },
       ds: { tier: 'tool-policy', reason: 'session_controller_missing' },
     })
     const enabled = { ...settings, agyEnabled: true, sessionController: true }
     const tool = await sandboxStatus(enabled, missing)
-    expect(tool.executors.agy).toMatchObject({ tier: 'tool-policy', reason: 'not_found', degraded: false })
+    expect(tool.executors.agy).toMatchObject({
+      tier: 'tool-policy', reason: 'not_found', degraded: false,
+      capabilities: { networkPolicy: 'unverified', credentialPolicy: 'runtime-store' },
+    })
     expect(tool.executors.ds.available).toBe(true)
     const caged = await sandboxStatus({ ...enabled, agyCaged: true }, missing)
     expect(caged.executors.agy).toMatchObject({
       available: false, reason: 'bwrap_unavailable', enforcementLayer: 'outer-cage', degraded: false,
-      capabilities: bwrapProfile('worktree').capabilities,
+      capabilities: { ...bwrapProfile('worktree').capabilities, networkPolicy: 'unrestricted', credentialPolicy: 'oauth-copy' },
     })
     expect(JSON.stringify([defaults, tool, caged])).not.toContain('/private/')
   } finally {

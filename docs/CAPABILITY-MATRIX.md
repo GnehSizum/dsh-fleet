@@ -39,7 +39,9 @@
 | Agy bwrap 空笼审阅 | unrestricted | oauth-copy | empty | protected / private |
 | Agy bwrap 无凭据探针 | offline | none | empty | protected / private |
 
-`runtime-store` 表示认证由执行器或宿主管理，不承诺进程看不到秘密。`oauth-copy` 是进程可读的个人令牌副本，不保证短期有效。`unverified` 不满足限制性要求。`worktree` 不按 ownedPaths 逐文件授权。空笼没有项目挂载。域名过滤、凭据代理和独立执行证据见[后续路线](SANDBOX-PLAN.md)。
+`runtime-store` 表示认证由执行器或宿主管理，不承诺进程看不到秘密。`oauth-copy` 是进程可读的个人令牌副本，不保证短期有效。`unverified` 不满足限制性要求。`worktree` 不按 ownedPaths 逐文件授权。空笼没有项目挂载。
+
+**[S2 已收口](SANDBOX-PLAN.md)**。[Linux x64 出口实验](SANDBOX-S2-EGRESS.md)只验证受控 `.test` 名和独占回环假服务。按 [ADR-0004](adr/0004-sandbox-egress-compliance.md)，不发布 Auth Proxy 或公网出口代理，不转发或代注入 AI 凭据。保留 S1 的策略与回执枚举，正式工单和空笼审阅均不提供 `restricted`、`offline`、`proxy` 或 `none`。探针结果不能用于正式任务。
 
 ### 本机离线核查（2026-12-22）
 
@@ -57,7 +59,7 @@ Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-d
 
 **未验证范围** 包括 Codex 实际 exec、自动审查、续跑、额外可写根和个人配置。Grok 1.0.116 的顶层和 agent 帮助未列独立沙箱命令，inspect 说明为配置查看，wrap 说明为 PTY 剪贴板转发。Grok 的 Git 元数据、树外和只读写边界均未验证。两者继续声明 `gitMetadataPolicy=unverified`。
 
-**Agy 1.6.1** 的 CLI 与 ACP 帮助将 `--sandbox` 描述为终端限制。[终端沙箱文档](https://antigravity.google/docs/sandbox/?tab=cli) 描述 Linux 命名空间及 `enableTerminalSandbox`，不可用时开关可能无效。在断网空 HOME 下对 `agy acp --sandbox --disable-telemetry` 只发 initialize，协议 1 声明 oauth-personal、gemini-api-key、agent-platform。帮助及握手未见覆盖 ACP 文件工具的可验证 OS 隔离证明、短期令牌签发接口或通用模型代理配置。`agy help acp` 的 `--cloud_code_endpoint` 指向 CCPA API，不能确认兼容任意模型端点。Auth Proxy 接入受阻，需先确认受支持的认证、端点协议与凭据生命周期。[Headless 文档](https://antigravity.google/docs/cli/headless/) 规定失败时非零退出，JSON 可检查 status/error。本轮未登录、未发模型请求，未验证真实工具写入或认证响应。
+**Agy 1.6.1** 的 CLI 与 ACP 帮助将 `--sandbox` 描述为终端限制。[终端沙箱文档](https://antigravity.google/docs/sandbox/?tab=cli) 描述 Linux 命名空间及 `enableTerminalSandbox`，不可用时开关可能无效。在断网空 HOME 下对 `agy acp --sandbox --disable-telemetry` 只发 initialize，协议 1 声明 oauth-personal、gemini-api-key、agent-platform。帮助及握手未见覆盖 ACP 文件工具的可验证 OS 隔离证明、短期令牌签发接口或通用模型代理配置。`agy help acp` 的 `--cloud_code_endpoint` 指向 CCPA API，不能确认兼容任意模型端点。Agy 认证、端点协议与凭据生命周期仍缺证据，Auth Proxy 不进入生产。[Headless 文档](https://antigravity.google/docs/cli/headless/) 规定失败时非零退出，JSON 可检查 status/error。本轮未登录、未发模型请求，未验证真实工具写入或认证响应。
 
 **本机外笼** 使用 bubblewrap 0.9.0。`user.max_user_namespaces=2147483647`，`kernel.unprivileged_userns_clone=1`，`kernel.apparmor_restrict_unprivileged_userns=1`。本会话 `NoNewPrivs=1`、`Seccomp=2`，实际 `bwrap --unshare-all` 可运行。断网探针复用 LinuxBwrapCage 的 seccomp 过滤器，额外只读挂载 Python 运行库，创建 IPv4/IPv6 socket 成功，AF_UNIX 返回 EPERM。仅测创建，未连接外部地址。假 ACP 的真实 bwrap 工单测试另覆盖树内写入、只读指针和主仓不可见。
 
@@ -69,7 +71,7 @@ Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-d
 
 - Gate 0 仍由 `src/app/evidence.ts` 和 `src/team/verification.ts` 核对宿主检查、隔离等级和证据绑定。团队报告 `src/team/report.ts` 对 Agy 继续精确匹配 `agy/bwrap-worktree/runId`。不从新声明补发旧回执，也不据此批准。
 - 建议先独立保存可验证的执行证据，绑定工单、代次、runId、实际后端和检查结果，再与原门禁并行比对，覆盖缺失、过期、降级和冲突后另行评审迁移。旧记录不回填。
-- Egress Proxy、ARM64 的 ABI/系统调用过滤及运行库适配、macOS Seatbelt 实测另行推进。当前过滤器不能限制出口目的地。
+- 真实公网 DNS/HTTPS、Agy 出口协议、ARM64 和 macOS 均无 S2 验证。S3 执行证据与门禁迁移待实施。当前过滤器不能限制出口目的地。
 
 ## Gate 0（宿主检查）与 Gate 1（独立验收）
 

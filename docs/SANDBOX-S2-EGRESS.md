@@ -1,5 +1,7 @@
 # S2 · Linux x64 独立出口实验
 
+**S2 已收口，实验不发布。** [ADR-0004](adr/0004-sandbox-egress-compliance.md) 限定本机进程隔离和出口控制实验。只允许受控 `.test` 名和本机独占的回环合成端点。禁止指向真实 AI 服务、公网、宿主上的其他代理或跨主机转发。不得携带真实凭据、代注入认证、做 TLS MITM 或安装测试 CA。
+
 2026-12-22，基线 `4edc50e`。在[选型实验](SANDBOX-S2-SPIKE.md)的预连接 fd 和一次性回环中转上增加受控 DNS、资源上限和故障验证。标准 Node 客户端已在真实 bwrap 空笼和链接工作树内访问本地假 HTTP、HTTPS 服务。仅供离线实验，无部署开关，未接入 Agy、Codex、Grok、Verifier、规划器或 Gate 0。
 
 ## 接口与进程边界
@@ -40,7 +42,7 @@
 
 ## 如何复验
 
-在 /tmp 之外、有 Git 元数据且已安装锁定依赖的仓库运行 `pnpm exec vitest run tests/egress.test.ts tests/sandbox.test.ts`。出口文件的 43 项（含原 26 项）须全部执行。非 Linux x64 或缺 bwrap 时只运行四项策略测试，跳过不能作为验收。需用户命名空间、seccomp、双栈回环、S1 固定运行库、libatomic.so.1、libstdc++.so.6、libgcc_s.so.1、支持环境代理的 Node、Git 和 OpenSSL。未新增 npm 依赖。
+在 /tmp 之外、有 Git 元数据且已安装锁定依赖的仓库运行 `pnpm exec vitest run tests/egress.test.ts tests/sandbox.test.ts`。原出口实验记录为 43 项（含原 26 项）。收口新增一项离线策略测试，覆盖厂商域名、公网地址和非法方法，当前 44 项须全部执行。非 Linux x64 或缺 bwrap 时只运行五项策略测试，跳过不能作为验收。需用户命名空间、seccomp、双栈回环、S1 固定运行库、libatomic.so.1、libstdc++.so.6、libgcc_s.so.1、支持环境代理的 Node、Git 和 OpenSSL。未新增 npm 依赖。
 
 实测 Linux 7.0.0-44-generic x86_64、bwrap 0.9.0、Node 26.15.0、OpenSSL 3.0.13。外层断网 bwrap 使用空 HOME、独立 tmpfs /tmp 及 /mnt 下的测试副本。假服务在外层随机端口监听，工作负载再建独立命名空间。[测试](../tests/egress.test.ts)仅用合成记录、回环 UDP DNS 和临时自签证书。私钥留在测试进程内存，客户端显式传入测试证书或空 CA 列表，保持证书验证开启，不安装 CA。
 
@@ -58,9 +60,9 @@
 | 资源与并发 | 正文 65536 字节通过，多一字节及超大响应头返回 502，超大请求头断桥。第 33 次 fd 请求和流水线未额外拨号。四个并发客户端仅一个成功。隧道上下行分别超限、空闲及持续慢发首头均终止 |
 | 异常 | 取消后的解析结果不再拨号。另测活动请求杀死客户端、活动 CONNECT 杀死独立实验宿主，核对 /proc 后代 PID 消失和上游活动连接归零。仅覆盖本机进程故障，不含机器掉电和跨主机恢复 |
 
-## 生产接入前
+## 收口决定与未验证项
 
-1. 独立核验真实 Agy 的端点、代理协议、长连接、并发与失败语义。另行设计 HOME 和通道的 fd 分配。Auth Proxy 仍受认证、签发、刷新和撤销协议阻塞，未做凭据注入。
-2. 真实公网 DNS、HTTPS、共享 IP 和多租户未验证。生产需评审完整解析协议和地址分类、服务身份与隧道约束、同 UID 干扰和端口替换、跨工单资源预算及过载恢复。Linux ARM64、macOS 未验证。
-3. [规划器](../src/app/sandbox.ts)继续精确匹配。生产 Agy 外笼仍为 unrestricted / oauth-copy，预检仍为 offline / none，原生 CLI 网络仍为 unverified。实验不发布能力或回执。按工单核验执行证据并获明确授权后再评审 restricted，认证能力单独验收。
+1. 不部署 Auth Proxy 或公网出口代理。真实 Agy 的端点、认证、签发、刷新、撤销、长连接、并发与失败语义均缺证据。实验通道和生产 HOME 均使用 fd 5。
+2. 真实公网 DNS、HTTPS、共享 IP 和多租户未验证。尚未解决完整解析协议和地址分类、服务身份与隧道约束、同 UID 干扰和端口替换、跨工单资源预算及过载恢复。Linux ARM64、macOS 未验证。
+3. [规划器](../src/app/sandbox.ts)继续精确匹配。生产 Agy 外笼仍为 unrestricted / oauth-copy，预检仍为 offline / none，原生 CLI 网络仍为 unverified。实验不发布能力或回执。仅可按 ADR-0004 另案评审厂商明确支持的官方机制，完成条款与安全评审并取得显式授权后才能验证。
 4. 若可直连、禁用目标被命中、出现泄漏、残留或原隔离退化，立即 disconnect 并等待 done，停止调用实验入口。要求新能力的请求继续拒绝启动，禁止回落到共享网络或 OAuth 副本。无需修改生产配置。

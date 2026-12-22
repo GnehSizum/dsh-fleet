@@ -81,7 +81,7 @@ export function compileLabPolicy(input: LabPolicy) {
     if (method === 'CONNECT') {
       if (url !== authority) return
     } else {
-      if (!url.startsWith(origin + '/')) return
+      if (method !== 'GET' || !url.startsWith(origin + '/')) return
       path = url.slice(origin.length)
       if (!/^\/[a-zA-Z0-9_/-]*$/.test(path) || path.includes('//')) return
     }
