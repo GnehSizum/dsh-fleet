@@ -30,11 +30,16 @@ export function compileLabPolicy(input: LabPolicy) {
 
   // Check the wire form before any URL normalization. An explicit exception
   // pins one origin and one loopback address, even for wildcard allow rules.
-  return (url: string, requestHost: string | undefined, resolve: LabResolver) => {
-    if (!allowLocal || deny.some(matches) || !allow.some(matches) || requestHost !== authority ||
-        !url.startsWith(origin + '/')) return
-    const path = url.slice(origin.length)
-    if (!/^\/[a-zA-Z0-9_/-]*$/.test(path) || path.includes('//')) return
+  return (url: string, requestHost: string | undefined, resolve: LabResolver, method: 'GET' | 'CONNECT' = 'GET') => {
+    if (!allowLocal || deny.some(matches) || !allow.some(matches) || requestHost !== authority) return
+    let path = ''
+    if (method === 'CONNECT') {
+      if (url !== authority) return
+    } else {
+      if (!url.startsWith(origin + '/')) return
+      path = url.slice(origin.length)
+      if (!/^\/[a-zA-Z0-9_/-]*$/.test(path) || path.includes('//')) return
+    }
     const v4 = resolve(host, 'A')
     const v6 = resolve(host, 'AAAA')
     if (!Array.isArray(v4) || !Array.isArray(v6)) return

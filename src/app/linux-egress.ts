@@ -1,6 +1,6 @@
 import { closeSync, openSync } from 'node:fs'
 import { Agent, createServer, get, type IncomingMessage } from 'node:http'
-import type { Socket } from 'node:net'
+import { connect, type Socket } from 'node:net'
 import { signalProcessGroup } from '../executors/process.ts'
 import { compileLabPolicy, type LabPolicy, type LabResolver } from './egress-policy.ts'
 import { LinuxBwrapCage } from './linux-bwrap.ts'
@@ -26,13 +26,17 @@ function request(target: Target, signal: AbortSignal) {
   })
 }
 
+function validHeaders(req: IncomingMessage, relay: boolean) {
+  // Never forward even the permitted hop-by-hop headers.
+  return req.headersDistinct.host?.length === 1 && Object.entries(req.headersDistinct).every(([key, values]) =>
+    key === 'host' || ((key === 'connection' || (relay && key === 'proxy-connection')) &&
+      values?.length === 1 && /^(close|keep-alive)$/i.test(values[0])))
+}
+
 async function forward(req: IncomingMessage, check: ReturnType<typeof compileLabPolicy>,
-  resolve: LabResolver, signal: AbortSignal): Promise<{ status: number, body?: Buffer }> {
-  // Only an absolute GET with a single Host and optional keep-alive metadata.
-  // This also excludes client auth, cookies, request bodies and upgrade headers.
+  resolve: LabResolver, signal: AbortSignal, relay: boolean): Promise<{ status: number, body?: Buffer }> {
   const denied = { status: 403 }
-  if (req.method !== 'GET' || !req.url || req.headersDistinct.host?.length !== 1 ||
-      Object.keys(req.headersDistinct).some(k => k !== 'host' && k !== 'connection')) return denied
+  if (req.method !== 'GET' || !req.url || !validHeaders(req, relay)) return denied
   let url = req.url
   for (let hop = 0; hop <= 3; hop++) {
     const target = check(url, req.headers.host, resolve)
@@ -66,14 +70,55 @@ async function forward(req: IncomingMessage, check: ReturnType<typeof compileLab
 // Standalone fixture, deliberately absent from the production planner. The
 // worker gets neither a host network interface nor a filesystem socket path.
 export function startEgressExperiment(options: Experiment) {
+  return start(options, 'fd')
+}
+
+// Fixed bootstrap run by the pinned Node executable. No code interpolated
+// from the worktree or stdin. The worker never inherits the bridge descriptor.
+const relaySource = `
+  import { spawn } from 'node:child_process'
+  import { createServer, Socket } from 'node:net'
+  const bridge = new Socket({ fd: 5, readable: true, writable: true })
+  const fail = () => process.exit(1)
+  bridge.on('error', fail)
+  const server = createServer(client => {
+    server.close()
+    client.on('error', fail)
+    client.on('close', () => bridge.destroy())
+    bridge.on('close', () => client.end())
+    client.pipe(bridge).pipe(client)
+  })
+  server.on('error', fail)
+  server.listen(0, '127.0.0.2', () => {
+    const proxy = 'http://127.0.0.2:' + server.address().port
+    const worker = spawn('/node', ['--use-env-proxy', '--input-type=module', '-'], {
+      stdio: 'inherit', env: { HTTP_PROXY: proxy, HTTPS_PROXY: proxy },
+    })
+    worker.on('error', fail)
+    worker.on('exit', code => process.exit(code === 0 ? 0 : 1))
+  })
+`
+
+type ProxyMode = 'http' | 'connect'
+
+export function startProxyExperiment(options: Experiment & { mode: ProxyMode, worktree?: string }) {
+  const { mode, worktree } = options
+  if ((mode !== 'http' && mode !== 'connect') ||
+      (worktree !== undefined && (typeof worktree !== 'string' || !worktree))) throw Error('Invalid proxy experiment')
+  return start(options, mode, worktree)
+}
+
+function start(options: Experiment, mode: ProxyMode | 'fd', worktree?: string) {
   const { resolve, source, signal, timeoutMs } = options
   if (options.experimental !== true || typeof resolve !== 'function' || typeof source !== 'string' ||
       (signal !== undefined && !(signal instanceof AbortSignal)) ||
       !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw Error('Invalid experiment')
   const check = compileLabPolicy(options.policy)
   if (signal?.aborted) throw Error('Experiment cancelled')
+  const relay = mode !== 'fd'
+  const command = relay ? ['--disable-sigusr1', '--input-type=module', '-e', relaySource] : ['--input-type=module', '-']
   const cage = new LinuxBwrapCage({
-    binaryPath: '/node', command: ['--input-type=module', '-'], directories: [], emptyCwd: '/tmp', probe: true,
+    binaryPath: '/node', command, directories: [], emptyCwd: '/tmp', probe: true, worktree,
   })
   if (!cage.probeCapabilities()) throw Error('Experiment unavailable')
   const args = cage.buildCageArgs()
@@ -104,14 +149,15 @@ export function startEgressExperiment(options: Experiment) {
     if (child.exitCode === null && child.signalCode === null) signalProcessGroup(child, 'SIGKILL')
   }
 
-  // Feed one preconnected socket to the HTTP parser. No listen(), per-ticket
-  // port, temporary pathname or helper process. Reject concurrent pipelining.
+  // One stream per job. The host enforces the grant even if the relay is
+  // compromised. Never let a GET grant turn into a raw TCP tunnel.
   let busy = false
   const proxy = createServer({ maxHeaderSize: 8192 }, async (req, res) => {
     if (busy || reason) return stop('disconnected')
     busy = true
     try {
-      const reply = await forward(req, check, resolve, controller.signal)
+      if (relay) res.setHeader('Connection', 'close')
+      const reply = mode === 'connect' ? { status: 403 } : await forward(req, check, resolve, controller.signal, relay)
       if (!reason) res.writeHead(reply.status).end(reply.body)
     } catch {
       if (!reason) res.writeHead(502).end()
@@ -121,7 +167,25 @@ export function startEgressExperiment(options: Experiment) {
   })
   const disconnect = () => stop('disconnected')
   proxy.on('error', disconnect)
-  proxy.on('clientError', disconnect).on('connect', disconnect).on('upgrade', disconnect)
+  proxy.on('clientError', disconnect).on('upgrade', disconnect)
+  proxy.on('connect', (req, socket, head) => {
+    if (mode === 'fd' || busy || reason) return disconnect()
+    const refuse = (status: string) => socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    try {
+      const target = mode === 'connect' && !head.length && validHeaders(req, true) && req.url &&
+        check(req.url, req.headers.host, resolve, 'CONNECT')
+      if (!target || controller.signal.aborted) return refuse('403 Forbidden')
+      const peer = connect({ host: target.address, port: target.port, signal: controller.signal })
+      socket.once('close', () => peer.destroy())
+      peer.once('error', disconnect)
+      peer.once('connect', () => {
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        socket.pipe(peer).pipe(socket)
+      })
+    } catch {
+      refuse('502 Bad Gateway')
+    }
+  })
   proxy.on('checkContinue', disconnect).on('checkExpectation', disconnect)
   bridge.on('error', disconnect).on('close', () => {
     if (busy) disconnect()

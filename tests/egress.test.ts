@@ -1,12 +1,18 @@
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { createServer, type RequestListener } from 'node:http'
+import { createServer as createTLS } from 'node:https'
 import type { AddressInfo, Socket } from 'node:net'
+import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { compileLabPolicy, type LabPolicy, type LabResolver } from '../src/app/egress-policy.ts'
 import { hasLinuxBwrap } from '../src/app/linux-bwrap.ts'
-import { startEgressExperiment } from '../src/app/linux-egress.ts'
+import { startEgressExperiment, startProxyExperiment } from '../src/app/linux-egress.ts'
+import { git } from '../src/worktree/manager.ts'
+import { makeRepo, tempDir } from './support.ts'
 
 const policy: LabPolicy = {
   host: 'ok.lab.test', port: 18080, address: '127.0.0.1', allowLocal: true, allow: ['*.lab.test'], deny: [],
@@ -15,9 +21,14 @@ const resolve: LabResolver = (_, family) => family === 'A' ? [policy.address] : 
 const lab = it.runIf(hasLinuxBwrap())
 
 async function fixture(listener: RequestListener, address: LabPolicy['address'] = policy.address) {
-  const server = createServer(listener)
+  return listen(createServer(listener), address)
+}
+
+async function listen(server: ReturnType<typeof createServer>, address = '127.0.0.1') {
+  let connections = 0
   const sockets = new Set<Socket>()
   server.on('connection', socket => {
+    connections++
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
   })
@@ -25,7 +36,7 @@ async function fixture(listener: RequestListener, address: LabPolicy['address'] 
   await once(server, 'listening')
   const { port } = server.address() as AddressInfo
   return {
-    port, sockets,
+    port, sockets, get connections() { return connections },
     async [Symbol.asyncDispose]() {
       server.closeAllConnections()
       await server[Symbol.asyncDispose]()
@@ -74,6 +85,9 @@ lab('sends only a checked GET over the inherited channel and preserves Host', as
 
 it('requires opt-in and rejects invalid or incomplete configuration before spawning', () => {
   const options = { experimental: true, source: '', timeoutMs: 500, policy, resolve } as const
+  expect(() => startProxyExperiment({ ...options, mode: 'http', experimental: false as true })).toThrow(/experiment/)
+  expect(() => startProxyExperiment({ ...options, mode: 'auto' as 'connect' })).toThrow(/experiment/)
+  expect(() => startProxyExperiment({ ...options, mode: 'http', worktree: '' })).toThrow(/experiment/)
   expect(() => startEgressExperiment({ ...options, experimental: false as true })).toThrow(/experiment/)
   expect(() => startEgressExperiment({ ...options, signal: AbortSignal.abort() })).toThrow(/cancelled/)
   for (const invalid of [
@@ -264,3 +278,211 @@ lab('handles resolver failure without a fallback and reaps an unsuccessful worke
   expect(await failed.done).toBe('failed')
   expect(existsSync('/proc/' + failed.pid)).toBe(false)
 })
+
+type ProxyOptions = Parameters<typeof startProxyExperiment>[0]
+
+function proxy(port: number, script: string, options: Partial<ProxyOptions> = {}) {
+  const source = `
+    import assert from 'node:assert/strict'
+    import http from 'node:http'
+    import https from 'node:https'
+    import net from 'node:net'
+    import fs from 'node:fs'
+    const port = ${port}, host = 'ok.lab.test:' + port
+    const proxy = new URL(process.env.HTTP_PROXY)
+    assert.equal(process.env.HTTPS_PROXY, proxy.origin)
+    assert.equal(process.env.HOME, undefined)
+    assert.equal(proxy.hostname, '127.0.0.2')
+    if (fs.existsSync('/proc/self/fd/5')) assert.equal(fs.fstatSync(5).isSocket(), false)
+    function get(path, headers = {}, ca) {
+      return new Promise((resolve, reject) => {
+        const client = ca ? https : http
+        client.get((ca ? 'https://' : 'http://') + host + path, { headers, ca }, async res => {
+          let body = ''
+          for await (const chunk of res) body += chunk
+          resolve([res.statusCode, body])
+        }).on('error', reject)
+      })
+    }
+    const dial = options => new Promise((resolve, reject) => {
+      net.connect(options).once('connect', reject).once('error', err => resolve(err.code))
+    })
+    async function denied(request) {
+      const socket = net.connect(proxy.port, proxy.hostname)
+      socket.write(request)
+      let response = ''
+      for await (const chunk of socket) response += chunk
+      assert.ok(response.startsWith('HTTP/1.1 403 '))
+    }
+    ${script}
+  `
+  return startProxyExperiment({
+    experimental: true, mode: 'http', source, timeoutMs: 4000, policy: { ...policy, port }, resolve, ...options,
+  })
+}
+
+async function layout(kind: string) {
+  const dir = await tempDir('proxy')
+  const worktree = kind === 'worktree' ? join(dir, 'ticket') : undefined
+  if (worktree) await git(await makeRepo(dir), ['worktree', 'add', '--detach', worktree, 'HEAD'])
+  return { worktree, async [Symbol.asyncDispose]() { await rm(dir, { recursive: true, force: true }) } }
+}
+
+lab.each(['empty', 'worktree'])('uses native HTTP_PROXY in the %s cage with protected files and no fallback', async kind => {
+  await using tree = await layout(kind)
+  const { worktree } = tree
+  const pointer = worktree && readFileSync(join(worktree, '.git'), 'utf8')
+  const hits: string[] = []
+  await using target = await fixture((req, res) => {
+    hits.push(req.headers.host + req.url!)
+    if (req.url === '/go') res.writeHead(302, { location: '/final' })
+    res.end('ok')
+  })
+  const job = proxy(target.port, `
+    assert.equal(await dial({ path: '/tmp/socket' }), 'EPERM')
+    assert.equal(await dial({ host: '127.0.0.1', port }), 'ECONNREFUSED')
+    assert.throws(() => fs.writeFileSync('/outside', 'bad'))
+    assert.equal(fs.existsSync('/tmp/home'), false)
+    fs.writeFileSync('/tmp/private', 'ok')
+    assert.equal(process.cwd(), ${JSON.stringify(worktree ?? '/tmp')})
+    ${worktree ? `
+      assert.equal(fs.readFileSync('README.md', 'utf8'), 'Original\\n')
+      assert.equal(fs.existsSync(fs.readFileSync('.git', 'utf8').slice(8).trim()), false)
+      assert.throws(() => fs.writeFileSync('.git', 'bad'))
+      assert.throws(() => fs.unlinkSync('.git'))
+      fs.writeFileSync('result', 'ok')
+    ` : "assert.equal(fs.existsSync('.git'), false)"}
+    assert.deepEqual(await get('/go'), [200, 'ok'])
+    assert.equal(await dial({ host: proxy.hostname, port: proxy.port }), 'ECONNREFUSED')
+    assert.equal(await dial({ host: '127.0.0.1', port }), 'ECONNREFUSED')
+  `, { worktree })
+  expect(await job.done).toBe('completed')
+  expect(hits).toEqual(['/go', '/final'].map(path => policy.host + ':' + target.port + path))
+  if (worktree) {
+    expect(readFileSync(join(worktree, '.git'), 'utf8')).toBe(pointer)
+    expect(readFileSync(join(worktree, 'result'), 'utf8')).toBe('ok')
+  }
+  expect(existsSync('/proc/' + job.pid)).toBe(false)
+})
+
+// Generate an ephemeral self-signed fixture in memory. Only the public
+// certificate enters the cage. Never disable TLS verification.
+async function tlsFixture(listener: RequestListener) {
+  const pem = execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-days', '1', '-subj', '/CN=ok.lab.test', '-addext', 'subjectAltName=DNS:ok.lab.test',
+    '-keyout', '-', '-out', '-'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, stdio: ['ignore', 'pipe', 'ignore'] })
+  const cert = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)![0]
+  const server = createTLS({ key: pem, cert }, listener)
+  return { ...await listen(server), cert }
+}
+
+lab.each(['empty', 'worktree'])('uses native HTTPS_PROXY and verifies TLS through CONNECT in the %s cage', async kind => {
+  await using tree = await layout(kind)
+  const hits: string[] = []
+  await using target = await tlsFixture((req, res) => {
+    hits.push(req.headers.host + req.url!)
+    res.end('secure')
+  })
+  const job = proxy(target.port, `
+    assert.deepEqual(await get('/model', {}, ${JSON.stringify(target.cert)}), [200, 'secure'])
+    assert.equal(await dial({ host: '127.0.0.1', port }), 'ECONNREFUSED')
+  `, { worktree: tree.worktree, mode: 'connect' })
+  expect(await job.done).toBe('completed')
+  expect(hits).toEqual([policy.host + ':' + target.port + '/model'])
+  await vi.waitFor(() => expect(target.sockets.size).toBe(0))
+})
+
+lab('rejects unauthorized CONNECT before opening any upstream socket', async () => {
+  await using target = await fixture((_req, res) => res.end())
+  const pinned = { ...policy, port: target.port }
+  const host = policy.host + ':' + target.port
+  const cases: [string, string, Partial<ProxyOptions>][] = [
+    ['else.lab.test:' + target.port, '', {}],
+    ['127.0.0.1:' + target.port, '', {}],
+    ['[::1]:' + target.port, '', {}],
+    [policy.host + ':443', '', {}],
+    [host, 'Host: different.test', {}],
+    [host, 'Proxy-Authorization: synthetic', {}],
+    [host, 'Authorization: synthetic', {}],
+    [host, '', { mode: 'http' }],
+    [host, '', { policy: { ...pinned, deny: ['*.lab.test'] } }],
+    [host, '', { policy: { ...pinned, allow: [] } }],
+    [host, '', { policy: { ...pinned, allowLocal: undefined } }],
+    [host, '', { resolve: (_, family) => family === 'A' ? [policy.address] : ['fd00::1'] }],
+    [host, '', { resolve: (_, family) => family === 'A' ? [policy.address, '169.254.169.254'] : [] }],
+  ]
+  for (const [authority, extra, options] of cases) {
+    const headers = extra.startsWith('Host:') ? extra : 'Host: ' + authority + (extra ? '\r\n' + extra : '')
+    const request = 'CONNECT ' + authority + ' HTTP/1.1\r\n' + headers + '\r\n\r\n'
+    const job = proxy(target.port, `await denied(${JSON.stringify(request)})`, { mode: 'connect', ...options })
+    expect(await job.done, authority + ' ' + extra).toBe('completed')
+  }
+  expect(target.connections).toBe(0)
+})
+
+lab('rejects wrong Host, auth, mixed answers and cross-target redirects from the standard HTTP client', async () => {
+  const hits: string[] = []
+  await using target = await fixture((req, res) => {
+    hits.push(req.url!)
+    res.writeHead(302, { location: 'http://else.lab.test:' + target.port + '/bad' }).end()
+  })
+  // Node can reject a mismatched Host before sending it to the proxy.
+  const mismatch = proxy(target.port, `
+    await denied('GET http://' + host + '/bad HTTP/1.1\\r\\nHost: wrong.test\\r\\n\\r\\n')
+  `)
+  expect(await mismatch.done).toBe('completed')
+  for (const headers of [{ authorization: 'synthetic' }, { 'proxy-authorization': 'synthetic' }, {}]) {
+    const job = proxy(target.port, `assert.equal((await get('/cross', ${JSON.stringify(headers)}))[0], 403)`)
+    expect(await job.done).toBe('completed')
+  }
+  const job = proxy(target.port, `assert.equal((await get('/mixed'))[0], 403)`, {
+    resolve: (_, family) => family === 'A' ? ['10.0.0.1', policy.address] : [],
+  })
+  expect(await job.done).toBe('completed')
+  expect(hits).toEqual(['/cross'])
+})
+
+for (const kind of ['empty', 'worktree']) {
+  lab.each(['timeout', 'cancelled', 'disconnected', 'relay crash'] as const)(
+    'reaps ' + kind + ' relay, worker, detached grandchild and tunnel on %s', async outcome => {
+      await using tree = await layout(kind)
+      const ready = Promise.withResolvers<void>()
+      await using target = await tlsFixture((_req, res) => {
+        res.write('pending')
+        ready.resolve()
+      })
+      const controller = new AbortController()
+      const job = proxy(target.port, `
+        const { spawn } = await import('node:child_process')
+        const peer = spawn('/node', ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' })
+        assert.ok(peer.pid)
+        await get('/hang', {}, ${JSON.stringify(target.cert)})
+      `, {
+        worktree: tree.worktree, mode: 'connect', signal: controller.signal, timeoutMs: outcome === 'timeout' ? 1800 : 4000,
+      })
+      try {
+        expect(await Promise.race([ready.promise, job.done])).toBeUndefined()
+        expect(target.sockets.size).toBe(1)
+        const children = descendants(job.pid!)
+        const nodes = children.filter(pid => readFileSync('/proc/' + pid + '/cmdline', 'utf8').startsWith('/node\0'))
+        expect(nodes.length).toBeGreaterThanOrEqual(3)
+        if (outcome === 'cancelled') controller.abort()
+        if (outcome === 'disconnected') job.disconnect()
+        if (outcome === 'relay crash') {
+          const relay = nodes.find(pid => readFileSync('/proc/' + pid + '/cmdline', 'utf8').includes('--disable-sigusr1'))
+          expect(relay).toBeDefined()
+          process.kill(relay!, 'SIGKILL')
+          expect(['failed', 'disconnected']).toContain(await job.done)
+        } else {
+          expect(await job.done).toBe(outcome)
+        }
+        await vi.waitFor(() => {
+          expect(target.sockets.size).toBe(0)
+          for (const pid of [job.pid, ...children]) expect(existsSync('/proc/' + pid)).toBe(false)
+        })
+      } finally {
+        job.disconnect()
+        await job.done
+      }
+    })
+}
