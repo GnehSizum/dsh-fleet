@@ -40,7 +40,9 @@
 
 仅 Agy bwrap `implement` 写笼增加[只读测试工具链](OPERATOR.md#agy-实现票测试工具链)，包括 Bash、env、固定运行库、当前 Node 与同前缀 npm、可选 pnpm。保留私有 HOME 和临时区、只读 `.git` 指针、共享 IP 网络与 AF_UNIX 拒绝。不挂载主仓 Git 目录、宿主 HOME、SSH/Git 凭据、密钥环或外部项目依赖。工具裁决与 OAuth 副本生命周期不变，脚本可读取本次副本。空笼审阅和探针不增加工具。
 
-Linux x64 bwrap 0.9.0 下，临时 linked worktree 与 fake ACP 验证了 `run_command` 经模拟裁决后执行 `bash -c 'npm test'`、`node test.js` 输出及退出码上报。Gate 0 在独立只读笼执行相同命令，夹具结果与报告一致。真实模型和完整团队生产验收仍待主会话单独审批后按 [P1 清单](OPERATOR.md#agy-p1-真实验收清单)复验。
+Linux x64 bwrap 0.9.0 下，临时 linked worktree 与 fake ACP 验证了 `run_command` 经模拟裁决后执行 `bash -c 'npm test'`、`node test.js` 输出及退出码上报。Gate 0 在独立只读笼执行相同命令，夹具结果与报告一致。
+
+[Agy P1 真实验收](AGY-P1-ACCEPTANCE.md)已完成，覆盖真实 Fleet E2E、团队审批、生产验收和重启恢复。团队验收样本由 Agy 实现、DeepSeek 独立验收，Gate 0 和集成检查通过，`production.status = accepted`。该结果仅适用于原门禁，不能证明 S3 合成探针与真实执行隔离等价。按 [P1 清单](OPERATOR.md#agy-p1-真实验收清单)再次实测须单独授权。
 
 ### S1 分维度声明
 
@@ -85,7 +87,7 @@ Linux 7.0.0-44-generic x86_64。当前 Fleet 工作树的 `git rev-parse --git-d
 调度器按 runId 写入 [sandbox_launch v1](OPERATOR.md#沙箱启动回执)。`RunHandle.sandboxReceipt` 描述启动配置，健康检查描述可用性。两者都不能证明内核策略已生效。新事件在截取取证快照的最近 20 条审计前排除，不挤占原证据窗口，不改变 M5/M6 协议或哈希规则。
 
 - Gate 0 仍由 `src/app/evidence.ts` 和 `src/team/verification.ts` 核对宿主检查、隔离等级和证据绑定。团队报告 `src/team/report.ts` 对 Agy 继续精确匹配 `agy/bwrap-worktree/runId`。不从新声明补发旧回执，也不据此批准。
-- [S3-A 执行证据](OPERATOR.md#s3-a-执行证据)独立存储。[S3-B](OPERATOR.md#s3-b-离线影子复核) 仅显式离线比较，未切换门禁。正式网络出口仍无目的地限制证明。
+- [S3-A 独立合成探测](OPERATOR.md#s3-a-执行证据)和 [S3-B 离线影子比较](OPERATOR.md#s3-b-离线影子复核)已完成。[迁移准入评审](SANDBOX-PLAN.md#s3-收口与迁移准入评审)暂不批准生产迁移，未切换门禁。正式网络出口仍无目的地限制证明。
 
 ### S3-A 合成文件系统探测
 
@@ -106,8 +108,8 @@ Agy 合成探针用固定 /bin/sh 代替 /agy，保留共享网络与 seccomp，
 | 维度 | 可核对的证据 | 证据缺口 |
 | --- | --- | --- |
 | 合成文件系统 | 每个运行唯一的 S3-A v1，当前绑定、权限模式、策略摘要、配置指纹与独立指定的后端版本一致，全部文件项通过 | Grok、DS、非 Linux x64 均不支持。Agy 版本仅指 bwrap |
-| 实际启动与工作树 | 声明只用于否决矛盾，现有取证和团队树指纹用于核对快照 | 无真实 worker 生效配置、二进制或指定 checkout 的沙箱执行证明 |
-| Gate 0、审阅与团队 | 复用宿主验证、旧回执、模型身份、审批与集成约束 | 探针不证明命令执行、审阅进程隔离或生产验收 |
+| 实际启动与工作树 | 声明只用于否决矛盾，现有取证和团队树指纹用于核对快照 | 独立信号 `worker_launch`、`current_worktree` 为 unsupported，缺真实二进制版本、有效配置与工作树绑定证明 |
+| Gate 0、审阅与团队 | 复用宿主验证、旧回执、模型身份、审批与集成约束 | 独立信号 `host_commands`、`reviewer` 为 unsupported，探针不证明命令执行、审阅进程隔离或生产验收 |
 | 网络、凭据、嵌套 | 均为 unsupported | 合成存储、S2 回环实验和空笼均不能补证 |
 
 ## Gate 0（宿主检查）与 Gate 1（独立验收）
