@@ -157,6 +157,7 @@ const zh = {
   sessionFleet: '派工', sessionCount: '本会话工单 {total} 张，运行中 {running} 张', sessionScope: '当前会话 · {session}',
   dispatchTabDescription: '在右侧栏查看当前会话的工单与派工状态',
   openDispatch: '打开派工台',
+  sidebarMoreTickets: '更多工单请到派工台查看',
   allSessions: '查看全部会话', sessionEmpty: '本会话还没有派工',
   diffSummary: '查看 diff 摘要', commits: '已提交', staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪',
   pagination: '共 {total} 条 · 第 {page}/{pages} 页', previousPage: '上一页', nextPage: '下一页',
@@ -281,6 +282,7 @@ const en: Record<keyof typeof zh, string> = {
   sessionFleet: 'Fleet', sessionCount: '{total} session tickets, {running} running', sessionScope: 'Session · {session}',
   dispatchTabDescription: 'View this session’s tickets and dispatch status in the right sidebar',
   openDispatch: 'Open dispatch board',
+  sidebarMoreTickets: 'View more tickets in the dispatch board',
   allSessions: 'Show all sessions', sessionEmpty: 'No Fleet tickets in this session',
   diffSummary: 'View diff summary', commits: 'Committed', staged: 'Staged', unstaged: 'Unstaged', untracked: 'Untracked',
   pagination: '{total} tickets · Page {page}/{pages}', previousPage: 'Previous', nextPage: 'Next',
@@ -1966,7 +1968,7 @@ function SessionModelDefaults({ sessionId, t }: { sessionId: string; t: T }) {
 }
 
 function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openPanel: () => void; t: T }) {
-  const path = `${api}?${new URLSearchParams({ session: sessionId, limit: '50' })}`
+  const path = `${api}?${new URLSearchParams({ session: sessionId, limit: '20' })}`
   const { data, error, refresh } = usePolling<TicketList>(path, 0, 15_000)
   const status = error ? t('loadError') : data ? t('sessionCount', { total: data.total, running: data.running ?? 0 }) : t('loading')
   return <div className="fleet-sidebar-shell"><section className="fleet-sidebar-dispatch" aria-label={t('sessionFleet')}>
@@ -1994,6 +1996,7 @@ function SidebarDispatch({ sessionId, openPanel, t }: { sessionId: string; openP
         </button>
       </li>)}
     </ul>}
+    {data && data.tickets.length > 0 && <p className="fleet-sidebar-more">{t('sidebarMoreTickets')}</p>}
   </section></div>
 }
 
