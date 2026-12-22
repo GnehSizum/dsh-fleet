@@ -120,6 +120,8 @@ RUN_E2E_AGY=1 pnpm test tests/agy-restart-e2e.test.ts -t 'real bwrap Agy isolate
 
 ### S3-A 执行证据
 
+**当前状态（2026-12-22）：S3 保持“已评审、未批准迁移”，不接入生产。** 以下 S3-A/B 仅作为显式离线探测与影子复核能力；生产继续沿用原 Gate 0、Gate 1、Foreman 和团队 `production` 判定。
+
 显式离线测试在已装锁定依赖的源码树执行。第一条只用模拟结果，第二条额外要求 Linux x64、/usr/bin/bwrap、Git、可用用户命名空间与可信 PATH 下的原生 Codex 或支持的 npm Linux x64 布局。显式本机测试在依赖缺失时会失败，普通测试跳过三项本机用例。均不需要登录或模型。
 
 ```sh
