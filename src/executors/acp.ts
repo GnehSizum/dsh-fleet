@@ -15,7 +15,7 @@ export interface AcpTransport {
   identity?: ProcessIdentity
   input: Writable
   output: Readable
-  closed: Promise<{ code: number | null; stderr: string; error?: Error }>
+  closed: Promise<{ code: number | null; stderr: string; error?: Error; cleanupFailed?: boolean }>
   signal(signal: 'SIGTERM' | 'SIGKILL'): void
 }
 
@@ -104,14 +104,14 @@ export class AcpClient {
   private receive(frame: RpcResponse): void {
     const request = this.requests.get(frame.id)
     if (!request) return
-    this.requests.delete(frame.id)
     if (frame.error) {
       const { code, message, data } = frame.error
       const details = `${typeof code === 'number' && code >= 100 && code <= 599 ? `HTTP ${code}\n` : ''}${JSON.stringify(data) ?? ''}`
-      request.reject(new AcpError(message ?? 'Antigravity ACP request failed', details, frame.error))
+      request.reject(new AcpError(typeof message === 'string' ? message : 'Antigravity ACP request failed', details, frame.error))
     } else {
       request.resolve(frame.result)
     }
+    this.requests.delete(frame.id)
   }
 
   private fail(error: Error): void {

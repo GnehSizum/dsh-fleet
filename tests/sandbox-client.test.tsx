@@ -128,12 +128,14 @@ it('explains auto selection, unknown login and explicit weak isolation in both l
         agy: { ...defaults.executors.agy, ...change } } }, false, dict).toggle(true)
     }
     const auto = show({ activation: 'auto', enabled: true, reason: 'auth_probe_unavailable' })
-    for (const label of [dict.sandboxAuto, dict.sandboxDefaultCage, dict.sandboxAuthUnknown, 'auth_probe_unavailable']) {
+    for (const label of [dict.sandboxAuto, dict.sandboxDefaultCage, dict.sandboxCageRisk, dict.sandboxAuthUnknown, 'auth_probe_unavailable']) {
       expect(auto).toContain(label)
     }
     expect(show({})).toContain(dict.sandboxExplicitOff)
     expect(show({ activation: 'auto', reason: 'missing_runtime_dependency' })).toContain(dict.sandboxDependency)
     const weak = show({ isolation: 'tool-policy', activation: 'auto', reason: 'unconfigured', defaultIsolation: false })
+    expect(weak).not.toContain(dict.sandboxCageRisk)
+    expect(show({ activation: 'explicit', enabled: true, defaultIsolation: false })).toContain(dict.sandboxCageRisk)
     for (const label of [dict.sandboxWeak, dict.sandboxUnconfigured, dict.sandboxAutoOff]) expect(weak).toContain(label)
   }
 })

@@ -9,6 +9,9 @@ export function redact(text: string): string {
     .replace(/\bBearer\s+(?:\[REDACTED\]|[^\s"',;]+)/gi, 'Bearer ' + mask)
     .replace(/(\bAuthorization["']?\s*[:=]\s*)(?:\[REDACTED\]|[^\r\n]+)/gi, '$1' + mask)
     .replace(/((?:\b|_)(?:api[_-]?key|token|password|passwd|secret)["']?\s*[:=]\s*)(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi, '$1' + mask)
+    .replace(/\b(?:ya29\.[\w.-]+|1\/\/[\w.-]+)\b/g, mask)
+    .replace(/\b[\w.+-]{1,128}@[\w.-]+\.[a-z]{2,}\b/gi, mask)
+    .replace(/\/(?:tmp\/fleet-agy-home-[\w-]+|(?:[^\s/"']+\/){0,16}\.gemini\/antigravity-cli)(?:\/[^\s"',;]*)?/g, mask)
 }
 
 // Redact values before encoding so quotes, newlines and JSON structure remain intact.

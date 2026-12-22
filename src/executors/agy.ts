@@ -5,20 +5,22 @@ import { classify, policyAuditDetail, type ToolCall } from '../permissions/polic
 import { describeInvalidReport, parseFinalReport, parseReport } from '../reports/parse.ts'
 import { reportSchema } from '../reports/schema.ts'
 import type { TicketStore } from '../store/db.ts'
-import { AcpClient, AcpError, spawnAcp, type AcpTransport } from './acp.ts'
+import { AcpClient, AcpError, type AcpTransport } from './acp.ts'
 import { failure, type AgentAdapter, type RunHandle, type RunResult, type StartSpec } from './adapter.ts'
 import { executorFailure, failureFromStop, resumeUnavailable } from './errors.ts'
 import type { GuardProbe } from './guard.ts'
 import { probeProcess, ProcessStop } from './process.ts'
 
-const initialized = z.object({ agentInfo: z.object({ name: z.literal('Antigravity ACP Server') }) })
+const initialized = z.object({ protocolVersion: z.literal(1), agentInfo: z.object({ name: z.literal('Antigravity ACP Server') }) })
+const modelId = z.string().max(160).regex(/^(?:(?:google|models)\/)?[\w.:-]+$/).refine(id => redact(id) === id)
 const session = z.object({
-  sessionId: z.string().min(1),
-  models: z.object({ currentModelId: z.string().min(1).nullish() }).nullish(),
+  sessionId: z.string().regex(/^[\w.:-]{1,256}$/).refine(id => redact(id) === id),
+  models: z.object({ currentModelId: modelId.nullish() }).nullish(),
 })
 const promptResult = z.object({ stopReason: z.string(), usage: reportSchema.shape.usage })
 const toolCallSchema = z.object({
-  toolCallId: z.string(), name: z.string().optional(), kind: z.string().optional(), status: z.string().optional(),
+  toolCallId: z.string(), name: z.string().regex(/^[\w.-]{1,128}$/).refine(id => redact(id) === id).optional(),
+  kind: z.string().optional(), status: z.string().regex(/^[a-z_]{1,32}$/).optional(),
   args: z.record(z.string(), z.unknown()).optional(),
   locations: z.array(z.object({ path: z.string() })).optional(),
 })
@@ -29,6 +31,15 @@ const permissionParams = z.object({
 })
 const graceMs = 5_000
 
+// Raw ACP messages, stderr and filesystem errors are classification inputs only.
+function acpFailure(error: unknown) {
+  const details = error instanceof AcpError ? error.details : (error as NodeJS.ErrnoException)?.code
+  const message = error instanceof Error ? error.message : ''
+  const status = /\bHTTP (5\d\d)\b/.exec(message)?.[1]
+  return executorFailure('agy_error', status ? `HTTP ${status}: unavailable` : 'Antigravity ACP 执行失败',
+    [message, details].join('\n'))
+}
+
 function resumeError(error: unknown) {
   const rpc = error instanceof AcpError ? error.rpc : undefined
   const data = rpc?.data as { code?: unknown; reason?: unknown; type?: unknown } | undefined
@@ -36,8 +47,7 @@ function resumeError(error: unknown) {
   const evidence = [message, data, data?.code, data?.reason, data?.type]
     .filter((value): value is string => typeof value === 'string')
     .map(value => value.replace(/[_-]/g, ' ').trim())
-  const details = error instanceof AcpError ? error.details : (error as NodeJS.ErrnoException)?.code
-  const { category } = executorFailure('agy_error', message, details).error
+  const { category } = acpFailure(error).error
   if (rpc?.code === 401 || rpc?.code === 403 ||
       evidence.some(v => /\b(permission denied|access denied|forbidden|unauthorized|auth required)\b/i.test(v))) return 'permission'
   if (category === 'provider') return 'provider'
@@ -76,7 +86,7 @@ export class AgyAdapter implements AgentAdapter {
 
   constructor(
     private readonly store: Pick<TicketStore, 'appendAudit'> & Partial<Pick<TicketStore, 'getTicket'>>,
-    private readonly transport: (cwd: string) => AcpTransport = spawnAcp,
+    private readonly transport: (cwd: string) => AcpTransport,
     private readonly judge?: ToolJudge,
     private readonly guard?: GuardProbe,
   ) {}
@@ -92,25 +102,29 @@ export class AgyAdapter implements AgentAdapter {
   private async run(spec: StartSpec, resumeId?: string): Promise<RunHandle> {
     const { cwd, ticketId, signal, timeoutMs } = spec
     const { judge, store } = this
+    // Stop evidence belongs to the caller and can contain untrusted stderr.
     const abortReason = () => signal.reason instanceof ProcessStop
-      ? signal.reason : new ProcessStop('cancelled', 'Cancelled')
-    if (signal.aborted) {
-      const { code, message } = abortReason()
-      return { externalId: '', done: Promise.resolve(failureFromStop(new ProcessStop(code, message))), cancel: async () => {} }
+      ? new ProcessStop(signal.reason.code, signal.reason.message) : new ProcessStop('cancelled', 'Cancelled')
+    function rejected(result: RunResult): RunHandle {
+      return { externalId: '', done: Promise.resolve(result), async cancel() {} }
     }
-    const capability = await this.guard?.ensure()
-    if (capability && !capability.ok) {
-      return { externalId: '',
-        done: Promise.resolve(failure('nested_guard_unavailable', capability.message, 'config')),
-        async cancel() {} }
+    if (signal.aborted) return rejected(failureFromStop(abortReason()))
+    if (spec.mode !== 'implement' || spec.sandbox !== 'workspace-write') {
+      return rejected(failure('unsupported_kind', 'Agy 仅允许可写实现工单', 'config'))
     }
-    if (signal.aborted) {
-      const { code, message } = abortReason()
-      return { externalId: '', done: Promise.resolve(failureFromStop(new ProcessStop(code, message))), cancel: async () => {} }
-    }
+    const guardFailure = () => rejected(failure('nested_guard_unavailable', '无法确认 Antigravity ACP 工具边界，拒绝派工', 'config'))
+    let capability
+    try { capability = await this.guard?.ensure() } catch { return guardFailure() }
+    if (signal.aborted) return rejected(failureFromStop(abortReason()))
+    if (capability && !capability.ok) return guardFailure()
 
     const runId = store.getTicket?.(ticketId)?.currentRunId
-    const transport = this.transport(cwd)
+    let transport: AcpTransport
+    try {
+      transport = this.transport(cwd)
+    } catch {
+      return rejected(failure('agy_error', 'Agy 启动失败，请检查运行依赖和个人 OAuth 登录状态', 'config'))
+    }
     const initializedAcp = Promise.withResolvers<boolean>()
     const sandboxReceipt = transport.sandboxReceipt && {
       ...transport.sandboxReceipt, ...(capability?.version && { version: capability.version }),
@@ -129,7 +143,11 @@ export class AgyAdapter implements AgentAdapter {
 
     const decide = (toolCall: ToolCall, action: string) => {
       const result = classify(toolCall, { cwd })
-      this.store.appendAudit(ticketId, 'policy', action, policyAuditDetail(toolCall.name ?? toolCall.toolCallId, result))
+      if (result.rule === 'write_outside_worktree') {
+        result.reason = 'Write outside worktree or /tmp'
+        delete result.path
+      }
+      this.store.appendAudit(ticketId, 'policy', action, policyAuditDetail(toolCall.name ?? 'unknown', result))
       return result
     }
 
@@ -140,14 +158,15 @@ export class AgyAdapter implements AgentAdapter {
           return
         }
         const params = permissionParams.safeParse(frame.params)
-        if (!params.success || !externalId || params.data.sessionId !== externalId || stopped) {
+        if (!params.success || !externalId || params.data.sessionId !== externalId || stopped ||
+            new Set(params.data.options.map(option => option.optionId)).size !== params.data.options.length) {
           client.respond(frame.id, { result: { outcome: { outcome: 'cancelled' } } })
           return
         }
         return respondPermission(frame.id, params.data)
       }
 
-      if (frame.method !== 'session/update' || !externalId) return
+      if (frame.method !== 'session/update' || !externalId || stopped) return
       const params = updateParams.safeParse(frame.params)
       if (!params.success || (params.data.sessionId !== undefined && params.data.sessionId !== externalId)) return
       const { update } = params.data
@@ -177,7 +196,10 @@ export class AgyAdapter implements AgentAdapter {
         }
         case 'tool_call': {
           const parsed = toolCallSchema.safeParse(update)
-          if (!parsed.success) break
+          if (!parsed.success) {
+            stop(failure('policy_violation', 'Invalid ACP tool notification', 'task'))
+            break
+          }
           const { status, ...toolCall } = parsed.data
           const { rule, reason } = decide(toolCall, 'tool_call')
           // Commands are rejected through request_permission, even when a notification arrives first.
@@ -201,7 +223,7 @@ export class AgyAdapter implements AgentAdapter {
       let { decision, reason } = policy
       if (decision === 'review') {
         const request = {
-          ticketId, tool: toolCall.name ?? toolCall.toolCallId, command: policy.command, path: policy.path,
+          ticketId, tool: toolCall.name ?? 'unknown', command: policy.command, path: policy.path,
           cwd: policy.commandCwd ?? cwd, signal: permissionLifetime.signal,
         }
         const audit = store.appendAudit.bind(store)
@@ -237,10 +259,7 @@ export class AgyAdapter implements AgentAdapter {
       escalate()
     }
 
-    const onAbort = () => {
-      const { code, message } = abortReason()
-      stop(failureFromStop(new ProcessStop(code, message)))
-    }
+    const onAbort = () => stop(failureFromStop(abortReason()))
     signal.addEventListener('abort', onAbort, { once: true })
     const timeout = setTimeout(() => stop(failureFromStop(new ProcessStop('timeout', `Timed out after ${timeoutMs} ms`))), timeoutMs)
     if (signal.aborted) onAbort()
@@ -248,9 +267,9 @@ export class AgyAdapter implements AgentAdapter {
     const prompt = async (): Promise<RunResult> => {
       if (stopped) return stopped
       initialized.parse(await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} }))
+      if (stopped) return stopped
       initializedAcp.resolve(true)
       if (transport.isolation && runId) store.appendAudit(ticketId, 'agy', transport.isolation, runId)
-      if (stopped) return stopped
       const params = { cwd, mcpServers: [] }
       let opened: Partial<z.output<typeof session>>
       if (resumeId) {
@@ -259,11 +278,15 @@ export class AgyAdapter implements AgentAdapter {
           opened = session.parse(await client.request('session/load', resumeParams))
         } catch (loadError) {
           if (stopped) return stopped
+          const load = resumeError(loadError)
+          if (load === 'permission' || load === 'provider') {
+            store.appendAudit(ticketId, 'agy', 'resume_failed', JSON.stringify({ load, resume: 'skipped' }))
+            return failure('agy_resume_failed', 'Antigravity 续跑失败，已保留原会话。请检查登录状态及权限后重试', 'task')
+          }
           try {
             opened = session.partial().parse(await client.request('session/resume', resumeParams))
           } catch (error) {
             if (stopped) return stopped
-            const load = resumeError(loadError)
             const resume = resumeError(error)
             store.appendAudit(ticketId, 'agy', 'resume_failed', JSON.stringify({ load, resume }))
             const causes = [load, resume]
@@ -293,9 +316,13 @@ export class AgyAdapter implements AgentAdapter {
         try {
           await client.request('session/set_model', { sessionId: externalId, modelId: spec.model })
           model = spec.model
-        } catch {
+        } catch (error) {
           if (!stopped) {
-            this.store.appendAudit(ticketId, 'agy', 'set_model_failed', JSON.stringify({ modelId: spec.model }))
+            const result = acpFailure(error)
+            // Only an unsupported method or invalid model parameter permits the session default.
+            if (result.error.category || !(error instanceof AcpError) || resumeError(error) === 'permission' ||
+                ![-32601, -32602].includes(error.rpc?.code ?? 0)) return result
+            this.store.appendAudit(ticketId, 'agy', 'set_model_failed', JSON.stringify({ modelId: modelId.safeParse(spec.model).data ?? 'unknown' }))
             spec.onEvent({ type: 'model_fallback', model: model ?? null })
           }
         }
@@ -305,11 +332,12 @@ export class AgyAdapter implements AgentAdapter {
         sessionId: externalId, prompt: [{ type: 'text', text: spec.prompt }],
       }))
       // Preserve explicit model drift for the scheduler's approved-model check.
+      if (usage?.model) modelId.parse(usage.model)
       const reportedModel = transport.isolation ? usage?.model || model : model
       const tokens = usage && { ...usage, ...(reportedModel && { model: reportedModel }) }
       if (tokens) spec.onEvent({ type: 'usage', ...tokens })
       if (stopReason === 'cancelled') return failure('cancelled', 'Antigravity ACP cancelled the turn', 'cancelled')
-      if (stopReason !== 'end_turn') return failure('agy_stop', `Antigravity ACP stopped: ${stopReason}`, 'task')
+      if (stopReason !== 'end_turn') return failure('agy_stop', 'Antigravity ACP 未正常完成', 'task')
       const report = parseFinalReport(finalText)
       if (!report) return failure('invalid_report', `Invalid Antigravity report: ${describeInvalidReport(finalText)}`, 'task')
       return { ok: true, finalText, report, usage: tokens }
@@ -317,14 +345,12 @@ export class AgyAdapter implements AgentAdapter {
 
     const done = async (): Promise<RunResult> => {
       let result: RunResult
-      let closed: { code: number | null; stderr: string; error?: Error } | undefined
+      let closed: Awaited<AcpTransport['closed']>
       try {
         if (transport.identity) spec.onEvent({ type: 'spawned', ...transport.identity })
         result = await prompt()
       } catch (error) {
-        const cause = error as NodeJS.ErrnoException
-        result = executorFailure('agy_error', error instanceof Error ? error.message : String(error),
-          error instanceof AcpError ? error.details : cause?.code)
+        result = acpFailure(error)
       } finally {
         permissionLifetime.abort()
         initializedAcp.resolve(false)
@@ -336,8 +362,12 @@ export class AgyAdapter implements AgentAdapter {
         clearTimeout(killTimer)
         signal.removeEventListener('abort', onAbort)
       }
-      if (stopped && !stopped.error.evidence && closed?.stderr.trim()) {
-        stopped.error.evidence = redact(closed.stderr).trim().slice(-1_000)
+      if (closed.cleanupFailed) {
+        store.appendAudit(ticketId, 'agy', 'cleanup_failed', 'Agy 临时 HOME 清理失败')
+        if (!stopped) return failure('agy_error', 'Agy 临时 HOME 清理失败，请人工检查', 'task')
+      }
+      if (!stopped && (result.ok || result.error.code === resumeUnavailable) && (closed.error || closed.code !== 0)) {
+        return failure('agy_error', 'Antigravity ACP 异常退出', 'task')
       }
       if (stopped?.error.category === 'timeout') stopped.error.processStopped = true
       return stopped ?? result

@@ -1,11 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { rm } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { expect, it, vi } from 'vitest'
+import { hasLinuxBwrap } from '../src/app/linux-bwrap.ts'
 import { fleetRoute } from '../src/app/http.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { attachTools } from '../src/app/tools.ts'
@@ -104,38 +105,57 @@ it('returns safe 500 responses with the decoded ticket ID when available', async
   expect(await call(healthPath)).toEqual({ status: 500, payload: { ...payload, ticketId: null } })
 })
 
-it('reports the same sanitized Agy rejection on both read-only endpoints and refuses dispatch', async () => {
-  const { fleet, call } = fixture()
-  const stateDir = await tempDir('agy-api')
-  let stop: (() => Promise<void>) | undefined
-  const ctx = {
-    agents: { list: () => [] }, on() {},
-    effect: (setup: () => () => Promise<void>) => { stop = setup() },
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  } as unknown as Context
-  vi.stubEnv('HOME', stateDir)
-  vi.stubEnv('PATH', stateDir)
-  try {
-    const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { isolation: 'tool-policy' } }))
-    runtime.mount()
-    fleet.sandboxPolicy.mockImplementation(runtime.sandboxPolicy.bind(runtime))
-    fleet.health.mockImplementation(runtime.health.bind(runtime))
-    for (const path of [healthPath, '/fleet/api/sandbox-policy']) {
-      const { status, payload } = await call(path)
-      expect(status).toBe(200)
-      expect(payload.executors.agy).toMatchObject({ activation: 'auto', enabled: false, isolation: 'tool-policy',
-        available: false, reason: 'unconfigured' })
-      expect(JSON.stringify(payload)).not.toContain(stateDir)
+it.each(['unconfigured', 'disabled', 'missing', ...(hasLinuxBwrap() ? ['auto'] : [])])(
+  'reports consistent Agy status on both read-only endpoints for %s', async mode => {
+    const { fleet, call } = fixture()
+    const stateDir = await tempDir('agy-api')
+    let stop: (() => Promise<void>) | undefined
+    const ctx = {
+      agents: { list: () => [] }, on() {},
+      effect: (setup: () => () => Promise<void>) => { stop = setup() },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as Context
+    vi.stubEnv('HOME', stateDir)
+    vi.stubEnv('PATH', stateDir)
+    try {
+      if (mode === 'auto') {
+        await mkdir(join(stateDir, '.local/bin'), { recursive: true })
+        await writeFile(join(stateDir, '.local/bin/agy'), 'fixture', { mode: 0o700 })
+      }
+      const agy = mode === 'unconfigured' ? { isolation: 'tool-policy' as const }
+        : mode === 'auto' ? {} : { enabled: mode === 'missing' }
+      const runtime = new FleetRuntime(ctx, Config({ stateDir, agy }))
+      runtime.mount()
+      fleet.sandboxPolicy.mockImplementation(runtime.sandboxPolicy.bind(runtime))
+      fleet.health.mockImplementation(runtime.health.bind(runtime))
+      const health = (await call(healthPath)).payload.executors.agy
+      for (const path of [healthPath, '/fleet/api/sandbox-policy']) {
+        const { status, payload } = await call(path)
+        expect(status).toBe(200)
+        expect(payload.executors.agy).toMatchObject(health)
+        expect(health.available).toBe(false)
+        if (mode === 'unconfigured') expect(health).toMatchObject({ activation: 'auto', enabled: false,
+          isolation: 'tool-policy', reason: 'unconfigured' })
+        if (mode === 'disabled') expect(health).toMatchObject({ enabled: false, reason: 'disabled' })
+        if (mode === 'missing') expect(health).toMatchObject({ enabled: false, isolation: 'bwrap', activation: 'explicit' })
+        if (mode === 'auto') {
+          expect(health).toMatchObject({ activation: 'auto', isolation: 'bwrap', defaultIsolation: true })
+          if (health.enabled) expect(health.reason).toBe('auth_probe_unavailable')
+          if (path !== healthPath) expect(payload.executors.agy.capabilities).toMatchObject({
+            networkPolicy: 'unrestricted', credentialPolicy: 'oauth-copy',
+          })
+        }
+        expect(JSON.stringify(payload)).not.toContain(stateDir)
+      }
+      if (!health.enabled) expect(runtime.delegate({ kind: 'agy', repo: stateDir, brief: 'test' }, new AbortController().signal, 'root'))
+        .toMatchObject({ code: 'agy_disabled' })
+      expect(runtime.status().total).toBe(0)
+    } finally {
+      vi.unstubAllEnvs()
+      await stop?.()
+      await rm(stateDir, { recursive: true, force: true })
     }
-    expect(runtime.delegate({ kind: 'agy', repo: stateDir, brief: 'test' }, new AbortController().signal, 'root'))
-      .toMatchObject({ code: 'agy_disabled' })
-    expect(runtime.status().total).toBe(0)
-  } finally {
-    vi.unstubAllEnvs()
-    await stop?.()
-    await rm(stateDir, { recursive: true, force: true })
-  }
-})
+  })
 
 it('exposes sandbox defaults and an optional run-bound declaration only to same-origin readers', async () => {
   const { fleet, call } = fixture()

@@ -1,25 +1,50 @@
-import { closeSync, constants, fstatSync, openSync, realpathSync } from 'node:fs'
+import { accessSync, closeSync, constants, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { AcpTransport } from '../executors/acp.ts'
 import { AgyCapabilityGuard, probeAgyGuard } from '../executors/guard.ts'
 import { processIdentity, signalProcessGroup } from '../executors/process.ts'
-import { cageEnv, privateHome, type TokenProvider } from './agy-oauth.ts'
-import { hasLinuxBwrap, LinuxBwrapCage } from './linux-bwrap.ts'
+import { cageEnv, privateHome, secretTool, type TokenProvider } from './agy-oauth.ts'
+import { cageRuntime, hasLinuxBwrap, LinuxBwrapCage } from './linux-bwrap.ts'
 import { agySandbox, planSandbox } from './sandbox.ts'
 
 export const hasAgyCage = hasLinuxBwrap
 export const cageCwd = '/tmp/review'
 
+export function executable(path: string) {
+  try {
+    accessSync(path, constants.X_OK)
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+export function hasCageRuntime(requireLookup = true) {
+  try {
+    if ((requireLookup && !executable(secretTool)) || !executable('/bin/sh')) return false
+    for (const path of cageRuntime) {
+      accessSync(path, constants.R_OK)
+      if (!statSync(path).isFile()) return false
+    }
+    accessSync('/tmp', constants.W_OK | constants.X_OK)
+    return true
+  } catch { return false }
+}
+
 // Pin both files through spawn. Never mount the containing directories, settings or keyring.
 export function openPrivateFile(path: string, binary = false) {
   if (realpathSync(path) !== path) throw new Error('unsafe path')
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  const stat = fstatSync(fd)
-  if (stat.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1 && stat.size > 0 &&
-      (binary ? (stat.mode & 0o122) === 0o100 : (stat.mode & 0o477) === 0o400)) return fd
-  closeSync(fd)
-  throw new Error('unsafe file')
+  try {
+    const stat = fstatSync(fd)
+    if (stat.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1 && stat.size > 0 &&
+        (binary ? (stat.mode & 0o122) === 0o100 : (stat.mode & 0o477) === 0o400)) return fd
+    throw new Error('unsafe file')
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
 }
 
 export function agyCage(worktree?: string, probe?: string[]) {
@@ -69,19 +94,23 @@ function spawnCage(cwd?: string, probe?: string[], provider?: TokenProvider): Ac
   const binary = openPrivateFile(join(homedir(), '.local/bin/agy'), true)
   let auth: ReturnType<typeof privateHome> | undefined
   try {
+    // The capability guard can be cached across changes to host dependencies.
+    if (!probe && !hasCageRuntime(!provider)) throw Error('Agy 外笼运行依赖不可用')
     auth = probe ? undefined : privateHome(provider)
     let error: Error | undefined
     const onError = (cause: Error) => { error = cause }
     const child = cage.spawn(args, binary, auth?.fd, { ...(cwd && { PATH: '/bin' }), ...cageEnv }, onError)
     let stderr = ''
-    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-65536) })
+    child.stdin?.on('error', onError)
+    child.stdout?.on('error', onError)
+    child.stderr?.on('error', onError).setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-65536) })
     const identity = cwd ? processIdentity(child.pid) : undefined
     child.once('exit', () => signalProcessGroup(child, 'SIGKILL'))
     child.once('error', onError)
     const closed = new Promise<Awaited<AcpTransport['closed']>>(resolve => {
       child.once('close', code => {
-        if (auth && !auth.cleanup()) error = Error('Agy 临时 HOME 清理失败')
-        resolve({ code, stderr, error })
+        const cleanupFailed = auth && !auth.cleanup()
+        resolve({ code, stderr, error: cleanupFailed ? Error('Agy 临时 HOME 清理失败') : error, cleanupFailed })
       })
     })
     return { sandboxReceipt: receipt, isolation: cwd ? 'bwrap-worktree' : undefined, identity, input: child.stdin!, output: child.stdout!,

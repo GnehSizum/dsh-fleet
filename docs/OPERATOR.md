@@ -57,6 +57,21 @@ Fleet 加载时决定是否注册 Agy。旧 profile 省略的字段仍保持省�
 
 自动启用只允许普通可写实现票及已选择 Agy 后端的独立空笼审阅。规划和只读工单仍拒绝 Agy。团队仍需显式启用并指定 bwrap，自动交接仍需两个显式开关。审阅始终要求 Linux bwrap 空笼，单票的弱隔离选项不适用于审阅。
 
+**正式运行的边界**　默认 bwrap 共享宿主网络，IP 出口不受限。笼内进程可读写私有 HOME 中的本次 OAuth 副本。登录未探测（`auth_probe_unavailable`）。仅无凭据能力探针断网。若任务要求限制 IP 出口或禁止进程读取凭据，请勿派发。
+
+**Runtime boundary**　The default bwrap cage shares the host network with unrestricted IP egress. Processes in the cage can read and modify the OAuth copy in the private HOME. Login is unverified (`auth_probe_unavailable`). Only the credential-free capability probe runs offline.
+
+重启时，尚未首次启动的交接票会重新核对 `agy.enabled` 和 `fallback.enabled`。缺少授权时阻止执行。已有 Agy 会话的续跑仍按原规则处理。ACP 初始化须返回协议版本 1 和预期服务名，失败不记启动回执。恢复会话遇到权限或供应商拒绝时停止。选模仅在方法不支持或参数无效且未发生认证等错误时允许沿用会话默认值，团队仍拒绝模型回退。异常退出或 HOME 清理失败不能交付成功。越界写入审计保留规则和裁决，省略目标路径。
+
+### Agy P1 真实验收清单
+
+**待主会话单独授权执行。** 离线夹具、预检和启动声明均不能完成此清单。使用独立测试仓库、已授权账户和限额，逐项记录脱敏的运行 ID、结论和失败原因。不要采集原始命令输出、凭据内容、邮箱、私有路径或审批文件。
+
+1. **团队与审批**　明确启用团队和 `agy.enabled: true`、`agy.isolation: bwrap`。按[团队接口](#团队只读接口m6-b)核对一次性主机审批、文件哈希白名单、会话、基线、模型、预算与计划摘要。安排一张最小 Agy 实现票和依赖任务。无有效审批不得启动，批准后仅允许约定范围内的变更。
+2. **回执与生产判定**　核对本代 ticketId、runId、模型和用量。须有同一运行的 `agy / bwrap-worktree / runId` 审计，另查 `sandbox_launch` 为 `outer-cage / bwrap-args`。核对隔离 Gate 0、跨家族独立验收、证据摘要和集成检查。仅当 [production.status](VERIFIER.md#团队生产验收矩阵) 为 `accepted` 且原因列表为空时通过。缺少专用回执应为 `agy_isolation_unproven`，不能用团队 `succeeded` 补证。
+3. **取消与超时**　分票验证运行中取消、总时限和空闲时限。检查已建会话的取消通知，未退出时按两个 5 秒宽限期升级到进程组 TERM、KILL。确认终态和审计一致、无迟到授权、无下游派发或重复交接。退出无法确认时保持阻塞或冻结，禁止重用工作树。
+4. **重启与清理**　分开验证正常停机和隔离环境中的异常中断。核对旧进程身份、进程组、租约、代次和审批绑定，无重复执行或重复回执。成功、初始化失败、未登录、认证失败、取消和超时后均只查本轮进程、fd、临时 HOME 和 OAuth 副本的存在性及权限，确认无残留。检查健康、策略、日志、审计和报告无敏感信息。宿主被强杀时可能来不及清理宿主临时目录，不能假定重启会自动删除。发现残留或 `cleanup_failed` 时停止验收，核实归属和进程退出后由授权人员处置，禁止批量清扫。
+
 ### 沙箱策略报告
 
 派工台提供两个默认折叠的只读入口。展开时查询，展开后可点「刷新」重查。每次查询都会触发依赖预检，页面不定时轮询这两个入口。
@@ -68,7 +83,7 @@ Fleet 加载时决定是否注册 Agy。旧 profile 省略的字段仍保持省�
 
 - `scope=implement-defaults` 下的 `executors.codex/grok/agy/ds` 展示部署默认的 enforcementLayer、tier、capabilities、degraded、available 和 reason。即使禁用或缺依赖，仍展示所配置的层。规划票及旧工单可能更严格。非 Linux 的原生 CLI 等级为 null。审批和工具裁决不改变等级。各项含义见[能力矩阵](CAPABILITY-MATRIX.md#s1-分维度声明)。
 - 增加 `?ticketId=<工单>&runId=<运行>` 可另取 `launch`。仅接受成对的 ID，缺记录、错绑或无效回执返回 null。旧 v1 缺少的维度保持缺失。该字段只描述这次启动所选的配置，与当前默认计划分开解读。
-- `GET /fleet/api/health` 和沙箱报告的 `executors.agy` 共用状态。看 `activation`（auto、explicit、disabled）、`enabled`（本次加载是否注册）、`isolation` 和 `defaultIsolation`。没有安全的登录探针，注册成功时仍保守返回 `available: false` 和 `auth_probe_unavailable`，表示登录未知。依赖随后失效时显示具体原因。健康与沙箱查询都不启动 Agy 或查询密钥环。
+- `GET /fleet/api/health` 和沙箱报告的 `executors.agy` 共用判定逻辑。健康探测缓存 60 秒，沙箱页按请求预检，依赖变化后结果可能短暂不同。看 `activation`（auto、explicit、disabled）、`enabled`（本次加载是否注册）、`isolation` 和 `defaultIsolation`。没有安全的登录探针，注册成功时仍保守返回 `available: false` 和 `auth_probe_unavailable`，表示登录未知。健康与沙箱查询都不启动 Agy 或查询密钥环。
 - `disabled` 表示显式关闭，`unconfigured` 表示弱隔离未显式启用。`not_found` 需核对宿主 PATH 或外笼固定位置与文件权限。`missing_runtime_dependency` 需检查上述运行依赖。`session_controller_missing` 需检查宿主会话服务。
 - `bwrap` 单独诊断 Linux x64 外笼。先检查可执行性，读取版本号（格式不识别时为 null），再用空环境、断网、只读挂载和与 Agy 相同的 seccomp 过滤器运行系统 true。每步最多 2 秒。`usernsSeccomp` 为 passed、failed 或 not-run。通过只说明该最小命令成功。
 - `unsupported_platform` 需核对系统与架构。`bwrap_unavailable` 或 `version_probe_failed` 需核对系统 bubblewrap 安装和执行权限。`cage_probe_failed` 需检查用户命名空间限制、宿主安全策略、seccomp、加载器与运行库。接口不输出原始错误或路径，不安装、不提权、不改系统设置。外笼不可用时不回退到工具策略，原生执行器不依赖外笼。

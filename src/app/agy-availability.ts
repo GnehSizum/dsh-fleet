@@ -1,23 +1,13 @@
-import { accessSync, closeSync, constants, statSync } from 'node:fs'
+import { closeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type { DeploymentConfig } from '../deployment.ts'
-import { openPrivateFile } from './agy-cage.ts'
-import { secretTool } from './agy-oauth.ts'
-import { bwrapIssue, bwrapPreflight, cageRuntime, startupBwrapIssue } from './linux-bwrap.ts'
+import { executable, hasCageRuntime, openPrivateFile } from './agy-cage.ts'
+import { bwrapIssue, bwrapPreflight, startupBwrapIssue } from './linux-bwrap.ts'
 
 type Config = Partial<Pick<DeploymentConfig['agy'], 'enabled' | 'isolation'>>
 type Preflight = Awaited<ReturnType<typeof bwrapPreflight>>
 type Issue = Extract<Preflight, { available: false }>['reason'] | 'not_found' | 'missing_runtime_dependency'
-
-function executable(path: string) {
-  try {
-    accessSync(path, constants.X_OK)
-    return statSync(path).isFile()
-  } catch {
-    return false
-  }
-}
 
 // Check metadata only. Reuse the launcher's ownership, mode and alias checks.
 // Neither a version banner nor a working secret-tool proves a login.
@@ -35,22 +25,13 @@ export function agyIssue(caged: boolean, preflight?: Preflight): Issue | undefin
   } catch {
     return 'not_found'
   }
-  try {
-    if (!executable(secretTool) || !executable('/bin/sh')) return 'missing_runtime_dependency'
-    for (const path of cageRuntime) {
-      accessSync(path, constants.R_OK)
-      if (!statSync(path).isFile()) return 'missing_runtime_dependency'
-    }
-    accessSync('/tmp', constants.W_OK | constants.X_OK)
-  } catch {
-    return 'missing_runtime_dependency'
-  }
+  if (!hasCageRuntime()) return 'missing_runtime_dependency'
   if (!preflight) return startupBwrapIssue()
 }
 
 export function resolveAgy(config: Config, check = agyIssue) {
-  const activation = config.enabled === undefined ? 'auto' : config.enabled ? 'explicit' : 'disabled'
-  const isolation = config.isolation ?? 'bwrap'
+  const activation = config.enabled === undefined ? 'auto' : config.enabled === true ? 'explicit' : 'disabled'
+  const isolation = config.isolation === 'tool-policy' ? 'tool-policy' : 'bwrap'
   const issue = activation === 'disabled' ? 'disabled'
     : activation === 'auto' && isolation === 'tool-policy' ? 'unconfigured'
     : check(isolation === 'bwrap')

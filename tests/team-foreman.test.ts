@@ -100,7 +100,7 @@ const runVerifier = vi.fn(async ({ childId }: { childId: string }) => ({
     verdict, summary: verdict, findings: verdict === 'changes_requested' ? [{ severity: 'major', message: 'fix ' + childId }] : [],
   }) }] }),
 }))
-async function mount(maxConcurrency = 2, enabled = true, degraded = false, agyEnabled = false, isolation?: 'bwrap' | 'tool-policy') {
+async function mount(maxConcurrency = 2, enabled = true, degraded = false, agyEnabled: boolean | 'auto' = false, isolation?: 'bwrap' | 'tool-policy') {
   const agent = {
     id: 'root', session: { header: { id: 'root' } },
     ctx: { tools: { register(tool: ToolDefinition) {
@@ -115,7 +115,7 @@ async function mount(maxConcurrency = 2, enabled = true, degraded = false, agyEn
     get: (name: string) => name === 'subagents' ? { startActivation: runVerifier } : undefined,
     effect: (setup: () => () => Promise<void>) => { close = setup() },
   } as unknown as Context
-  const config = Config({ stateDir: dir, agy: { enabled: agyEnabled, isolation }, team: { enabled, maxConcurrency }, deliver: { enabled: false },
+  const config = Config({ stateDir: dir, agy: { enabled: agyEnabled === 'auto' ? undefined : agyEnabled, isolation }, team: { enabled, maxConcurrency }, deliver: { enabled: false },
     verification: { allowedCommands: [...allowedCommands], maxOutputBytes: 128 } })
   if (degraded) Object.assign(config.review, { requireCrossFamily: false, degradationReason: 'test', degradationScope: 'local' })
   hashes = []
@@ -159,6 +159,11 @@ it('requires a pinned Agy approval and explicit bwrap deployment before dispatch
   const record = await issue(template)
   hashes.push(record.fileHash)
   expect(await submit(record.lightweight)).toMatchObject({ status: 400 })
+  await close()
+  await mount(2, true, false, 'auto', 'bwrap')
+  hashes.push(record.fileHash)
+  expect(await submit(record.input)).toMatchObject({ status: 400 })
+  expect(store.listTickets()).toEqual([])
   await close()
   await mount(2, true, false, true, 'tool-policy')
   hashes.push(record.fileHash)

@@ -948,7 +948,7 @@ it('hands the same worktree to Antigravity and exposes the fallback in Fleet sta
       createInterface({ input: process.stdin }).on('line', (line) => {
         const { id, method, params } = JSON.parse(line);
         let result;
-        if (method === 'initialize') result = { agentInfo: { name: 'Antigravity ACP Server' } };
+        if (method === 'initialize') result = { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' } };
         else if (method === 'session/new' && params.cwd === process.cwd()) result = { sessionId: 'agy-session' };
         else if (method === 'session/set_model' && params.modelId === 'profile-agy') result = {};
         else if (method === 'session/set_model') process.exit(2);

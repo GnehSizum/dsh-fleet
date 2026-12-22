@@ -18,6 +18,8 @@ const body = 'PRIVATE_BODY sk-fixture-marker'
 const secret = /PRIVATE_BODY|fixture-marker/
 
 it.each([
+  'ya29.fixture-marker', '1//fixture-marker', 'fixture-marker@example.invalid',
+  '/tmp/fleet-agy-home-fixture-marker/.gemini', '/home/fixture-marker/.gemini/antigravity-cli/antigravity-oauth-token',
   'sk-fixture-marker', 'Bearer fixture-marker', 'Authorization: Basic fixture-marker',
   'api_key="a fixture-marker"', 'API_KEY=fixture-marker', 'access_token=fixture-marker',
   '{"password":"a fixture-marker"}', '-----BEGIN RSA PRIVATE KEY-----\nfixture-marker\n-----END RSA PRIVATE KEY-----',

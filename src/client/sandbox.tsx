@@ -25,6 +25,7 @@ export const sandboxZh = {
   sandboxAuthUnknown: '登录未探测，启动时检查', sandboxAuto: '自动启用（Linux x64 外笼预检通过）',
   sandboxAutoOff: '未自动启用', sandboxExplicit: '显式启用', sandboxRejected: '显式请求启用，预检未通过', sandboxExplicitOff: '显式禁用',
   sandboxDefaultCage: '默认 bwrap', sandboxExplicitCage: '显式 bwrap',
+  sandboxCageRisk: '正式运行时共享宿主网络，IP 出口不受限。笼内进程可读取私有 HOME 中的 OAuth 副本。',
   sandboxWeak: '显式 tool-policy 无操作系统文件边界，不能用于生产验收。',
   sandboxVersionFailed: '版本探测失败', sandboxCageFailed: '外笼探测失败',
 }
@@ -45,6 +46,7 @@ export const sandboxEn: Record<keyof typeof sandboxZh, string> = {
   sandboxAuthUnknown: 'Login unverified until launch', sandboxAuto: 'Auto-enabled (Linux x64 cage preflight passed)',
   sandboxAutoOff: 'Not auto-enabled', sandboxExplicit: 'Explicitly enabled', sandboxRejected: 'Explicit enablement blocked by preflight', sandboxExplicitOff: 'Explicitly disabled',
   sandboxDefaultCage: 'Default bwrap', sandboxExplicitCage: 'Explicit bwrap',
+  sandboxCageRisk: 'Runs share the host network with unrestricted IP egress. Processes inside the cage can read the OAuth copy in the private HOME.',
   sandboxWeak: 'Explicit tool-policy has no OS filesystem boundary and cannot support production acceptance.',
   sandboxVersionFailed: 'Version probe failed', sandboxCageFailed: 'Cage probe failed',
 }
@@ -103,29 +105,35 @@ function PolicyFields({ t, policy }: { t: T; policy: Policy }) {
     return text === 'unverified' ? <span className="fleet-sandbox-warning">{t('sandboxUnverified')}</span>
       : text ?? t('sandboxMissing')
   }
-  return <dl>
-    {'activation' in policy && <>
-      <dt>Antigravity</dt><dd>{t(policy.activation === 'auto' ? policy.enabled ? 'sandboxAuto' : 'sandboxAutoOff'
-        : policy.activation === 'disabled' ? 'sandboxExplicitOff' : policy.enabled ? 'sandboxExplicit' : 'sandboxRejected')}</dd>
-      <dt>{t('sandbox')}</dt><dd>{policy.isolation === 'tool-policy'
-        ? <span className="fleet-sandbox-warning">{t('sandboxWeak')}</span>
-        : t(policy.defaultIsolation ? 'sandboxDefaultCage' : 'sandboxExplicitCage')}</dd>
-    </>}
-    {'runtime' in policy && <>
-      <dt>{t('sandboxRuntime')}</dt><dd>{policy.runtime}</dd>
-      <dt>{t('sandboxVersion')}</dt><dd>{value(policy.version)}</dd>
-      <dt>{t('sandboxEvidence')}</dt><dd>{policy.evidence}</dd>
-    </>}
-    <dt>{t('sandboxLayer')}</dt><dd>{policy.enforcementLayer}</dd>
-    <dt>{t('sandboxTier')}</dt><dd>{policy.tier ?? t('sandboxUnrated')}</dd>
-    <dt>{t('sandboxFs')}</dt><dd>{caps.fsMode}</dd>
-    <dt>{t('sandboxNetwork')}</dt><dd>{value(caps.networkPolicy)}</dd>
-    <dt>{t('sandboxCredentials')}</dt><dd>{value(caps.credentialPolicy)}</dd>
-    <dt>{t('sandboxGit')}</dt><dd>{value(caps.gitMetadataPolicy)}</dd>
-    <dt>{t('sandboxTemp')}</dt><dd>{caps.tempDirPolicy}</dd>
-    <dt>{t('sandboxPath')}</dt><dd>{value(caps.pathPolicy)}</dd>
-    <dt>{t('sandboxDegraded')}</dt><dd>{t(policy.degraded ? 'sandboxYes' : 'sandboxNo')}</dd>
-  </dl>
+  const cageRisk = 'activation' in policy ? policy.isolation === 'bwrap'
+    : 'runtime' in policy && policy.runtime === 'agy' && policy.enforcementLayer === 'outer-cage' &&
+      caps.networkPolicy === 'unrestricted' && caps.credentialPolicy === 'oauth-copy'
+  return <>
+    {cageRisk && <p className="fleet-sandbox-warning">{t('sandboxCageRisk')}</p>}
+    <dl>
+      {'activation' in policy && <>
+        <dt>Antigravity</dt><dd>{t(policy.activation === 'auto' ? policy.enabled ? 'sandboxAuto' : 'sandboxAutoOff'
+          : policy.activation === 'disabled' ? 'sandboxExplicitOff' : policy.enabled ? 'sandboxExplicit' : 'sandboxRejected')}</dd>
+        <dt>{t('sandbox')}</dt><dd>{policy.isolation === 'tool-policy'
+          ? <span className="fleet-sandbox-warning">{t('sandboxWeak')}</span>
+          : t(policy.defaultIsolation ? 'sandboxDefaultCage' : 'sandboxExplicitCage')}</dd>
+      </>}
+      {'runtime' in policy && <>
+        <dt>{t('sandboxRuntime')}</dt><dd>{policy.runtime}</dd>
+        <dt>{t('sandboxVersion')}</dt><dd>{value(policy.version)}</dd>
+        <dt>{t('sandboxEvidence')}</dt><dd>{policy.evidence}</dd>
+      </>}
+      <dt>{t('sandboxLayer')}</dt><dd>{policy.enforcementLayer}</dd>
+      <dt>{t('sandboxTier')}</dt><dd>{policy.tier ?? t('sandboxUnrated')}</dd>
+      <dt>{t('sandboxFs')}</dt><dd>{caps.fsMode}</dd>
+      <dt>{t('sandboxNetwork')}</dt><dd>{value(caps.networkPolicy)}</dd>
+      <dt>{t('sandboxCredentials')}</dt><dd>{value(caps.credentialPolicy)}</dd>
+      <dt>{t('sandboxGit')}</dt><dd>{value(caps.gitMetadataPolicy)}</dd>
+      <dt>{t('sandboxTemp')}</dt><dd>{caps.tempDirPolicy}</dd>
+      <dt>{t('sandboxPath')}</dt><dd>{value(caps.pathPolicy)}</dd>
+      <dt>{t('sandboxDegraded')}</dt><dd>{t(policy.degraded ? 'sandboxYes' : 'sandboxNo')}</dd>
+    </dl>
+  </>
 }
 
 export function SandboxReport({ t, data, error, launch }: {

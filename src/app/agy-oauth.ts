@@ -17,16 +17,25 @@ function lookup() {
     cwd: '/', env: { DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR, HOME, PATH: '/usr/bin:/bin' },
     stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, killSignal: 'SIGKILL', maxBuffer: limit,
   })
-  if (result.error || result.status !== 0) throw Error()
+  if (result.error || result.status !== 0) {
+    result.stdout?.fill(0)
+    throw Error()
+  }
   return result.stdout
 }
 
 export function readOAuth(provider: TokenProvider = lookup) {
   try {
     const bytes = provider()
-    if (!Buffer.isBuffer(bytes) || bytes.length > limit || !bytes.toString().trim()) throw Error()
+    if (!Buffer.isBuffer(bytes)) throw Error()
+    if (bytes.length > limit || !bytes.toString().trim()) {
+      bytes.fill(0)
+      throw Error()
+    }
     // secret-tool appends a newline when writing to stdout.
-    return bytes.at(-1) === 10 ? bytes.subarray(0, -1) : bytes
+    if (bytes.at(-1) !== 10) return bytes
+    bytes[bytes.length - 1] = 0
+    return bytes.subarray(0, -1)
   } catch {
     throw Error('Agy 个人 OAuth 不可用，请先 agy login')
   }
@@ -34,14 +43,15 @@ export function readOAuth(provider: TokenProvider = lookup) {
 
 export function privateHome(provider?: TokenProvider) {
   const token = readOAuth(provider)
-  const home = mkdtempSync('/tmp/fleet-agy-home-')
+  let home: string | undefined
   const cleanup = () => {
     try {
-      rmSync(home, { recursive: true, force: true, maxRetries: 3 })
+      if (home) rmSync(home, { recursive: true, force: true, maxRetries: 3 })
       return true
     } catch { return false }
   }
   try {
+    home = mkdtempSync('/tmp/fleet-agy-home-')
     const dir = join(home, '.gemini/antigravity-cli')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     writeFileSync(join(dir, 'antigravity-oauth-token'), token, { mode: 0o600, flag: 'wx' })

@@ -200,8 +200,13 @@ export class Scheduler extends SchedulerExecution {
       ? '旧工单未记录写权限，当前配置要求只读，无法安全恢复'
       : !supportsReadOnly(ticket.kind) && (ticket.writeScope === 'read-only' || currentScope === 'read-only')
         ? '当前执行器无法保证工单的只读权限，无法安全恢复' : undefined
-    if (blocked) {
-      const report = { state: 'blocked', summary: blocked, configurationBlocked: true } as const
+    // A handoff can be persisted before its first Agy launch. Recheck both
+    // switches on reload without changing same-executor continuation rules.
+    const handoffBlocked = ticket.kind === 'agy' && ticket.fallbackFrom && ticket.attempts === 0 &&
+      this.options.fallback?.enabled !== true
+    if (blocked || handoffBlocked) {
+      const report = { state: 'blocked', summary: blocked ?? '恢复交接需要显式设置 agy.enabled 和 fallback.enabled',
+        configurationBlocked: true } as const
       this.settle(job, { ok: true, finalText: JSON.stringify(report), report })
       return promise
     }

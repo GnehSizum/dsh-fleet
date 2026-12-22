@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { existsSync, fstatSync, readlinkSync, statSync } from 'node:fs'
 import { link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -10,6 +11,7 @@ import { failure, type AgentAdapter, type AgentEvent, type RunResult } from '../
 import { AgyAdapter } from '../src/executors/agy.ts'
 import { TicketStore, type Ticket } from '../src/store/db.ts'
 import { hasAgyCage, spawnWorktreeAgy, worktreeGuard } from '../src/app/agy-cage.ts'
+import { LinuxBwrapCage } from '../src/app/linux-bwrap.ts'
 import { WorktreeManager } from '../src/worktree/manager.ts'
 import { makeRepo, tempDir } from './support.ts'
 import { MockAcpServer } from './support/acp-server.ts'
@@ -347,7 +349,7 @@ it.each([
   })
 })
 
-it('cancels a write_file outside the worktree and persists a failed report with its path', async () => {
+it('cancels a write_file outside the worktree without retaining the host path', async () => {
   const audit = vi.spyOn(store, 'appendAudit')
   const path = '/var/fleet-outside/file.txt'
   let promptId: string | number | undefined
@@ -365,9 +367,9 @@ it('cancels a write_file outside the worktree and persists a failed report with 
   expect(result).toMatchObject({ ok: false, error: { code: 'policy_violation', retryable: false } })
   expect(server.frames.at(-1)).toEqual({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'mock-session' } })
   expect(store.getTicket(target.id)).toMatchObject({ state: 'failed', attempts: 1 })
-  expect(store.latestReport(target.id)).toEqual({ state: 'failed', summary: `Write outside worktree or /tmp: ${path}` })
+  expect(store.latestReport(target.id)).toEqual({ state: 'failed', summary: 'Write outside worktree or /tmp' })
   expect(audit).toHaveBeenCalledWith(target.id, 'policy', 'tool_call',
-    JSON.stringify({ rule: 'write_outside_worktree', decision: 'deny', tool: 'write_file', path }))
+    JSON.stringify({ rule: 'write_outside_worktree', decision: 'deny', tool: 'write_file' }))
   expect(server.signals).toEqual([])
 })
 
@@ -555,7 +557,7 @@ it.each([
   [missing, unsupported, 'missing', 'unsupported', true],
   [unsupported, { code: 503, message: 'Unavailable' }, 'unsupported', 'transient', false],
   [{ code: -32000, message: 'ECONNRESET' }, missing, 'transient', 'missing', false],
-  [{ code: 403, message: 'Denied' }, unsupported, 'permission', 'unsupported', false],
+  [{ code: 403, message: 'Denied' }, unsupported, 'permission', 'skipped', false],
   [missing, { code: -32000, message: 'Access denied' }, 'missing', 'permission', false],
   [{ code: -32602, message: 'Session unavailable' }, unsupported, 'unknown', 'unsupported', false],
   [unsupported, { code: -32603, message: 'Unexpected failure' }, 'unsupported', 'unknown', false],
@@ -579,7 +581,7 @@ it.each([
   expect(transport).toHaveBeenCalledTimes(fresh ? 2 : 1)
   expect(result.ok).toBe(fresh)
   if (!fresh) {
-    expect(methods).toEqual(['session/load', 'session/resume'])
+    expect(methods).toEqual(resume === 'skipped' ? ['session/load'] : ['session/load', 'session/resume'])
     expect(result).toMatchObject({ error: { code: 'agy_resume_failed', message: expect.stringContaining('重试') } })
     expect(store.getTicket(target.id)).toMatchObject({ externalId: 'original', generation: 1, state: 'failed' })
     expect(store.latestReport(target.id)?.summary).toContain('保留原会话')
@@ -630,7 +632,24 @@ it.runIf(hasAgyCage())('runs fake ACP with only the linked worktree writable acr
   const manager = new WorktreeManager(dir)
   const { dir: cwd } = await manager.create({ repo, ticketId: 'worker', slug: 'worker' })
   const other = await manager.create({ repo, ticketId: 'other', slug: 'other' })
-  const provider = () => Buffer.from('fixture')
+  const copies: Buffer[] = []
+  const provider = () => {
+    const bytes = Buffer.from('fixture')
+    copies.push(bytes)
+    return bytes
+  }
+  const homes: string[] = []
+  const spawn = LinuxBwrapCage.prototype.spawn
+  const spy = vi.spyOn(LinuxBwrapCage.prototype, 'spawn').mockImplementation(function (this: LinuxBwrapCage, ...args) {
+    const home = args[2]
+    if (home !== undefined) {
+      const path = readlinkSync('/proc/self/fd/' + home)
+      homes.push(path)
+      expect(statSync(path).mode & 0o777).toBe(0o700)
+      expect(statSync(join(path, '.gemini/antigravity-cli/antigravity-oauth-token')).mode & 0o777).toBe(0o600)
+    }
+    return spawn.apply(this, args)
+  })
   const binary = join(dir, '.local/bin/agy')
   for (const path of ['.local/bin', '.ssh', '.aws']) await mkdir(join(dir, path), { recursive: true })
   await symlink(repo, join(cwd, 'escape'))
@@ -659,7 +678,7 @@ echo private > "$HOME/test"
 echo private > "$ANTIGRAVITY_APP_DATA_DIR/test"
 echo private > "$TMPDIR/test"
 read -r init
-echo '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"name":"Antigravity ACP Server"}}}'
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server"}}}'
 read -r new
 case "$new" in *'${cwd}'*) ;; *) exit 5 ;; esac
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test","models":{"currentModelId":"${model}"}}}'
@@ -677,7 +696,13 @@ printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"mode
   try {
     expect(await worktreeGuard().ensure()).toMatchObject({ ok: true, version: 'fake' })
     expect(() => spawnWorktreeAgy(cwd, () => Buffer.alloc(0))).toThrow('agy login')
-    const adapter = new AgyAdapter(store, path => spawnWorktreeAgy(path, provider))
+    const adapter = new AgyAdapter(store, path => {
+      const transport = spawnWorktreeAgy(path, provider)
+      const [, binary, home] = spy.mock.lastCall!
+      expect(() => fstatSync(binary)).toThrow(/EBADF/)
+      expect(() => fstatSync(home!)).toThrow(/EBADF/)
+      return transport
+    })
     const controller = new AbortController()
     const events: AgentEvent[] = []
     const worker = ticket('worker')
@@ -705,9 +730,109 @@ printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"mode
     await vi.waitFor(() => expect(cancel.externalId).toBe('test'))
     controller.abort()
     expect(await cancel.done).toMatchObject({ ok: false, error: { code: 'cancelled' } })
+    expect(homes).toHaveLength(4)
+    expect(new Set(homes).size).toBe(4)
+    for (const home of homes) expect(existsSync(home)).toBe(false)
+    for (const copy of copies) expect(copy.every(byte => byte === 0)).toBe(true)
+    for (const event of events) {
+      if (event.type === 'spawned') expect(() => process.kill(-event.pid, 0)).toThrow(/ESRCH/)
+    }
+    let failedHome = ''
+    spy.mockImplementationOnce((_, _binary, home) => {
+      failedHome = readlinkSync('/proc/self/fd/' + home)
+      throw Error('spawn failed')
+    })
+    const failed = await adapter.start({ ...spec, signal: new AbortController().signal })
+    expect(await failed.done).toMatchObject({ ok: false, error: { category: 'config' } })
+    expect(failedHome).not.toBe('')
+    expect(existsSync(failedHome)).toBe(false)
+    const [, binaryFd, homeFd] = spy.mock.lastCall!
+    expect(() => fstatSync(binaryFd)).toThrow(/EBADF/)
+    expect(() => fstatSync(homeFd!)).toThrow(/EBADF/)
     await link(join(repo, 'README.md'), join(cwd, 'alias'))
     expect(() => spawnWorktreeAgy(cwd, provider)).toThrow(/Unsafe worktree/)
   } finally {
+    spy.mockRestore()
     vi.unstubAllEnvs()
   }
 }, 15000)
+
+const diagnostic = 'secret-tool RAW_VALUE ya29.synthetic person@example.invalid /home/private/.gemini'
+
+it.each(['initialize', 'missing-version', 'auth', 'rpc', 'stop', 'exit', 'cleanup', 'spawn'] as const)(
+  'fails closed without persisting private ACP diagnostics on %s', async mode => {
+    const server = new MockAcpServer((frame, mock) => {
+      if (frame.method !== 'session/prompt') return
+      if (mode === 'rpc') mock.send({ id: frame.id, error: { code: -32603, message: diagnostic, data: diagnostic } })
+      else mock.send(mock.message(text), { id: frame.id, result: { stopReason: mode === 'stop' ? diagnostic : 'end_turn' } })
+    })
+    const send = server.send.bind(server)
+    if (mode === 'initialize' || mode === 'missing-version') vi.spyOn(server, 'send').mockImplementationOnce(() =>
+      send({ id: 1, result: { agentInfo: { name: 'Antigravity ACP Server' }, protocolVersion: mode === 'initialize' ? 2 : undefined } }))
+    if (mode === 'auth') vi.spyOn(server, 'send').mockImplementation((...frames) => {
+      if (frames[0].id === 3) send({ id: 3, error: { code: 401, message: diagnostic } })
+      else send(...frames)
+    })
+    const adapter = new AgyAdapter(store, () => {
+      if (mode === 'spawn') throw Error(diagnostic)
+      return { ...server.transport, isolation: 'bwrap-worktree', sandboxReceipt: cageReceipt,
+        closed: server.transport.closed.then(() => ({
+          code: mode === 'exit' ? 1 : 0, cleanupFailed: mode === 'cleanup', error: mode === 'cleanup' ? Error(diagnostic) : undefined, stderr: diagnostic,
+        })) }
+    })
+    const target = ticket(mode)
+    const result = await schedule(adapter).enqueue(target)
+    const audit = store.listAudit(mode, 100)
+    expect(JSON.stringify([result, audit, store.latestReport(mode), store.lastFailure()])).not.toMatch(/RAW_VALUE|example.invalid|ya29|\/home\/private|secret-tool/)
+    expect(result.ok).toBe(false)
+    if (mode === 'cleanup') expect(audit.some(row => row.action === 'cleanup_failed')).toBe(true)
+    if (mode === 'auth') expect(result).toMatchObject({ error: { category: 'provider' } })
+    if (['initialize', 'missing-version', 'auth', 'spawn'].includes(mode)) expect(server.frames.some(f => f.method === 'session/prompt')).toBe(false)
+    if (['initialize', 'missing-version', 'spawn'].includes(mode)) expect(audit.some(row => ['sandbox_launch', 'bwrap-worktree'].includes(row.action))).toBe(false)
+  })
+
+it('does not attach private stderr to a timeout or grant late permissions', async () => {
+  vi.useFakeTimers()
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/cancel') mock.send(mock.permission('late', { toolCallId: 't', name: 'read_file' }))
+  }, { ignoreTerm: true, ignoreEof: true })
+  const adapter = new AgyAdapter(store, () => ({ ...server.transport,
+    closed: server.transport.closed.then(exit => ({ ...exit, stderr: diagnostic })) }))
+  const handle = await adapter.start({ ticketId: ticket('late').id, mode: 'implement', cwd: dir, prompt: 'wait',
+    sandbox: 'workspace-write', timeoutMs: 100, signal: new AbortController().signal, onEvent() {} })
+  await vi.advanceTimersByTimeAsync(10100)
+  expect(server.frames.at(-1)).toMatchObject({ id: 'late', result: { outcome: { outcome: 'cancelled' } } })
+  const result = await handle.done
+  expect(result).toMatchObject({ error: { code: 'timeout', processStopped: true } })
+  expect(result).not.toHaveProperty('error.evidence')
+})
+
+it.each(['plan', 'read-only'] as const)('refuses %s before probing or spawning ACP', async restriction => {
+  const ensure = vi.fn()
+  const spawn = vi.fn()
+  const adapter = new AgyAdapter(store, spawn, undefined, { ensure })
+  const handle = await adapter.start({
+    ticketId: 'rejected', cwd: dir, mode: restriction === 'plan' ? 'plan' : 'implement', prompt: 'test',
+    sandbox: restriction === 'read-only' ? 'read-only' : 'workspace-write',
+    timeoutMs: 1000, signal: new AbortController().signal, onEvent() {},
+  })
+  expect(await handle.done).toMatchObject({ ok: false, error: { category: 'config' } })
+  expect(ensure).not.toHaveBeenCalled()
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+it('cancels ambiguous permission options without sending a selectable ID', async () => {
+  let prompt: string | number | undefined
+  const server = new MockAcpServer((frame, mock) => {
+    if (frame.method === 'session/prompt') {
+      prompt = frame.id
+      mock.send({ id: 'duplicate', method: 'session/request_permission', params: {
+        sessionId: 'mock-session', toolCall: { toolCallId: 'test', name: 'run_command', args: { CommandLine: 'sudo ls' } },
+        options: [{ optionId: 'same', kind: 'allow_once' }, { optionId: 'same', kind: 'reject_once' }],
+      } })
+    } else if (frame.id === 'duplicate') mock.send({ id: prompt, result: { stopReason: 'cancelled' } })
+  })
+  const result = await schedule(new AgyAdapter(store, () => server.transport)).enqueue(ticket('ambiguous'))
+  expect(result).toMatchObject({ error: { code: 'cancelled' } })
+  expect(server.frames.at(-1)?.result).toEqual({ outcome: { outcome: 'cancelled' } })
+})

@@ -7,6 +7,7 @@ import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { agyDisabled, builtInModels, defaultLowQuotaPercent, evidenceLimits, type DeploymentConfig } from '../deployment.ts'
 import type { AgentKind } from '../contracts.ts'
 import type { AgentAdapter } from '../executors/adapter.ts'
+import { spawnAcp } from '../executors/acp.ts'
 import { AgyAdapter } from '../executors/agy.ts'
 import { CodexAdapter, codexConfigModel } from '../executors/codex.ts'
 import { GrokAdapter } from '../executors/grok.ts'
@@ -159,7 +160,7 @@ export class FleetRuntime {
     ])
     if (this.agyStatus.enabled) {
       const guard = caged ? worktreeGuard() : new AgyCapabilityGuard()
-      adapters.set('agy', new AgyAdapter(this.store, caged ? spawnWorktreeAgy : undefined, judge, guard))
+      adapters.set('agy', new AgyAdapter(this.store, caged ? spawnWorktreeAgy : spawnAcp, judge, guard))
     }
     this.scheduler = new Scheduler(this.store, adapters, {
       maxConcurrent, pools, repoConcurrency: config.schedule.repoConcurrency, deferRecovery: config.team?.enabled,

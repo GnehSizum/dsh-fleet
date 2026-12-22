@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { readOAuth } from '../src/app/agy-oauth.ts'
+import { privateHome, readOAuth } from '../src/app/agy-oauth.ts'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +8,11 @@ import { checkCage, spawnRoomAgy } from '../scripts/check-agy-cage.mjs'
 import { roomAdapter } from '../scripts/discussion-room-adapters.mjs'
 
 vi.mock('node:child_process', async original => ({ ...await original(), spawnSync: vi.fn() }))
+
+vi.mock('node:fs', async original => {
+  const fs = await original()
+  return { ...fs, mkdtempSync: vi.fn(fs.mkdtempSync) }
+})
 
 let home, binary, wrapper
 beforeEach(() => {
@@ -58,12 +63,21 @@ it.each(['binary', 'bwrap'])('refuses missing %s before ACP', async kind => {
 })
 
 it('limits the fixed host lookup and discards partial output on timeout', () => {
-  spawnSync.mockReturnValueOnce({ error: Error('fixture'), status: null, stdout: Buffer.from('fixture') })
+  const stdout = Buffer.from('fixture')
+  spawnSync.mockReturnValueOnce({ error: Error('fixture'), status: null, stdout })
   expect(() => readOAuth()).toThrow(/^Agy 个人 OAuth 不可用，请先 agy login$/)
+  expect(stdout.every(byte => byte === 0)).toBe(true)
   const [file, args, options] = spawnSync.mock.calls[0]
   expect(file).toBe('/usr/bin/secret-tool')
   expect(args).toEqual(['lookup', 'service', 'gemini', 'username', 'antigravity'])
   expect(Object.keys(options.env).sort()).toEqual(['DBUS_SESSION_BUS_ADDRESS', 'HOME', 'PATH', 'XDG_RUNTIME_DIR'])
   expect(options.shell).toBeFalsy()
   expect(options).toMatchObject({ timeout: 3000, maxBuffer: 65536, stdio: ['ignore', 'pipe', 'ignore'] })
+})
+
+it('clears the provider buffer and hides paths even if the host cannot create HOME', () => {
+  const bytes = Buffer.from('synthetic')
+  mkdtempSync.mockImplementationOnce(() => { throw Error('/private/diagnostic') })
+  expect(() => privateHome(() => bytes)).toThrow(/^Agy 临时 HOME 创建失败$/)
+  expect(bytes.every(byte => byte === 0)).toBe(true)
 })

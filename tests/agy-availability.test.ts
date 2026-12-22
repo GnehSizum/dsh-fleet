@@ -4,14 +4,16 @@ import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { agyIssue, currentAgy, resolveAgy } from '../src/app/agy-availability.ts'
+import { spawnCagedAgy } from '../src/app/agy-cage.ts'
 import { assessHealth, probeExecutors } from '../src/app/health.ts'
-import { bwrapIssue, hasLinuxBwrap } from '../src/app/linux-bwrap.ts'
+import { bwrapIssue, cageRuntime, hasLinuxBwrap } from '../src/app/linux-bwrap.ts'
 import { createModelCatalog } from '../src/app/model-catalog.ts'
 import { FleetRuntime } from '../src/app/runtime.ts'
 import { createQuotaService } from '../src/app/quota-probe.ts'
 import { sandboxStatus } from '../src/app/sandbox-status.ts'
 import { healthIssues } from '../src/client/control.ts'
 import { Config } from '../src/deployment.ts'
+import { TicketStore } from '../src/store/db.ts'
 import { teamAgyEnabled } from '../src/team/plan.ts'
 import { makeRepo, tempDir } from './support.ts'
 
@@ -96,6 +98,17 @@ it('rejects PATH substitutes, aliases and unsafe files without running Agy', asy
     const auto = resolveAgy({})
     expect(auto).toMatchObject({ enabled: true, available: false, reason: 'auth_probe_unavailable' })
     expect(await currentAgy(auto)).toEqual(auto)
+    const original = cageRuntime[0]
+    try {
+      cageRuntime[0] = '/fixture/missing-loader'
+      for (const enabled of [undefined, true]) {
+        expect(resolveAgy({ enabled })).toMatchObject({ enabled: false, reason: 'missing_runtime_dependency' })
+      }
+      expect(await currentAgy(auto, passed)).toMatchObject({ reason: 'missing_runtime_dependency' })
+      expect(() => spawnCagedAgy()).toThrow('运行依赖')
+    } finally {
+      cageRuntime[0] = original
+    }
     bridge.path = '/fixture/missing'
     expect(await currentAgy(auto, passed)).toMatchObject({ reason: 'missing_runtime_dependency' })
   }
@@ -170,3 +183,33 @@ it('never runs the host catalog or quota CLI when host Agy is disallowed', async
   expect(quota.agy.status).toBe('unconfigured')
   expect(run).not.toHaveBeenCalled()
 })
+
+it.runIf(hasLinuxBwrap()).each([[undefined, true], [true, false]] as const)(
+  'blocks pending handoffs on reload with agy=%s fallback=%s', async (enabled, fallback) => {
+    const stateDir = await tempDir('auto-handoff')
+    const db = new TicketStore(join(stateDir, 'fleet.sqlite'))
+    let stop: (() => Promise<void>) | undefined
+    onTestFinished(async () => {
+      await stop?.()
+      db.close()
+      await rm(stateDir, { recursive: true, force: true })
+    })
+    const bin = join(stateDir, '.local/bin')
+    await mkdir(bin, { recursive: true })
+    await writeFile(join(bin, 'agy'), '#!/bin/sh\nexit 1\n', { mode: 0o700 })
+    vi.stubEnv('HOME', stateDir)
+    bridge.path = '/usr/bin/true'
+    const original = db.createTicket({ id: 'pending', kind: 'codex', title: 'pending', brief: 'test',
+      repo: stateDir, cwd: stateDir, branch: 'main', writeScope: 'workspace-write' })
+    db.handoffRun(db.beginRun(original, 'test')!, 'test', { from: 'codex', to: 'agy', code: 'provider_unavailable' })
+    const ctx = {
+      agents: { list: () => [] }, on() {},
+      effect: (setup: () => () => Promise<void>) => { stop = setup() },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as Context
+    const runtime = new FleetRuntime(ctx, Config({ stateDir, agy: { enabled }, fallback: { enabled: fallback }, deliver: { enabled: false } }))
+    runtime.mount()
+    expect((await runtime.sandboxPolicy()).executors.agy).toMatchObject({ enabled: true, activation: enabled ? 'explicit' : 'auto' })
+    await vi.waitFor(() => expect(db.getTicket('pending')).toMatchObject({ state: 'blocked', attempts: 0 }))
+    expect(db.latestReport('pending')?.summary).toContain('fallback.enabled')
+  })

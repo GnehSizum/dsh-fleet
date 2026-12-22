@@ -2,6 +2,7 @@ import { access, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { Scheduler } from '../src/app/scheduler.ts'
+import { spawnAcp } from '../src/executors/acp.ts'
 import { AgyAdapter } from '../src/executors/agy.ts'
 import { TicketStore } from '../src/store/db.ts'
 import { WorktreeManager } from '../src/worktree/manager.ts'
@@ -13,7 +14,7 @@ it.skipIf(process.env.RUN_E2E_AGY !== '1')('runs agy ACP in a real worktree and 
   const manager = new WorktreeManager(root)
   // The real deployment wires a judge; without one every grey-zone command is denied.
   const judge = { review: async () => ({ decision: 'allow' as const, reason: 'e2e permissive judge', cached: false }) }
-  const scheduler = new Scheduler(store, new Map([['agy', new AgyAdapter(store, undefined, judge)]]), {
+  const scheduler = new Scheduler(store, new Map([['agy', new AgyAdapter(store, spawnAcp, judge)]]), {
     agyEnabled: true,
     maxConcurrent: 1,
     defaults: new Map([['agy', { sandbox: 'workspace-write', timeoutMs: 900_000 }]]),

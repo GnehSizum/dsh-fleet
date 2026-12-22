@@ -92,3 +92,15 @@ it('treats stuck or dropped deliveries as degraded and reports all delivery coun
     status: 'degraded', pendingDeliveries: 0, stuckDeliveries: 0, droppedDeliveries: 1,
   })
 })
+
+it('omits unknown version banners even on a successful probe', async () => {
+  const probe = probeExecutors(async () => ({ stdout: 'codex-cli 1.2.3 user@example.invalid /home/private ya29.synthetic' }))
+  const result = await probe(() => true)
+  for (const key of ['codex', 'grok', 'ds'] as const) expect(result[key]).toEqual({ available: true })
+})
+
+it('masks sensitive details in recent failures stored before the ACP changes', () => {
+  const failure = { ticketId: 'old', title: 'person@example.invalid', summary: 'secret-tool raw /home/private', at: 1 }
+  const health = assessHealth(2, executors, closed, { queued: 0, oldestQueuedAt: null }, failure)
+  expect(health.lastFailure).toEqual({ ...failure, title: '[REDACTED]', summary: '[REDACTED]' })
+})

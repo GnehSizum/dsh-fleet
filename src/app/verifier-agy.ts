@@ -49,8 +49,9 @@ export async function runAgyVerifier(evidence: object, model: string, timeoutMs:
     transport.input.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
   }
   function confirm(raw: string) {
-    const matches = gemini(raw) === requested
-    if (!audit.observedModel || !matches) audit.observedModel = modelIdentity('agy', raw).model
+    const observed = gemini(raw)
+    const matches = observed === requested
+    if (!audit.observedModel || !matches) audit.observedModel = observed ? modelIdentity('agy', raw).model : 'unknown'
     if (!matches) stop(unknown)
   }
   function checkReports(...sources: unknown[]) {
