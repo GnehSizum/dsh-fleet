@@ -1,10 +1,10 @@
 # S2 · Linux x64 独立出口实验
 
-2026-12-22，基线 `e757cf0`。在[选型实验](SANDBOX-S2-SPIKE.md)的预连接 fd 上增加一次性回环中转。标准 Node 客户端已在真实 bwrap 空笼和链接工作树内访问本地假 HTTP、HTTPS 服务。仅供离线实验，无部署开关，未接入 Agy、Codex、Grok、Verifier、规划器或 Gate 0。
+2026-12-22，基线 `4edc50e`。在[选型实验](SANDBOX-S2-SPIKE.md)的预连接 fd 和一次性回环中转上增加受控 DNS、资源上限和故障验证。标准 Node 客户端已在真实 bwrap 空笼和链接工作树内访问本地假 HTTP、HTTPS 服务。仅供离线实验，无部署开关，未接入 Agy、Codex、Grok、Verifier、规划器或 Gate 0。
 
 ## 接口与进程边界
 
-[实验入口](../src/app/linux-egress.ts)共用 `experimental: true`、`policy`、合成解析器 `resolve`、客户端 Node 源码 `source`、1–60000 ms 的 `timeoutMs` 和可选 `signal`。返回 `{ pid, done, disconnect }`。源码走 stdin，不转发 stdout、stderr 或异常正文。调用方持有假服务端口至工单结束，并独立检查请求命中与结果。`done` 仅报告进程结果。
+[实验入口](../src/app/linux-egress.ts)共用 `experimental: true`、`policy`、显式注入的解析器 `resolve`、客户端 Node 源码 `source`、1–60000 ms 的 `timeoutMs` 和可选 `signal`。返回 `{ pid, done, disconnect }`。源码走 stdin，不转发 stdout、stderr 或异常正文。调用方持有假服务端口至工单结束，并独立检查请求命中与结果。`done` 仅报告进程结果。
 
 - `startEgressExperiment(options)` 保留旧空笼入口。实验客户端直接识别 fd 5，可串行 GET，无 TCP 代理或 CONNECT。
 - `startProxyExperiment({ ...options, mode, worktree? })` 要求显式选择 `http` 或 `connect`。每次运行只接收一条 TCP 连接。省略工作树时工作目录为私有 /tmp。指定时须是可信调用方独占的规范链接工作树，沿用嵌套挂载、硬链接、特殊文件等检查。仅挂载工作树及其只读 .git 指针，Git 共享目录留在笼外。
@@ -17,18 +17,34 @@
 
 ## 授权与协议限制
 
-[compileLabPolicy](../src/app/egress-policy.ts) 要求 allow、deny、host、address、port。仅 ASCII `.test` 名和最左 `*.` 非空子域，配置统一小写并移除单个尾点。deny 优先，空 allow 全拒，空 deny 不额外拒绝。allowLocal 默认 false。打开后仍只接受指定规范域名、1024–65535 端口和单一回环 IP，限 127.0.0.1 或 ::1。每次拨号取完整 A 与 AAAA，空集、错误族、任一地址不等于固定 IP 均拒绝。私网、链路本地、映射地址和元数据地址都无法获得例外。解析异常返回 502，不回退到系统解析。
+[compileLabPolicy](../src/app/egress-policy.ts) 要求 allow、deny、host、address、port。仅 ASCII `.test` 名和最左 `*.` 非空子域，配置和别名统一小写并移除单个尾点。修复原先仍可接受 `xn--` 标签的缺口，拒绝 Unicode、A-label、空标签和多重尾点。线上报文的域名须逐字匹配规范形式。deny 优先，空 allow 全拒，空 deny 不额外拒绝。allowLocal 默认 false。打开后仍只接受指定规范域名、1024–65535 端口和单一回环 IP，限 127.0.0.1 或 ::1。每次拨号取完整 A 与 AAAA，空集、错误族、任一地址不等于固定 IP 均拒绝。私网、链路本地、映射地址和元数据地址都无法获得例外。解析异常返回 502，不回退到系统解析。
+
+### 两种解析输入
+
+- 保留同步 `LabResolver(host, family)`，限可信合成终点记录，原有调用次数和逐跳检查不变。新增异步 `LabDns.query(host, family, signal)`，按族返回 `{ addresses, alias? }`。自定义解析器属于可信测试代码，须完整报告记录、响应取消并自行释放资源。
+- 每个异步拨号前独立解析两轮，每轮每个名字都查 A 和 AAAA。若有 CNAME，两族必须返回相同规范别名且均无地址。每跳重查 allow/deny，循环、越界和超过四跳都拒绝。两轮和工单内后续拨号须与首次通过的链一致，地址集合始终只能是指定单点。不会根据 DNS 动态扩大授权。任意混入的另一地址、另一族、错误族、映射地址或空集都拒绝，包括私网、ULA、元数据、链路本地、组播、未指定和其他回环。HTTP 每次重定向重新执行，CONNECT 只在建隧道前执行。无域名二次拨号。
+- [loopbackDns(port)](../src/app/egress-dns.ts) 用连接到 `127.0.0.1` 高端口的 UDP socket 发送真实 DNS 问题，每问独立随机 ID、500 ms、最多 4096 字节和 32 条答案。只接受精确回显问题、AA、NOERROR、指向问题名的 owner 指针、同族 IN 记录或一条未压缩 CNAME。截断、混排、附加区段、未知格式和短包均失败。每次查询在 finally 关 socket、撤销定时器和取消监听。无递归、系统解析、TCP 或重试回退。此严格子集只用于独占的本地权威假服务，不能接通用 DNS。DNS 报文错误或超时返回 502，策略拒绝返回 403，取消则直接断开。
+
+### HTTP 与 CONNECT
 
 明文代理请求必须有唯一一致的 Host，仅允许额外的 Connection 及中转模式下的 Proxy-Connection，值限 close 或 keep-alive。不转发客户端头。拒绝认证、Cookie、请求体和升级。
 
 - `http` 只接收绝对 HTTP GET，路径限字母、数字、下划线、短横线和单斜杠分隔。逐跳重建请求，数值 IP 拨号并保留 Host，最多三次同源跳转。只回传成功正文（最多 64 KiB），不透传响应头。拒绝 CONNECT。
 - `connect` 只允许精确的 `域名:端口`，拒绝随头预送的隧道数据，建立上游连接后才回复 200。此授权允许向固定端点传输任意 TCP 字节。宿主不终止 TLS，无法强制 TLS、检查 SNI、认证头、隧道内 Host 或重定向。仅允许在独占的假服务上验证，不用于共享 IP、多租户服务或凭据代理。
 
+### 资源与失效
+
+- 请求头和上游响应头分别由 Node 限制为 8 KiB，GET 成功正文上限 64 KiB，超限不返回部分正文。关闭上游 keep-alive。旧 fd 原先只防重叠请求，现在至多串行 32 次，每次含重定向至多四次拨号。中转仅一次请求。请求结束前的 pipelining 断桥。
+- CONNECT 原先只受总时限约束，现在两个方向各限 256 KiB，含 TLS 握手。流保留背压，超限断桥，已传字节无法撤回。首个完整请求头须在启动后 3 秒内到达，活动桥空闲限 2.5 秒，总时限仍由调用者设置且最多 60 秒。断桥和取消会中断在途查询或拨号，迟到结果不能触发新连接。以上为单工单限制，不提供全局限流、CPU、内存、进程数或磁盘配额。
+- 端口号不能证明身份。实测一次性中转结束后，同笼进程能重占原端口并响应后续客户端，宿主只收到第一次请求。不能让携带秘密或可自动重试的客户端依赖该端口。宿主也必须持续持有独占的 DNS 和上游假服务端口，释放后可能被替换。
+
 ## 如何复验
 
-在 /tmp 之外、有 Git 元数据且已安装锁定依赖的仓库运行 `pnpm exec vitest run tests/egress.test.ts tests/sandbox.test.ts`。出口文件的 26 项须全部执行。非 Linux x64 或缺 bwrap 时只运行两项策略测试，跳过不能作为验收。需用户命名空间、seccomp、双栈回环、S1 固定运行库、libatomic.so.1、libstdc++.so.6、libgcc_s.so.1、支持环境代理的 Node、Git 和 OpenSSL。未新增 npm 依赖。
+在 /tmp 之外、有 Git 元数据且已安装锁定依赖的仓库运行 `pnpm exec vitest run tests/egress.test.ts tests/sandbox.test.ts`。出口文件的 43 项（含原 26 项）须全部执行。非 Linux x64 或缺 bwrap 时只运行四项策略测试，跳过不能作为验收。需用户命名空间、seccomp、双栈回环、S1 固定运行库、libatomic.so.1、libstdc++.so.6、libgcc_s.so.1、支持环境代理的 Node、Git 和 OpenSSL。未新增 npm 依赖。
 
-实测 Linux 7.0.0-44-generic x86_64、bwrap 0.9.0、Node 26.15.0、OpenSSL 3.0.13。外层断网 bwrap 使用空 HOME、独立 tmpfs /tmp 及 /mnt 下的测试副本。假服务在外层随机端口监听，工作负载再建独立命名空间。[测试](../tests/egress.test.ts)只用合成解析记录和临时证书，私钥留在测试进程内存。
+实测 Linux 7.0.0-44-generic x86_64、bwrap 0.9.0、Node 26.15.0、OpenSSL 3.0.13。外层断网 bwrap 使用空 HOME、独立 tmpfs /tmp 及 /mnt 下的测试副本。假服务在外层随机端口监听，工作负载再建独立命名空间。[测试](../tests/egress.test.ts)仅用合成记录、回环 UDP DNS 和临时自签证书。私钥留在测试进程内存，客户端显式传入测试证书或空 CA 列表，保持证书验证开启，不安装 CA。
+
+默认双栈回环有真实 TCP/UDP 监听，其他地址只断言笼内无路由。加强复验在外层断网 bwrap 内再建一次性用户和网络命名空间（`unshare -Urn`），只在其中启用 lo、添加 `10.23.42.1`、`172.16.0.1`、`192.168.0.1`、`169.254.169.254`、`fd00:ec2::254`，再映射普通用户执行 `FLEET_LAB_PRIVATE=1 pnpm test`。此变量仅供测试，要求只有 lo，任一绑定失败即失败。不要在宿主配置这些地址。副本、临时工作树、监听和网络命名空间随测试释放。
 
 | 检查 | 实测结果 |
 | --- | --- |
@@ -36,10 +52,15 @@
 | 文件和网络 | 两种布局下写根目录失败，私有 /tmp 可写，Unix socket 得 EPERM。工作树可写，.git 写入和删除均失败，共享目录不可见。代理使用前后直连宿主 IPv4 均 ECONNREFUSED，用后代理端口也拒绝连接。旧 fd 测试另覆盖 IPv6 和主动关桥后直连 |
 | 拒绝 | 13 组 CONNECT 负例均返回 403，假服务累计 TCP 连接为零。覆盖错域、字面量、错端口、错 Host、认证、错误模式、策略冲突、空 allow、默认关闭本地及混合禁用记录。HTTP 拒绝跨目标跳转和重新解析后的禁用地址 |
 | 回收 | 两种布局分别在活动 TLS 请求中超时、取消、主动断桥和杀死中转。假服务活动连接归零，bwrap、中转、客户端和另建进程组的后代 PID 均消失 |
+| 受控 DNS | IPv6 经别名到达指定端口，跳转后别名链改变即拒。空集、无响应、单族失败、短记录、混合地址和第二轮重绑定均未建立 TCP 连接 |
+| 服务身份 | 四次 CONNECT 均经 UDP 解析。假服务观察到错误 SNI，客户端以域名不匹配终止。空 CA 被拒，两次均无 HTTP 请求。验证成功后，错误 Host 到达假服务并由其返回 421，正确 Host 返回 200。TCP 拒连、非 TLS 上游均未降级重试 |
+| 双栈直连 | 加强复验的七个地址分别监听 TCP 和 UDP。笼内双栈回环返回 ECONNREFUSED，私网、ULA、元数据地址返回 ENETUNREACH。宿主累计零直连、零数据报 |
+| 资源与并发 | 正文 65536 字节通过，多一字节及超大响应头返回 502，超大请求头断桥。第 33 次 fd 请求和流水线未额外拨号。四个并发客户端仅一个成功。隧道上下行分别超限、空闲及持续慢发首头均终止 |
+| 异常 | 取消后的解析结果不再拨号。另测活动请求杀死客户端、活动 CONNECT 杀死独立实验宿主，核对 /proc 后代 PID 消失和上游活动连接归零。仅覆盖本机进程故障，不含机器掉电和跨主机恢复 |
 
 ## 生产接入前
 
 1. 独立核验真实 Agy 的端点、代理协议、长连接、并发与失败语义。另行设计 HOME 和通道的 fd 分配。Auth Proxy 仍受认证、签发、刷新和撤销协议阻塞，未做凭据注入。
-2. 补测可达私网、受控 DNS 与 CNAME、UDP、TLS/SNI 与服务身份、端口重占、宿主崩溃和恶意资源消耗。Linux ARM64、macOS 未验证。
+2. 真实公网 DNS、HTTPS、共享 IP 和多租户未验证。生产需评审完整解析协议和地址分类、服务身份与隧道约束、同 UID 干扰和端口替换、跨工单资源预算及过载恢复。Linux ARM64、macOS 未验证。
 3. [规划器](../src/app/sandbox.ts)继续精确匹配。生产 Agy 外笼仍为 unrestricted / oauth-copy，预检仍为 offline / none，原生 CLI 网络仍为 unverified。实验不发布能力或回执。按工单核验执行证据并获明确授权后再评审 restricted，认证能力单独验收。
 4. 若可直连、禁用目标被命中、出现泄漏、残留或原隔离退化，立即 disconnect 并等待 done，停止调用实验入口。要求新能力的请求继续拒绝启动，禁止回落到共享网络或 OAuth 副本。无需修改生产配置。

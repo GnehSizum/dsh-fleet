@@ -1,27 +1,29 @@
 import { closeSync, openSync } from 'node:fs'
 import { Agent, createServer, get, type IncomingMessage } from 'node:http'
 import { connect, type Socket } from 'node:net'
+import { Transform } from 'node:stream'
 import { signalProcessGroup } from '../executors/process.ts'
+import type { LabDns } from './egress-dns.ts'
 import { compileLabPolicy, type LabPolicy, type LabResolver } from './egress-policy.ts'
 import { LinuxBwrapCage } from './linux-bwrap.ts'
 
 interface Experiment {
   experimental: true
   policy: LabPolicy
-  resolve: LabResolver
+  resolve: LabResolver | LabDns
   source: string
   timeoutMs: number
   signal?: AbortSignal
 }
 
-type Target = NonNullable<ReturnType<ReturnType<typeof compileLabPolicy>>>
+type Target = NonNullable<Awaited<ReturnType<ReturnType<typeof compileLabPolicy>>>>
 
 function request(target: Target, signal: AbortSignal) {
   return new Promise<IncomingMessage>((resolve, reject) => {
     // No second lookup, shared connection pool or forwarded client headers.
     get({
       hostname: target.address, port: target.port, path: target.path,
-      headers: { host: target.authority }, agent: new Agent({ proxyEnv: {} }), signal,
+      headers: { host: target.authority }, agent: new Agent({ proxyEnv: {}, keepAlive: false }), maxHeaderSize: 8192, signal,
     }, resolve).on('error', reject)
   })
 }
@@ -34,12 +36,12 @@ function validHeaders(req: IncomingMessage, relay: boolean) {
 }
 
 async function forward(req: IncomingMessage, check: ReturnType<typeof compileLabPolicy>,
-  resolve: LabResolver, signal: AbortSignal, relay: boolean): Promise<{ status: number, body?: Buffer }> {
+  resolve: Experiment['resolve'], signal: AbortSignal, relay: boolean): Promise<{ status: number, body?: Buffer }> {
   const denied = { status: 403 }
   if (req.method !== 'GET' || !req.url || !validHeaders(req, relay)) return denied
   let url = req.url
   for (let hop = 0; hop <= 3; hop++) {
-    const target = check(url, req.headers.host, resolve)
+    const target = await check(url, req.headers.host, resolve, 'GET', signal)
     if (!target || signal.aborted) return denied
     const response = await request(target, signal)
     try {
@@ -99,6 +101,18 @@ const relaySource = `
   })
 `
 
+// Bound each direction independently while retaining pipe backpressure.
+function tunnelLimit(disconnect: () => void) {
+  let remaining = 256 * 1024
+  return new Transform({
+    transform(chunk, _, callback) {
+      remaining -= chunk.length
+      if (remaining < 0) return callback(Error('Tunnel limit'))
+      callback(null, chunk)
+    },
+  }).on('error', disconnect)
+}
+
 type ProxyMode = 'http' | 'connect'
 
 export function startProxyExperiment(options: Experiment & { mode: ProxyMode, worktree?: string }) {
@@ -110,7 +124,8 @@ export function startProxyExperiment(options: Experiment & { mode: ProxyMode, wo
 
 function start(options: Experiment, mode: ProxyMode | 'fd', worktree?: string) {
   const { resolve, source, signal, timeoutMs } = options
-  if (options.experimental !== true || typeof resolve !== 'function' || typeof source !== 'string' ||
+  if (options.experimental !== true || typeof source !== 'string' ||
+      (typeof resolve !== 'function' && typeof resolve?.query !== 'function') ||
       (signal !== undefined && !(signal instanceof AbortSignal)) ||
       !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw Error('Invalid experiment')
   const check = compileLabPolicy(options.policy)
@@ -138,10 +153,12 @@ function start(options: Experiment, mode: ProxyMode | 'fd', worktree?: string) {
   const bridge = child.stdio.at(5) as Socket
   const controller = new AbortController()
   const cancel = () => stop('cancelled')
+  const headerTimer = setTimeout(() => stop('timeout'), 3000)
   const timer = setTimeout(() => stop('timeout'), timeoutMs)
   function stop(outcome: Outcome) {
     if (reason) return
     reason = outcome
+    clearTimeout(headerTimer)
     clearTimeout(timer)
     signal?.removeEventListener('abort', cancel)
     controller.abort()
@@ -152,38 +169,51 @@ function start(options: Experiment, mode: ProxyMode | 'fd', worktree?: string) {
   // One stream per job. The host enforces the grant even if the relay is
   // compromised. Never let a GET grant turn into a raw TCP tunnel.
   let busy = false
+  let requests = 0
   const proxy = createServer({ maxHeaderSize: 8192 }, async (req, res) => {
-    if (busy || reason) return stop('disconnected')
+    clearTimeout(headerTimer)
+    if (busy || reason || ++requests > (relay ? 1 : 32)) return stop('disconnected')
     busy = true
+    res.once('finish', () => { busy = false })
     try {
       if (relay) res.setHeader('Connection', 'close')
       const reply = mode === 'connect' ? { status: 403 } : await forward(req, check, resolve, controller.signal, relay)
       if (!reason) res.writeHead(reply.status).end(reply.body)
     } catch {
       if (!reason) res.writeHead(502).end()
-    } finally {
-      busy = false
     }
   })
   const disconnect = () => stop('disconnected')
+  const idleMs = 2500
+  proxy.timeout = idleMs
+  proxy.on('timeout', () => stop('timeout'))
   proxy.on('error', disconnect)
   proxy.on('clientError', disconnect).on('upgrade', disconnect)
-  proxy.on('connect', (req, socket, head) => {
+  proxy.on('connect', async (req, socket, head) => {
+    clearTimeout(headerTimer)
     if (mode === 'fd' || busy || reason) return disconnect()
-    const refuse = (status: string) => socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    busy = true
+    const refuse = (status: string) => {
+      busy = false
+      socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    }
     try {
       const target = mode === 'connect' && !head.length && validHeaders(req, true) && req.url &&
-        check(req.url, req.headers.host, resolve, 'CONNECT')
-      if (!target || controller.signal.aborted) return refuse('403 Forbidden')
+        await check(req.url, req.headers.host, resolve, 'CONNECT', controller.signal)
+      if (reason || socket.destroyed) return
+      if (!target) return refuse('403 Forbidden')
       const peer = connect({ host: target.address, port: target.port, signal: controller.signal })
       socket.once('close', () => peer.destroy())
       peer.once('error', disconnect)
       peer.once('connect', () => {
+        busy = false
+        bridge.setTimeout(idleMs, () => stop('timeout'))
         socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        socket.pipe(peer).pipe(socket)
+        socket.pipe(tunnelLimit(disconnect)).pipe(peer)
+        peer.pipe(tunnelLimit(disconnect)).pipe(socket)
       })
     } catch {
-      refuse('502 Bad Gateway')
+      if (!reason) refuse('502 Bad Gateway')
     }
   })
   proxy.on('checkContinue', disconnect).on('checkExpectation', disconnect)

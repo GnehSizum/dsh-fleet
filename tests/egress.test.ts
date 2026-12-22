@@ -1,13 +1,17 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { createSocket } from 'node:dgram'
 import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { createServer, type RequestListener } from 'node:http'
 import { createServer as createTLS } from 'node:https'
-import type { AddressInfo, Socket } from 'node:net'
+import { createServer as createTCP, type AddressInfo, type Server, type Socket } from 'node:net'
+import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
+import { createSecureContext } from 'node:tls'
 import { expect, it, vi } from 'vitest'
+import { loopbackDns, type LabDns } from '../src/app/egress-dns.ts'
 import { compileLabPolicy, type LabPolicy, type LabResolver } from '../src/app/egress-policy.ts'
 import { hasLinuxBwrap } from '../src/app/linux-bwrap.ts'
 import { startEgressExperiment, startProxyExperiment } from '../src/app/linux-egress.ts'
@@ -24,7 +28,7 @@ async function fixture(listener: RequestListener, address: LabPolicy['address'] 
   return listen(createServer(listener), address)
 }
 
-async function listen(server: ReturnType<typeof createServer>, address = '127.0.0.1') {
+async function listen(server: Server, address = '127.0.0.1') {
   let connections = 0
   const sockets = new Set<Socket>()
   server.on('connection', socket => {
@@ -38,7 +42,7 @@ async function listen(server: ReturnType<typeof createServer>, address = '127.0.
   return {
     port, sockets, get connections() { return connections },
     async [Symbol.asyncDispose]() {
-      server.closeAllConnections()
+      for (const socket of sockets) socket.destroy()
       await server[Symbol.asyncDispose]()
     },
   }
@@ -372,8 +376,16 @@ async function tlsFixture(listener: RequestListener) {
     '-nodes', '-days', '1', '-subj', '/CN=ok.lab.test', '-addext', 'subjectAltName=DNS:ok.lab.test',
     '-keyout', '-', '-out', '-'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, stdio: ['ignore', 'pipe', 'ignore'] })
   const cert = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)![0]
-  const server = createTLS({ key: pem, cert }, listener)
-  return { ...await listen(server), cert }
+  const names: string[] = []
+  const server = createTLS({
+    key: pem, cert,
+    SNICallback(name, callback) {
+      names.push(name)
+      callback(null, createSecureContext({ key: pem, cert }))
+    },
+  }, listener)
+  const endpoint = await listen(server)
+  return { ...endpoint, cert, names, get connections() { return endpoint.connections } }
 }
 
 lab.each(['empty', 'worktree'])('uses native HTTPS_PROXY and verifies TLS through CONNECT in the %s cage', async kind => {
@@ -486,3 +498,411 @@ for (const kind of ['empty', 'worktree']) {
       }
     })
 }
+
+const localhost = Buffer.from([127, 0, 0, 1])
+const localhost6 = Buffer.from('00000000000000000000000000000001', 'hex')
+const metadata = Buffer.from([169, 254, 169, 254])
+
+// One authoritative question per packet. A string means a sole CNAME.
+async function dnsFixture(answer: (host: string, type: number) => string | Buffer[] | 'drop' | 'error') {
+  const socket = createSocket('udp4')
+  const queries: string[] = []
+  socket.on('message', (packet, sender) => {
+    let pos = 12
+    const labels: string[] = []
+    while (packet[pos]) {
+      const length = packet[pos++]
+      labels.push(packet.toString('ascii', pos, pos + length))
+      pos += length
+    }
+    const type = packet.readUInt16BE(pos + 1)
+    const host = labels.join('.')
+    queries.push(host + '/' + type)
+    const value = answer(host, type)
+    if (value === 'drop') return
+    packet.writeUInt16BE(value === 'error' ? 0x8402 : 0x8400, 2)
+    const records = Array.isArray(value) ? value : [Buffer.concat([
+      ...value.split('.').map(label => Buffer.from(String.fromCharCode(label.length) + label)), Buffer.of(0),
+    ])]
+    packet.writeUInt16BE(records.length, 6)
+    const reply = Buffer.concat([packet, ...records.flatMap(data => [
+      Buffer.from([192, 12, 0, Array.isArray(value) ? type : 5, 0, 1, 0, 0, 0, 1, 0, data.length]), data,
+    ])])
+    socket.send(reply, sender.port, sender.address)
+  })
+  socket.bind(0, '127.0.0.1')
+  await once(socket, 'listening')
+  return { resolve: loopbackDns(socket.address().port), queries, [Symbol.asyncDispose]: () => socket[Symbol.asyncDispose]() }
+}
+
+it('canonicalizes policy names only and rejects IDNA, ambiguous wire names and invalid DNS pins', async () => {
+  for (const host of ['例.lab.test', 'xn--fsq.lab.test', 'a.XN--fsq.test', 'ok.lab.test..', 'ok。lab.test', 'a'.repeat(64) + '.test']) {
+    expect(() => compileLabPolicy({ ...policy, host })).toThrow(/policy/)
+  }
+  for (const port of [0, 53, 1.5, 65536]) expect(() => loopbackDns(port)).toThrow()
+  const check = compileLabPolicy({ ...policy, host: 'OK.LAB.TEST.' })
+  const authority = policy.host + ':' + policy.port
+  expect(check(authority, authority, resolve, 'CONNECT')).toBeDefined()
+  const query = vi.fn()
+  for (const name of ['ok.lab.test.', 'OK.LAB.TEST', 'ok%2elab.test', 'xn--fsq.lab.test', '例.lab.test']) {
+    const wire = name + ':' + policy.port
+    expect(await check(wire, wire, { query }, 'CONNECT', AbortSignal.timeout(500))).toBeUndefined()
+  }
+  expect(query).not.toHaveBeenCalled()
+})
+
+it('requires a bounded, permitted and stable alias chain and rejects the whole mixed address set', async () => {
+  const authority = policy.host + ':' + policy.port
+  const check = compileLabPolicy({ ...policy, deny: ['denied.lab.test'] })
+  const dial = (query: LabDns['query']) => check(authority, authority, { query }, 'CONNECT', AbortSignal.timeout(500))
+  const terminal: LabDns['query'] = async (_, type) => ({ addresses: type === 'A' ? [policy.address] : [] })
+  for (const alias of ['denied.lab.test', 'outside.test', 'bad..lab.test', 'xn--fsq.lab.test', '例.lab.test', policy.host]) {
+    const query = vi.fn(async () => ({ alias, addresses: [] }))
+    expect(await dial(query)).toBeUndefined()
+    expect(query).toHaveBeenCalledTimes(2)
+  }
+  let count = 0
+  expect(await dial(async host => {
+    count++
+    return { alias: 'a.' + host, addresses: [] }
+  })).toBeUndefined()
+  expect(count).toBe(10)
+  expect(await dial(async (_, type) => ({ alias: type + '.lab.test', addresses: [] }))).toBeUndefined()
+  expect(await dial(async () => ({ alias: 'next.lab.test', addresses: ['127.0.0.1'] }))).toBeUndefined()
+  for (const ip of ['0.0.0.0', '127.0.0.2', '10.1.1.1', '172.16.0.1', '192.168.0.1', '169.254.169.254',
+    '100.100.100.200', '224.0.0.1', '::', '::1', 'fc00::1', 'fd00:ec2::254', 'fe80::1', 'ff02::1', '::ffff:127.0.0.1']) {
+    const A: string[] = [policy.address], AAAA: string[] = []
+    if (ip.includes(':')) AAAA.push(ip)
+    else A.push(ip)
+    expect(await dial(async (_, type) => ({ addresses: type === 'A' ? A : AAAA }))).toBeUndefined()
+  }
+  expect(await dial(async (host, type, signal) => host === policy.host
+    ? { alias: 'NEXT.lab.test.', addresses: [] } : terminal(host, type, signal))).toBeDefined()
+  expect(await dial(terminal)).toBeUndefined()
+})
+
+lab('uses real loopback DNS for each hop, pins IPv6 and rejects a changed chain before redial', async () => {
+  const hits: string[] = []
+  await using target = await fixture((req, res) => {
+    hits.push(req.headers.host!)
+    res.writeHead(302, { location: '/again' }).end()
+  }, '::1')
+  await using dns = await dnsFixture((host, type) => host === policy.host
+    ? hits.length ? 'changed.lab.test' : 'alias.lab.test' : type === 28 ? [localhost6] : [])
+  const job = proxy(target.port, `assert.deepEqual(await get('/start'), [403, ''])`, {
+    resolve: dns.resolve, policy: { ...policy, address: '::1', port: target.port },
+  })
+  expect(await job.done).toBe('completed')
+  expect(hits).toEqual([policy.host + ':' + target.port])
+  expect(dns.queries).toEqual(['alias', 'alias', 'changed'].flatMap(label => [
+    'ok.lab.test/1', 'ok.lab.test/28', label + '.lab.test/1', label + '.lab.test/28',
+  ]))
+})
+
+lab('rejects DNS failure, silence, malformed records, mixed families and rebinding without any TCP dial', async () => {
+  await using target = await fixture((_req, res) => res.end())
+  let round = 0
+  const cases: [number, Parameters<typeof dnsFixture>[0]][] = [
+    [403, () => []], [502, () => 'drop'], [502, (_, type) => type === 1 ? [localhost] : 'error'],
+    [502, () => [Buffer.of(127)]], [403, (_, type) => type === 1 ? [localhost] : [localhost6]],
+    [403, (_, type) => type === 1 ? [metadata, localhost] : []],
+    [403, (_, type) => type === 1 ? [localhost, metadata] : []],
+    [403, (_, type) => type === 1 ? [++round === 1 ? localhost : metadata] : []],
+  ]
+  for (const [code, answer] of cases) {
+    await using dns = await dnsFixture(answer)
+    const job = run(target.port, `assert.deepEqual(await get(origin + '/x'), [${code}, ''])`, { resolve: dns.resolve })
+    expect(await job.done).toBe('completed')
+    expect(dns.queries.length).toBeGreaterThan(0)
+  }
+  expect(round).toBe(2)
+  expect(target.connections).toBe(0)
+})
+
+const openTunnel = `
+  const { once } = await import('node:events')
+  const socket = net.connect(proxy.port, proxy.hostname)
+  socket.write('CONNECT ' + host + ' HTTP/1.1\\r\\nHost: ' + host + '\\r\\n\\r\\n')
+  const [response] = await once(socket, 'data')
+  assert.match(response.toString(), /^HTTP\\/1.1 200 /)
+`
+
+lab('leaves SNI and encrypted Host to the verifying client and the TLS fixture', async () => {
+  const hosts: string[] = []
+  await using target = await tlsFixture((req, res) => {
+    hosts.push(req.headers.host!)
+    res.writeHead(req.headers.host === policy.host + ':' + target.port ? 200 : 421).end()
+  })
+  await using dns = await dnsFixture((_, type) => type === 1 ? [localhost] : [])
+  for (const scenario of ['wrong SNI', 'no trust', 'wrong Host', 'ok']) {
+    const servername = scenario === 'wrong SNI' ? 'other.lab.test' : policy.host
+    const ca = scenario === 'no trust' ? [] : [target.cert]
+    const job = proxy(target.port, `
+      ${openTunnel}
+      const { connect } = await import('node:tls')
+      const stream = connect({ socket, servername: ${JSON.stringify(servername)}, ca: ${JSON.stringify(ca)}, rejectUnauthorized: true })
+      ${scenario === 'wrong SNI' || scenario === 'no trust' ? `
+        await assert.rejects(once(stream, 'secureConnect'), { code: '${scenario === 'wrong SNI' ? 'ERR_TLS_CERT_ALTNAME_INVALID' : 'DEPTH_ZERO_SELF_SIGNED_CERT'}' })
+      ` : `
+        await once(stream, 'secureConnect')
+        assert.equal(stream.authorized, true)
+        stream.write('GET / HTTP/1.1\\r\\nHost: ' + ${scenario === 'wrong Host' ? "'other.lab.test'" : 'host'} + '\\r\\nConnection: close\\r\\n\\r\\n')
+        let reply = ''
+        for await (const chunk of stream) reply += chunk
+        assert.ok(reply.startsWith('HTTP/1.1 ${scenario === 'wrong Host' ? 421 : 200} '))
+      `}
+      stream.destroy()
+    `, { mode: 'connect', resolve: dns.resolve })
+    expect(await job.done, scenario).toBe('completed')
+    await vi.waitFor(() => expect(target.sockets.size).toBe(0))
+  }
+  expect(target.names).toEqual(['other.lab.test', policy.host, policy.host, policy.host])
+  expect(hosts).toEqual(['other.lab.test', policy.host + ':' + target.port])
+  expect(dns.queries.length).toBe(16)
+})
+
+lab('closes CONNECT on connection refusal and TLS failure without plaintext retry', async () => {
+  await using target = await fixture((_req, res) => res.end())
+  const failure = proxy(target.port, `
+    ${openTunnel}
+    const { connect } = await import('node:tls')
+    const stream = connect({ socket, servername: 'ok.lab.test', ca: [], rejectUnauthorized: true })
+    await assert.rejects(once(stream, 'secureConnect'))
+  `, { mode: 'connect' })
+  expect(await failure.done).toBe('completed')
+  expect(target.connections).toBe(1)
+  const closed = await listen(createTCP())
+  await closed[Symbol.asyncDispose]()
+  const job = proxy(closed.port, openTunnel, { mode: 'connect' })
+  expect(await job.done).toBe('disconnected')
+})
+
+lab('isolates TCP and connected UDP on both families, including private and metadata destinations', async () => {
+  const hosts = ['127.0.0.1', '::1', '10.23.42.1', '172.16.0.1', '192.168.0.1', '169.254.169.254', 'fd00:ec2::254']
+  const privateLab = process.env.FLEET_LAB_PRIVATE === '1'
+  if (privateLab) expect(Object.keys(networkInterfaces())).toEqual(['lo'])
+  const bound = privateLab ? hosts : hosts.slice(0, 2)
+  const endpoints: { address: string, tcp: number, udp: number }[] = []
+  let datagrams = 0
+  await using resources = new AsyncDisposableStack()
+  const listeners = []
+  for (const address of bound) {
+    const service = resources.use(await listen(createServer((_req, res) => res.end()), address))
+    listeners.push(service)
+    const socket = resources.use(createSocket(address.includes(':') ? 'udp6' : 'udp4'))
+    socket.on('message', () => datagrams++)
+    socket.bind(0, address)
+    await once(socket, 'listening')
+    endpoints.push({ address, tcp: service.port, udp: socket.address().port })
+  }
+  const job = run(endpoints[0].tcp, `
+    const { createSocket } = await import('node:dgram')
+    const endpoints = ${JSON.stringify(endpoints)}
+    for (const address of ${JSON.stringify(hosts)}) {
+      const { tcp, udp } = endpoints.find(entry => entry.address === address) ?? endpoints[0]
+      const loopback = address === '127.0.0.1' || address === '::1'
+      const code = loopback ? 'ECONNREFUSED' : 'ENETUNREACH'
+      await assert.rejects(new Promise((resolve, reject) => {
+        net.connect(tcp, address).once('error', reject).once('connect', resolve)
+      }), { code })
+      const socket = createSocket(address.includes(':') ? 'udp6' : 'udp4')
+      await assert.rejects(new Promise((resolve, reject) => {
+        socket.once('error', reject).once('message', resolve)
+        socket.once('connect', () => socket.send('lab')).connect(udp, address)
+      }), { code })
+      socket.close()
+    }
+  `)
+  expect(await job.done).toBe('completed')
+  expect(datagrams).toBe(0)
+  expect(listeners.map(server => server.connections)).toEqual(bound.map(() => 0))
+})
+
+lab('bounds header and body sizes and never returns a partial response', async () => {
+  await using target = await fixture((req, res) => {
+    if (req.url === '/headers') res.setHeader('X-Large', 'a'.repeat(9000))
+    res.end(Buffer.alloc(req.url === '/exact' ? 65536 : 65537))
+  })
+  const large = run(target.port, `
+    const exact = await get(origin + '/exact')
+    assert.equal(exact[0], 200)
+    assert.equal(exact[1].length, 65536)
+    assert.deepEqual(await get(origin + '/large'), [502, ''])
+    assert.deepEqual(await get(origin + '/headers'), [502, ''])
+  `)
+  expect(await large.done).toBe('completed')
+  const request = run(target.port, `
+    bridge.write('GET ' + origin + '/ HTTP/1.1\\r\\nHost: ' + host + '\\r\\nX: ' + 'a'.repeat(9000) + '\\r\\n\\r\\n')
+    setInterval(() => {}, 100)
+  `)
+  expect(await request.done).toBe('disconnected')
+  expect(target.connections).toBe(3)
+  await vi.waitFor(() => expect(target.sockets.size).toBe(0))
+})
+
+lab('bounds serial fd requests, rejects pipelining and admits only one simultaneous relay client', async () => {
+  await using target = await fixture((_req, res) => res.end('ok'))
+  const serial = run(target.port, `
+    for (let i = 0; i < 33; i++) assert.deepEqual(await get(origin + '/x'), [200, 'ok'])
+  `)
+  expect(await serial.done).toBe('disconnected')
+  expect(target.connections).toBe(32)
+  const pipeline = run(target.port, `
+    bridge.write(('GET ' + origin + '/ HTTP/1.1\\r\\nHost: ' + host + '\\r\\n\\r\\n').repeat(2))
+    setInterval(() => {}, 100)
+  `)
+  expect(await pipeline.done).toBe('disconnected')
+  expect(target.connections).toBe(32)
+  const clients = proxy(target.port, `
+    const results = await Promise.allSettled(Array.from({ length: 4 }, () => get('/x')))
+    assert.equal(results.filter(r => r.status === 'fulfilled' && r.value[0] === 200).length, 1)
+  `)
+  expect(await clients.done).toBe('completed')
+  expect(target.connections).toBe(33)
+})
+
+lab.each(['upload', 'download', 'idle'] as const)('limits tunnel %s and frees the upstream socket', async kind => {
+  let bytes = 0
+  await using target = await listen(createTCP(socket => {
+    socket.on('error', () => {}).on('data', chunk => { bytes += chunk.length })
+    if (kind === 'download') socket.write(Buffer.alloc(256 * 1024 + 1))
+  }))
+  const job = proxy(target.port, `
+    ${openTunnel}
+    ${kind === 'upload' ? 'socket.write(Buffer.alloc(256 * 1024 + 1))' : ''}
+    setInterval(() => {}, 100)
+  `, { mode: 'connect', timeoutMs: 8000 })
+  expect(await job.done).toBe(kind === 'idle' ? 'timeout' : 'disconnected')
+  expect(target.connections).toBe(1)
+  await vi.waitFor(() => expect(target.sockets.size).toBe(0))
+  expect(bytes).toBeLessThanOrEqual(256 * 1024)
+  expect(existsSync('/proc/' + job.pid)).toBe(false)
+})
+
+lab('bounds a trickled initial header even with continuous activity', async () => {
+  await using target = await fixture((_req, res) => res.end())
+  const job = run(target.port, `
+    bridge.write('GET ' + origin + '/ HTTP/1.1\\r\\nHost: ')
+    setInterval(() => bridge.write('x'), 100)
+    await new Promise(() => {})
+  `, { timeoutMs: 8000 })
+  expect(await job.done).toBe('timeout')
+  expect(target.connections).toBe(0)
+  expect(existsSync('/proc/' + job.pid)).toBe(false)
+})
+
+lab('aborts pending DNS on cancellation and never dials after a late result', async () => {
+  const started = Promise.withResolvers<AbortSignal>()
+  const pending = Promise.withResolvers<{ addresses: string[] }>()
+  const controller = new AbortController()
+  const query = vi.fn<LabDns['query']>((_, __, signal) => {
+    started.resolve(signal)
+    return pending.promise
+  })
+  await using target = await fixture((_req, res) => res.end())
+  const job = proxy(target.port, openTunnel, { mode: 'connect', resolve: { query }, signal: controller.signal })
+  const signal = await Promise.race([started.promise, job.done])
+  controller.abort()
+  expect(await job.done).toBe('cancelled')
+  expect(signal).toMatchObject({ aborted: true })
+  pending.resolve({ addresses: [policy.address] })
+  await pending.promise
+  expect(query).toHaveBeenCalledTimes(1)
+  expect(target.connections).toBe(0)
+})
+
+lab('reaps an active tunnel and detached descendants after abrupt host death', async () => {
+  const ready = Promise.withResolvers<void>()
+  await using target = await fixture((_req, res) => {
+    res.write('pending')
+    ready.resolve()
+  })
+  const source = `
+    import net from 'node:net'
+    import assert from 'node:assert/strict'
+    import { spawn } from 'node:child_process'
+    const proxy = new URL(process.env.HTTPS_PROXY)
+    const host = 'ok.lab.test:${target.port}'
+    ${openTunnel}
+    spawn('/node', ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' })
+    socket.write('GET / HTTP/1.1\\r\\nHost: ' + host + '\\r\\n\\r\\n')
+    setInterval(() => {}, 1000)
+  `
+  const host = spawn(process.execPath, [
+    '--import', new URL('./support/register-ts.mjs', import.meta.url).href, '--input-type=module', '-',
+  ], { env: {}, stdio: ['pipe', 'ignore', 'ignore'] })
+  const exited = once(host, 'exit')
+  host.stdin.end(`
+    import { startProxyExperiment } from './src/app/linux-egress.ts'
+    const job = startProxyExperiment({
+      experimental: true, policy: ${JSON.stringify({ ...policy, port: target.port })},
+      mode: 'connect', source: ${JSON.stringify(source)}, timeoutMs: 4000,
+      resolve: (_, type) => type === 'A' ? ['127.0.0.1'] : [],
+    })
+    await job.done
+  `)
+  try {
+    expect(await Promise.race([ready.promise, exited])).toBeUndefined()
+    const pids = descendants(host.pid!)
+    expect(pids.length).toBeGreaterThanOrEqual(4)
+    expect(target.sockets.size).toBe(1)
+    host.kill('SIGKILL')
+    expect(await exited).toEqual([null, 'SIGKILL'])
+    await vi.waitFor(() => {
+      expect(target.sockets.size).toBe(0)
+      for (const pid of pids) expect(existsSync('/proc/' + pid)).toBe(false)
+    })
+  } finally {
+    host.kill('SIGKILL')
+    await exited
+  }
+})
+
+lab('a reused cage port has no second host channel', async () => {
+  await using target = await fixture((_req, res) => res.end('first'))
+  const job = proxy(target.port, `
+    const { once } = await import('node:events')
+    assert.deepEqual(await get('/first'), [200, 'first'])
+    const local = http.createServer((_req, res) => res.end('local'))
+    local.listen(Number(proxy.port), proxy.hostname)
+    await once(local, 'listening')
+    assert.deepEqual(await get('/second'), [200, 'local'])
+    await local[Symbol.asyncDispose]()
+  `)
+  expect(await job.done).toBe('completed')
+  expect(target.connections).toBe(1)
+  expect(target.sockets.size).toBe(0)
+})
+
+lab('fails closed on early CONNECT data and a worker crash with an active request', async () => {
+  const ready = Promise.withResolvers<void>()
+  await using target = await fixture((_req, res) => {
+    res.write('pending')
+    ready.resolve()
+  })
+  const early = proxy(target.port, `
+    await denied('CONNECT ' + host + ' HTTP/1.1\\r\\nHost: ' + host + '\\r\\n\\r\\nearly')
+  `, { mode: 'connect' })
+  expect(await early.done).toBe('completed')
+  expect(target.connections).toBe(0)
+  const job = proxy(target.port, `
+    const { spawn } = await import('node:child_process')
+    spawn('/node', ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' })
+    await get('/pending')
+  `)
+  try {
+    expect(await Promise.race([ready.promise, job.done])).toBeUndefined()
+    const children = descendants(job.pid!)
+    const worker = children.find(pid => readFileSync('/proc/' + pid + '/cmdline', 'utf8').includes('--use-env-proxy'))
+    expect(worker).toBeDefined()
+    process.kill(worker!, 'SIGKILL')
+    expect(['failed', 'disconnected']).toContain(await job.done)
+    await vi.waitFor(() => {
+      expect(target.sockets.size).toBe(0)
+      for (const pid of [job.pid, ...children]) expect(existsSync('/proc/' + pid)).toBe(false)
+    })
+  } finally {
+    job.disconnect()
+    await job.done
+  }
+})
